@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from pathlib import Path
 from typing import Any
@@ -87,7 +88,7 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
             "execution_note": "DAY is not approved for autonomous trading; supervisor runs LONG and SHORT only.",
             "runtime": _runtime_status(),
         },
-        "backtest_summary": _backtest_summary() if include_heavy else {},
+        "backtest_summary": _backtest_summary(),
     }
 
 
@@ -342,8 +343,62 @@ def _backtest_summary() -> dict[str, Any]:
     for name, path in paths.items():
         if not path.exists():
             continue
-        summary[name] = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            payload["artifact_path"] = str(path)
+            payload["artifact_updated_at"] = _file_updated_at(path)
+        summary[name] = payload
+    summary["data_coverage"] = _price_data_coverage(Path("data/raw/xauusd_prices.csv"))
     return summary
+
+
+def _file_updated_at(path: Path) -> str | None:
+    try:
+        return datetime_from_timestamp(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def datetime_from_timestamp(timestamp: float) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+
+
+def _price_data_coverage(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {
+            "source": str(path),
+            "price_rows": 0,
+            "price_start": None,
+            "price_end": None,
+            "timeframe": "M15",
+        }
+    first_time: str | None = None
+    last_time: str | None = None
+    rows = 0
+    try:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                value = row.get("time")
+                if not value:
+                    continue
+                if first_time is None:
+                    first_time = value
+                last_time = value
+                rows += 1
+    except OSError:
+        rows = 0
+        first_time = None
+        last_time = None
+    return {
+        "source": str(path),
+        "price_rows": rows,
+        "price_start": first_time,
+        "price_end": last_time,
+        "timeframe": "M15",
+    }
 
 
 def _runtime_status(path: str | Path = "data/runtime/supervisor_status.json") -> dict[str, Any]:
