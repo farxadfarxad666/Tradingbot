@@ -105,8 +105,10 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     assert mixed.json()["status"] == "mixed-regime-report-ready"
     assert indicators.status_code == 200
     assert indicators.json()["status"] == "indicator-discovery-ready"
+    assert indicators.json()["live_integrations"][0]["agent"] == "model_ranked_indicator"
     assert indicators_ui.status_code == 200
     assert "Indicator Discovery" in indicators_ui.text
+    assert "Live integrations" in indicators_ui.text
     assert ui.status_code == 200
     assert "Journal Analytics" in ui.text
 
@@ -123,6 +125,7 @@ def test_analyze_endpoint_returns_signal_and_risk() -> None:
     assert "knowledge" in body
     assert "execution" in body
     agents = [item["agent"] for item in body["signal"]["agent_decisions"]]
+    assert "model_ranked_indicator" in agents
     assert "structure_fibonacci" in agents
     assert "ai_technical" in agents
     assert "ai_fundamental" in agents

@@ -37,6 +37,11 @@ class TechnicalAgent(Agent):
         m15_atr = atr(candles_m15, 14)
         resistance = recent_high(candles_m15, 24)
         support = recent_low(candles_m15, 24)
+        previous_24 = candles_m15[-25:-1]
+        previous_resistance = max((item.high for item in previous_24), default=resistance)
+        previous_support = min((item.low for item in previous_24), default=support)
+        breakout_up = current > previous_resistance
+        breakdown_down = current < previous_support
 
         score = 0
         reasons: list[str] = []
@@ -68,12 +73,10 @@ class TechnicalAgent(Agent):
             score -= 10
             reasons.append("M15 pullback RSI supports sell")
 
-        if current > resistance:
-            score += 10
-            reasons.append("M15 breakout above resistance")
-        elif current < support:
-            score -= 10
-            reasons.append("M15 breakdown below support")
+        if breakout_up:
+            reasons.append("M15 breakout above previous 24-bar resistance observed")
+        elif breakdown_down:
+            reasons.append("M15 breakdown below previous 24-bar support observed")
 
         confidence = min(abs(score), 95)
         if score >= 45:
@@ -100,6 +103,10 @@ class TechnicalAgent(Agent):
                 "atr_m15": m15_atr,
                 "support_m15": support,
                 "resistance_m15": resistance,
+                "previous_24_support_m15": previous_support,
+                "previous_24_resistance_m15": previous_resistance,
+                "m15_24_bar_breakout": breakout_up,
+                "m15_24_bar_breakdown": breakdown_down,
+                "breakout_score_source": "model_ranked_indicator",
             },
         )
-

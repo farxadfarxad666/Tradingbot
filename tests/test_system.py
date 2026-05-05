@@ -9,6 +9,7 @@ from xauusd_system.core.engine import TradingEngine
 from xauusd_system.core.risk import RiskEngine
 from xauusd_system.data.mock_market import MockMarketData
 from xauusd_system.agents.gold_regime import GoldRegimeAgent
+from xauusd_system.agents.model_ranked_indicators import ModelRankedIndicatorAgent
 from xauusd_system.agents.structure_fibonacci import StructureFibonacciAgent
 from xauusd_system.models import (
     AccountState,
@@ -34,6 +35,7 @@ def test_engine_runs_one_mock_cycle() -> None:
     assert result.signal.symbol == snapshot.symbol
     assert result.signal.agent_decisions
     assert any(item.agent == "gold_regime" for item in result.signal.agent_decisions)
+    assert any(item.agent == "model_ranked_indicator" for item in result.signal.agent_decisions)
     assert any(item.agent == "structure_fibonacci" for item in result.signal.agent_decisions)
     assert result.horizon.horizon == TradingHorizon.LONG
     assert result.risk.reason
@@ -88,6 +90,69 @@ def test_structure_fibonacci_agent_adds_advisory_context() -> None:
     assert decision.metadata["advisory_only"] is True
     assert "fibonacci" in decision.metadata
     assert "elliott" in decision.metadata
+
+
+def test_model_ranked_indicator_confirms_buy_breakout_only() -> None:
+    snapshot = MockMarketData().snapshot()
+    previous_high = max(item.high for item in snapshot.candles_m15[-25:-1])
+    breakout_snapshot = replace(snapshot, tick=replace(snapshot.tick, bid=previous_high + 0.10, ask=previous_high + 0.20))
+
+    decision = ModelRankedIndicatorAgent().analyze(breakout_snapshot)
+
+    assert decision.agent == "model_ranked_indicator"
+    assert decision.bias == Bias.BUY
+    assert decision.confidence == 53
+    assert decision.metadata["candidate_rule"] == "m15_24_bar_breakout"
+    assert decision.metadata["candidate_recommendation"] == "candidate"
+    assert decision.metadata["breakout_up"] is True
+
+
+def test_model_ranked_indicator_does_not_approve_sell_breakdown() -> None:
+    snapshot = MockMarketData().snapshot()
+    previous_low = min(item.low for item in snapshot.candles_m15[-25:-1])
+    breakdown_snapshot = replace(snapshot, tick=replace(snapshot.tick, bid=previous_low - 0.20, ask=previous_low - 0.10))
+
+    decision = ModelRankedIndicatorAgent().analyze(breakdown_snapshot)
+
+    assert decision.bias == Bias.NEUTRAL
+    assert decision.metadata["breakdown_down"] is True
+    assert "not an approved" in decision.reason
+
+
+def test_model_ranked_indicator_is_only_confirmation() -> None:
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    model_breakout = AgentDecision(
+        agent="model_ranked_indicator",
+        symbol=snapshot.symbol,
+        bias=Bias.BUY,
+        confidence=53,
+        risk_level=RiskLevel.MEDIUM,
+        reason="model-ranked M15 24-bar breakout BUY candidate confirmed",
+        valid_until=snapshot.tick.time + timedelta(minutes=15),
+    )
+    technical_buy = AgentDecision(
+        agent="technical",
+        symbol=snapshot.symbol,
+        bias=Bias.BUY,
+        confidence=65,
+        risk_level=RiskLevel.MEDIUM,
+        reason="H1 uptrend",
+        valid_until=snapshot.tick.time + timedelta(minutes=15),
+        metadata={"adx_h1": 30.0, "rsi_m15": 50.0},
+    )
+
+    alone = SignalAggregator(config.weights).combine(snapshot.symbol, [model_breakout], snapshot.tick.time, TradingHorizon.SHORT)
+    confirmed = SignalAggregator(config.weights).combine(
+        snapshot.symbol,
+        [technical_buy, model_breakout],
+        snapshot.tick.time,
+        TradingHorizon.SHORT,
+    )
+
+    assert alone.action == TradeAction.NO_TRADE
+    assert confirmed.action == TradeAction.BUY
+    assert any("model_ranked_indicator_agreement_bonus" in item for item in confirmed.forecast["components"])
 
 
 def test_gold_regime_can_confirm_short_forecast() -> None:

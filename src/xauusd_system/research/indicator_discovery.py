@@ -32,9 +32,26 @@ def build_indicator_discovery_report(
         ),
         "rows": [asdict(row) for row in rows],
         "best_candidates": [asdict(row) for row in rows if row.recommendation == "candidate"][:10],
+        "live_integrations": [
+            {
+                "agent": "model_ranked_indicator",
+                "rule": "m15_24_bar_breakout",
+                "direction": "BUY",
+                "status": "enabled_as_confirmation",
+                "notes": "Adds a modest BUY confirmation vote only when price breaks the previous 24 M15 bars.",
+            },
+            {
+                "agent": "model_ranked_indicator",
+                "rule": "m15_24_bar_breakdown",
+                "direction": "SELL",
+                "status": "not_enabled",
+                "notes": "Rejected as live edge because historical discovery shows negative SELL expectancy.",
+            },
+        ],
         "implementation_note": (
             "Fibonacci and Elliott are included as structure context. They can add confirmation or conflict, "
-            "but they should not open trades alone without trend/regime and risk confirmation."
+            "but they should not open trades alone without trend/regime and risk confirmation. "
+            "Model-ranked indicators are advisory confirmation, not standalone entries."
         ),
     }
     if output_path:
