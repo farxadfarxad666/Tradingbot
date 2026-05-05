@@ -634,11 +634,16 @@ def dashboard_ui() -> str:
       const approved = summary.approved_long_short || {};
       const wf = summary.walk_forward_approved_long_short || {};
       const forward = wf.forward_2026 || {};
+      const coverage = summary.data_coverage || {};
       return `<div class="grid">
         ${cell('Return', `${approved.return_pct ?? 'n/a'}%`)}
         ${cell('Max DD', `${approved.max_drawdown_pct ?? 'n/a'}%`)}
         ${cell('Expectancy', approved.expectancy_r ?? 'n/a')}
         ${cell('Forward 2026', `${forward.return_pct ?? 'n/a'}%`, Number(forward.return_pct || 0) >= 0 ? 'good' : 'bad')}
+        ${cell('Data from', coverage.price_start || 'n/a')}
+        ${cell('Data to', coverage.price_end || 'n/a')}
+        ${cell('Rows', coverage.price_rows ?? 'n/a')}
+        ${cell('Report updated', approved.artifact_updated_at || 'n/a')}
       </div><div class="muted">Backtest это фильтр качества, не гарантия прибыли.</div>`;
     }
     async function load() {

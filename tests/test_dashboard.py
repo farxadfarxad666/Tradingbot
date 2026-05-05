@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 from xauusd_system.config import AppConfig
-from xauusd_system.dashboard import _risk_dashboard
+from xauusd_system.dashboard import _price_data_coverage, _risk_dashboard
 from xauusd_system.data.mock_market import MockMarketData
 from xauusd_system.models import AccountState, Tick
 
@@ -76,3 +76,20 @@ def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
         "LONG": 40.0,
     }
     assert "portfolio risk budget reached" in risk["block_reason"]
+
+
+def test_price_data_coverage_reports_backtest_date_range(tmp_path) -> None:
+    prices = tmp_path / "prices.csv"
+    prices.write_text(
+        "time,open,high,low,close,tick_volume\n"
+        "2026-01-01T00:00:00+00:00,1,2,1,2,100\n"
+        "2026-01-01T00:15:00+00:00,2,3,2,3,101\n",
+        encoding="utf-8",
+    )
+
+    coverage = _price_data_coverage(prices)
+
+    assert coverage["price_rows"] == 2
+    assert coverage["price_start"] == "2026-01-01T00:00:00+00:00"
+    assert coverage["price_end"] == "2026-01-01T00:15:00+00:00"
+    assert coverage["timeframe"] == "M15"
