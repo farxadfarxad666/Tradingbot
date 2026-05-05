@@ -269,19 +269,28 @@ def status() -> dict[str, Any]:
     }
     traders_running = bool(trader_services) and all(service.get("running") for service in trader_services.values())
     effective_live_order_enabled = supervisor_demo_live and supervisor_fresh and traders_running
+    real_account_allowed = not _config.risk.require_demo_account
     api_mode = "paper"
-    supervisor_mode = "demo_live" if supervisor_demo_live else "supervised_paper"
-    effective_order_mode = "demo_mt5" if effective_live_order_enabled else "paper"
+    supervisor_mode = "real_live" if supervisor_demo_live and real_account_allowed else "demo_live" if supervisor_demo_live else "supervised_paper"
+    effective_order_mode = (
+        "real_mt5"
+        if effective_live_order_enabled and real_account_allowed
+        else "demo_mt5"
+        if effective_live_order_enabled
+        else "paper"
+    )
     return {
         "api_mode": api_mode,
         "supervisor_mode": supervisor_mode,
         "effective_order_mode": effective_order_mode,
-        "mode": api_mode,
+        "mode": effective_order_mode,
         "live_trading_enabled": _config.risk.live_trading_enabled,
         "api_live_trading_enabled": _config.risk.live_trading_enabled,
         "supervisor_demo_live": supervisor_demo_live,
         "supervisor_status_fresh": supervisor_fresh,
         "effective_live_order_enabled": effective_live_order_enabled,
+        "live_orders_enabled": effective_live_order_enabled,
+        "real_account_allowed": real_account_allowed,
         "trader_services": _to_json(trader_services),
         "symbol_candidates": list(_config.symbol.symbol_candidates),
         "risk": _to_json(asdict(_config.risk)),
@@ -498,13 +507,20 @@ def dashboard_ui() -> str:
           <label>Total open risk %<input id="total-risk" type="number" step="0.5" min="1" max="50" value="${text(risk?.risk_budget_pct ?? 35)}"></label>
           <label>Max positions<input id="max-positions" type="number" step="1" min="1" max="10" value="${text(risk?.max_positions ?? 10)}"></label>
           <label>Max trades/day<input id="max-trades-day" type="number" step="1" min="0" max="200" value="${text(risk?.max_trades_per_day ?? 0)}"></label>
+          <label>Max trades/month<input id="max-trades-month" type="number" step="1" min="0" max="5000" value="${text(risk?.max_trades_per_month ?? 0)}"></label>
           <label>Max total lot<input id="max-total-lot" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_total_open_lot_size ?? 0.5)}"></label>
           <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_lot_size ?? 0.05)}"></label>
           <label>Min signal score<input id="min-score" type="number" step="1" min="1" max="100" value="${text(risk?.min_signal_score ?? 60)}"></label>
-          <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="20" value="${text(risk?.max_daily_loss_pct ?? 10)}"></label>
-          <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="20" value="${text(risk?.max_floating_loss_pct ?? 10)}"></label>
+          <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_daily_loss_pct ?? 10)}"></label>
+          <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_floating_loss_pct ?? 10)}"></label>
+          <label>ATR SL x<input id="atr-stop-mult" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.atr_stop_multiplier ?? 1.5)}"></label>
+          <label>TP R multiple<input id="tp-r-multiple" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.take_profit_r_multiple ?? 1.8)}"></label>
+          <label>High risk lot x<input id="high-risk-lot-x" type="number" step="0.05" min="0" max="2" value="${text(risk?.reduce_lot_on_high_political_risk ?? 1)}"></label>
           <label>Micro balance<input id="micro-balance" type="checkbox" ${risk?.micro_balance_mode ? 'checked' : ''}></label>
           <label>Micro SL distance<input id="micro-stop" type="number" step="0.1" min="0.1" max="20" value="${text(risk?.micro_balance_stop_distance ?? 3)}"></label>
+          <label>Block high news<input id="block-news" type="checkbox" ${risk?.block_high_impact_news === false ? '' : 'checked'}></label>
+          <label>Block political risk<input id="block-political" type="checkbox" ${risk?.block_high_political_risk === false ? '' : 'checked'}></label>
+          <label>Require SL/TP<input id="require-protected" type="checkbox" ${risk?.require_protected_positions === false ? '' : 'checked'}></label>
           <label>Demo only<input id="demo-only" type="checkbox" ${risk?.require_demo_account === false ? '' : 'checked'}></label>
         </div>
         <div class="control-actions"><button type="submit">Apply risk</button><span id="risk-control-status" class="control-status">live trader uses saved values on next cycle</span></div>
@@ -519,13 +535,20 @@ def dashboard_ui() -> str:
         max_total_open_risk_pct: Number(document.getElementById('total-risk').value),
         max_open_positions: Number(document.getElementById('max-positions').value),
         max_trades_per_day: Number(document.getElementById('max-trades-day').value),
+        max_trades_per_month: Number(document.getElementById('max-trades-month').value),
         max_total_open_lot_size: Number(document.getElementById('max-total-lot').value),
         max_lot_size: Number(document.getElementById('max-lot-size').value),
         min_signal_score: Number(document.getElementById('min-score').value),
         max_daily_loss_pct: Number(document.getElementById('daily-loss').value),
         max_floating_loss_pct: Number(document.getElementById('floating-loss').value),
+        atr_stop_multiplier: Number(document.getElementById('atr-stop-mult').value),
+        take_profit_r_multiple: Number(document.getElementById('tp-r-multiple').value),
+        reduce_lot_on_high_political_risk: Number(document.getElementById('high-risk-lot-x').value),
         micro_balance_mode: document.getElementById('micro-balance').checked,
         micro_balance_stop_distance: Number(document.getElementById('micro-stop').value),
+        block_high_impact_news: document.getElementById('block-news').checked,
+        block_high_political_risk: document.getElementById('block-political').checked,
+        require_protected_positions: document.getElementById('require-protected').checked,
         require_demo_account: document.getElementById('demo-only').checked
       };
       status.textContent = 'saving...';
@@ -593,7 +616,7 @@ def dashboard_ui() -> str:
     function renderStrategyStatus(status) {
       if (!status) return '<div class="muted">Нет статуса</div>';
       const runtime = status.runtime || {};
-      const cls = runtime.effective_order_mode === 'demo_mt5' ? 'good' : 'warn';
+      const cls = runtime.effective_order_mode === 'real_mt5' || runtime.effective_order_mode === 'demo_mt5' ? 'good' : 'warn';
       return `<span class="${cls}">${text(runtime.effective_order_mode || 'paper')}</span>`;
     }
     function renderMarketContext(data) {

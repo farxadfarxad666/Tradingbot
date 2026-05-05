@@ -41,6 +41,33 @@ def test_engine_runs_one_mock_cycle() -> None:
     assert result.execution.message
 
 
+def test_horizon_risk_uses_dashboard_runtime_controls() -> None:
+    config = AppConfig(
+        risk=replace(
+            AppConfig().risk,
+            risk_per_trade_pct=10.0,
+            position_risk_budget_pcts=(10.0,) * 5,
+            max_open_positions=5,
+            max_trades_per_day=0,
+            min_signal_score=55.0,
+            atr_stop_multiplier=1.7,
+            take_profit_r_multiple=2.1,
+        )
+    )
+
+    short_risk, _ = config.risk.for_horizon("SHORT", config.symbol)
+    long_risk, _ = config.risk.for_horizon("LONG", config.symbol)
+
+    for risk in (short_risk, long_risk):
+        assert risk.risk_per_trade_pct == 10.0
+        assert risk.position_risk_budget_pcts == (10.0,) * 5
+        assert risk.max_open_positions == 5
+        assert risk.max_trades_per_day == 0
+        assert risk.min_signal_score == 55.0
+        assert risk.atr_stop_multiplier == 1.7
+        assert risk.take_profit_r_multiple == 2.1
+
+
 def test_gold_regime_agent_classifies_clean_bull_trend() -> None:
     snapshot = MockMarketData().snapshot()
 
