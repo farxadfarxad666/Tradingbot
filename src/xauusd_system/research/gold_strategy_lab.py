@@ -75,7 +75,7 @@ def build_gold_strategy_blueprint(
             "Gold is treated as a macro/safe-haven instrument, not a generic FX pair.",
             "Real yields and USD labor/inflation surprises are primary macro context.",
             "Political/news shocks are directional only when they create safe-haven pressure or sanctions/systemic risk.",
-            "Spread is handled by session-aware RiskEngine gates and kept for execution analytics.",
+            "Spread is kept for execution analytics only and must not block entries.",
             "No strategy candidate is live-approved until walk-forward validation beats the current approved baseline.",
         ],
         "regime_studies": [asdict(item) for item in regime_studies],
