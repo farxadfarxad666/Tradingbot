@@ -258,7 +258,11 @@ class DataMonitor:
 
     @staticmethod
     def _print_live_snapshot(symbol: str) -> None:
-        snapshot = LiveDataSource().snapshot(symbol=symbol)
+        try:
+            snapshot = LiveDataSource().snapshot(symbol=symbol)
+        except Exception as exc:
+            print(f"monitor=tick status=error error={type(exc).__name__}: {exc}")
+            return
         print(
             f"monitor=tick time={datetime.now(timezone.utc).isoformat()} "
             f"symbol={snapshot.symbol} bid={snapshot.tick.bid} ask={snapshot.tick.ask} "

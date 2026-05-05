@@ -134,6 +134,19 @@ def test_monitor_safe_csv_refresh_seeds_temp_with_existing_rows(tmp_path) -> Non
     assert "2026-04-28" in output.read_text(encoding="utf-8")
 
 
+def test_monitor_live_snapshot_error_does_not_crash(monkeypatch, capsys) -> None:
+    class FailingLiveDataSource:
+        def snapshot(self, symbol):
+            raise RuntimeError("MT5 initialize failed")
+
+    monkeypatch.setattr("xauusd_system.monitor.LiveDataSource", FailingLiveDataSource)
+
+    DataMonitor._print_live_snapshot("GOLD")
+
+    output = capsys.readouterr().out
+    assert "monitor=tick status=error error=RuntimeError: MT5 initialize failed" in output
+
+
 def test_merge_price_refresh_keeps_existing_and_adds_new_rows(tmp_path) -> None:
     from xauusd_system.monitor import _merge_csv_by_time
 
