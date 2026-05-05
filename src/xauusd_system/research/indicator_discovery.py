@@ -13,7 +13,12 @@ def build_indicator_discovery_report(
     *,
     prices_path: str | Path = "data/raw/xauusd_prices.csv",
     output_path: str | Path | None = "artifacts/indicator_discovery.json",
+    use_cache: bool = True,
 ) -> dict[str, Any]:
+    if use_cache and output_path:
+        cached = _load_cached_report(Path(output_path))
+        if cached is not None:
+            return cached
     candles = load_price_csv(prices_path)
     rows = discover_indicator_edges(candles, horizon_bars=16)
     report = {
@@ -59,3 +64,19 @@ def build_indicator_discovery_report(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
+
+
+def _load_cached_report(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("status") != "indicator-discovery-ready":
+        return None
+    if "live_integrations" not in payload:
+        return None
+    return payload
