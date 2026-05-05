@@ -1,0 +1,1227 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter, defaultdict
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from xauusd_system.core.engine import EngineResult
+from xauusd_system.models import MarketSnapshot
+
+
+class TradeJournal:
+    def __init__(self, path: str | Path = "data/journal/trades.sqlite3") -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=30.0)
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
+        return connection
+
+    def record_decision(self, snapshot: MarketSnapshot, result: EngineResult, source: str) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO decisions (
+                    created_at,
+                    source,
+                    symbol,
+                    price,
+                    spread,
+                    action,
+                    score,
+                    confidence,
+                    risk_level,
+                    risk_allowed,
+                    lot_size,
+                    stop_loss,
+                    take_profit,
+                    execution_accepted,
+                    execution_order_id,
+                    execution_message,
+                    requested_price,
+                    filled_price,
+                    slippage,
+                    latency_ms,
+                    spread_at_send,
+                    order_check_retcode,
+                    order_send_retcode,
+                    order_check_comment,
+                    order_send_comment,
+                    payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    source,
+                    snapshot.symbol,
+                    snapshot.tick.mid,
+                    snapshot.tick.spread,
+                    result.signal.action.value,
+                    result.signal.score,
+                    result.signal.confidence,
+                    result.signal.risk_level.value,
+                    int(result.risk.allowed),
+                    result.risk.lot_size,
+                    result.risk.stop_loss,
+                    result.risk.take_profit,
+                    int(result.execution.accepted),
+                    result.execution.order_id,
+                    result.execution.message,
+                    result.execution.requested_price,
+                    result.execution.filled_price,
+                    result.execution.slippage,
+                    result.execution.latency_ms,
+                    result.execution.spread_at_send,
+                    result.execution.order_check_retcode,
+                    result.execution.order_send_retcode,
+                    result.execution.order_check_comment,
+                    result.execution.order_send_comment,
+                    json.dumps(
+                        {
+                            "signal": asdict(result.signal),
+                            "risk": asdict(result.risk),
+                            "execution": asdict(result.execution),
+                            "knowledge": asdict(result.knowledge),
+                            "horizon": asdict(result.horizon),
+                        },
+                        default=str,
+                    ),
+                ),
+            )
+            connection.commit()
+            return int(cursor.lastrowid)
+
+    def record_execution_event(
+        self,
+        *,
+        source: str,
+        symbol: str,
+        action: str,
+        lot_size: float | None,
+        execution_accepted: bool,
+        execution_order_id: str | None,
+        execution_message: str,
+        requested_price: float | None = None,
+        filled_price: float | None = None,
+        slippage: float | None = None,
+        latency_ms: int | None = None,
+        spread_at_send: float | None = None,
+        order_check_retcode: int | None = None,
+        order_send_retcode: int | None = None,
+        order_check_comment: str | None = None,
+        order_send_comment: str | None = None,
+    ) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO execution_events (
+                    created_at,
+                    source,
+                    symbol,
+                    action,
+                    lot_size,
+                    execution_accepted,
+                    execution_order_id,
+                    execution_message,
+                    requested_price,
+                    filled_price,
+                    slippage,
+                    latency_ms,
+                    spread_at_send,
+                    order_check_retcode,
+                    order_send_retcode,
+                    order_check_comment,
+                    order_send_comment
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    source,
+                    symbol,
+                    action,
+                    lot_size,
+                    int(execution_accepted),
+                    execution_order_id,
+                    execution_message,
+                    requested_price,
+                    filled_price,
+                    slippage,
+                    latency_ms,
+                    spread_at_send,
+                    order_check_retcode,
+                    order_send_retcode,
+                    order_check_comment,
+                    order_send_comment,
+                ),
+            )
+            connection.commit()
+            return int(cursor.lastrowid)
+
+    def record_deal_event(
+        self,
+        *,
+        source: str,
+        ticket: str,
+        order_id: str | None,
+        position_id: str | None,
+        deal_time: datetime,
+        symbol: str,
+        action: str,
+        entry: str,
+        volume: float,
+        price: float,
+        profit: float,
+        commission: float = 0.0,
+        swap: float = 0.0,
+        magic: int | None = None,
+        comment: str | None = None,
+        raw_json: str | None = None,
+    ) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR REPLACE INTO deal_events (
+                    ticket,
+                    synced_at,
+                    source,
+                    order_id,
+                    position_id,
+                    deal_time,
+                    symbol,
+                    action,
+                    entry,
+                    volume,
+                    price,
+                    profit,
+                    commission,
+                    swap,
+                    magic,
+                    comment,
+                    raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ticket,
+                    datetime.now(timezone.utc).isoformat(),
+                    source,
+                    order_id,
+                    position_id,
+                    deal_time.isoformat(),
+                    symbol,
+                    action,
+                    entry,
+                    volume,
+                    price,
+                    profit,
+                    commission,
+                    swap,
+                    magic,
+                    comment,
+                    raw_json,
+                ),
+            )
+            connection.commit()
+            return int(cursor.lastrowid)
+
+    def latest(self, limit: int = 20, *, include_payload: bool = False) -> list[dict[str, object]]:
+        payload_column = ", payload_json" if include_payload else ""
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                f"""
+                SELECT id, created_at, source, symbol, price, spread, action, score,
+                       confidence, risk_level, risk_allowed, lot_size, stop_loss,
+                       take_profit, execution_accepted, execution_order_id,
+                       execution_message,
+                       requested_price, filled_price, slippage, latency_ms,
+                       spread_at_send, order_check_retcode, order_send_retcode,
+                       order_check_comment, order_send_comment
+                       {payload_column}
+                FROM decisions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        decisions = [dict(row) for row in rows]
+        if include_payload:
+            for decision in decisions:
+                decision["payload"] = _parse_payload(str(decision.pop("payload_json", "{}")))
+        return decisions
+
+    def latest_explanations(self, limit: int = 10) -> list[dict[str, object]]:
+        explanations: list[dict[str, object]] = []
+        for decision in self.latest(limit=limit, include_payload=True):
+            payload = decision.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            signal = _payload_dict(payload.get("signal"))
+            risk = _payload_dict(payload.get("risk"))
+            horizon = _payload_dict(payload.get("horizon"))
+            knowledge = _payload_dict(payload.get("knowledge"))
+            agent_votes = _agent_votes(signal.get("agent_decisions"))
+            risk_reason = str(risk.get("reason") or "")
+            risk_allowed = bool(decision["risk_allowed"])
+            signal_reasons = [str(item) for item in signal.get("reasons", []) if str(item)]
+            forecast = _payload_dict(signal.get("forecast"))
+            explanations.append(
+                {
+                    "id": decision["id"],
+                    "created_at": decision["created_at"],
+                    "source": decision["source"],
+                    "symbol": decision["symbol"],
+                    "action": decision["action"],
+                    "price": decision["price"],
+                    "spread": decision["spread"],
+                    "score": decision["score"],
+                    "confidence": decision["confidence"],
+                    "risk_level": decision["risk_level"],
+                    "risk_allowed": risk_allowed,
+                    "risk_veto": not risk_allowed,
+                    "risk_reason": risk_reason,
+                    "risk_controls": risk.get("controls", []),
+                    "calendar_veto": (not risk_allowed) and "high-impact news" in risk_reason.lower(),
+                    "calendar_control": risk_allowed and "high-impact news" in risk_reason.lower(),
+                    "spread_filter": _spread_filter(decision, risk_reason, risk_allowed),
+                    "trend_filters": _trend_filters(agent_votes, signal_reasons),
+                    "forecast": forecast,
+                    "execution": {
+                        "accepted": bool(decision["execution_accepted"]),
+                        "order_id": decision["execution_order_id"],
+                        "message": decision.get("execution_message"),
+                        "requested_price": decision.get("requested_price"),
+                        "filled_price": decision.get("filled_price"),
+                        "slippage": decision.get("slippage"),
+                        "latency_ms": decision.get("latency_ms"),
+                        "spread_at_send": decision.get("spread_at_send"),
+                        "order_check_retcode": decision.get("order_check_retcode"),
+                        "order_send_retcode": decision.get("order_send_retcode"),
+                        "order_check_comment": decision.get("order_check_comment"),
+                        "order_send_comment": decision.get("order_send_comment"),
+                    },
+                    "agent_votes": agent_votes,
+                    "signal_reasons": signal_reasons,
+                    "horizon": {
+                        "horizon": horizon.get("horizon"),
+                        "confidence": horizon.get("confidence"),
+                        "warnings": horizon.get("warnings", []),
+                        "notes": horizon.get("notes", []),
+                    },
+                    "knowledge": {
+                        "warnings": knowledge.get("warnings", []),
+                        "notes": knowledge.get("notes", []),
+                    },
+                }
+            )
+        return explanations
+
+    def execution_analytics(self, limit: int = 100) -> dict[str, object]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM (
+                    SELECT id, created_at, source, symbol, action, lot_size,
+                           execution_accepted, execution_order_id,
+                           execution_message,
+                           requested_price, filled_price, slippage, latency_ms,
+                           spread_at_send, order_check_retcode, order_send_retcode,
+                           order_check_comment, order_send_comment,
+                           'decision' AS record_type
+                    FROM decisions
+                    WHERE execution_order_id IS NOT NULL
+                       OR requested_price IS NOT NULL
+                       OR order_check_retcode IS NOT NULL
+                       OR order_send_retcode IS NOT NULL
+                       OR (risk_allowed = 1 AND execution_accepted = 0 AND execution_message IS NOT NULL)
+                    UNION ALL
+                    SELECT id, created_at, source, symbol, action, lot_size,
+                           execution_accepted, execution_order_id,
+                           execution_message,
+                           requested_price, filled_price, slippage, latency_ms,
+                           spread_at_send, order_check_retcode, order_send_retcode,
+                           order_check_comment, order_send_comment,
+                           'execution_event' AS record_type
+                    FROM execution_events
+                )
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        accepted = [item for item in items if bool(item["execution_accepted"])]
+        rejected = [item for item in items if not bool(item["execution_accepted"])]
+        slippages = [float(item["slippage"]) for item in accepted if item.get("slippage") is not None]
+        latencies = [int(item["latency_ms"]) for item in items if item.get("latency_ms") is not None]
+        spreads = [float(item["spread_at_send"]) for item in items if item.get("spread_at_send") is not None]
+        return {
+            "limit": max(1, limit),
+            "total": len(items),
+            "accepted": len(accepted),
+            "rejected": len(rejected),
+            "missing_telemetry": sum(1 for item in items if item.get("requested_price") is None),
+            "avg_slippage": _avg(slippages),
+            "max_slippage": round(max(slippages), 5) if slippages else None,
+            "avg_latency_ms": _avg(latencies),
+            "max_latency_ms": max(latencies) if latencies else None,
+            "avg_spread_at_send": _avg(spreads),
+            "order_check_retcode_counts": _value_counts(item.get("order_check_retcode") for item in items),
+            "order_send_retcode_counts": _value_counts(item.get("order_send_retcode") for item in items),
+            "items": items,
+        }
+
+    def journal_analytics(self, limit: int = 1000) -> dict[str, object]:
+        limit = max(1, min(limit, 10_000))
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            decision_rows = connection.execute(
+                """
+                SELECT id, created_at, source, symbol, price, spread, action, score,
+                       risk_level, risk_allowed, execution_accepted, execution_order_id,
+                       execution_message, spread_at_send, payload_json
+                FROM decisions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            outcome_rows = connection.execute(
+                """
+                SELECT o.id, o.decision_id, o.horizon_minutes, o.evaluated_at,
+                       o.price_after, o.move_points, o.direction_correct,
+                       d.created_at, d.source, d.symbol, d.price AS price_before,
+                       d.spread, d.spread_at_send, d.action, d.score, d.risk_level,
+                       d.risk_allowed, d.execution_accepted, d.execution_order_id,
+                       d.payload_json
+                FROM outcomes o
+                JOIN decisions d ON d.id = o.decision_id
+                ORDER BY o.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        decisions = [self._analytics_decision(dict(row)) for row in decision_rows]
+        outcomes = [self._analytics_outcome(dict(row)) for row in outcome_rows]
+        directional = [item for item in outcomes if item["direction_correct"] is not None]
+        executed_directional = [item for item in directional if bool(item.get("execution_accepted"))]
+        blocked_directional = [
+            item
+            for item in directional
+            if not bool(item.get("execution_accepted")) and not bool(item.get("risk_allowed"))
+        ]
+        public_outcomes = [_without_payload(item) for item in outcomes]
+        blocked = [item for item in decisions if not bool(item["risk_allowed"])]
+        accepted = [item for item in decisions if bool(item["execution_accepted"]) and item["action"] != "NO_TRADE"]
+        return {
+            "limit": limit,
+            "decision_count": len(decisions),
+            "blocked_count": len(blocked),
+            "accepted_trade_count": len(accepted),
+            "outcome_count": len(outcomes),
+            "directional_outcome_count": len(directional),
+            "executed_directional_outcome_count": len(executed_directional),
+            "blocked_directional_outcome_count": len(blocked_directional),
+            "block_reasons": _top_block_reasons(blocked),
+            "profit_loss": _profit_loss_summary(executed_directional),
+            "executed_trade_quality": _profit_loss_summary(executed_directional),
+            "signal_quality": _profit_loss_summary(directional),
+            "blocked_signal_quality": _profit_loss_summary(blocked_directional),
+            "recent_outcomes": public_outcomes[:100],
+            "spread_win_loss": _spread_win_loss(executed_directional),
+            "horizon_performance": _group_performance(executed_directional, "horizon"),
+            "score_performance": _score_performance(executed_directional),
+            "action_performance": _group_performance(executed_directional, "action"),
+            "signal_horizon_performance": _group_performance(directional, "horizon"),
+            "signal_score_performance": _score_performance(directional),
+            "signal_action_performance": _group_performance(directional, "action"),
+            "agent_scorecard": _agent_scorecard(outcomes),
+            "recent_blocked": blocked[:100],
+            "recent_accepted": accepted[:100],
+            "deal_analytics": self.deal_analytics(limit=100),
+        }
+
+    def signal_quality_report(self, limit: int = 2000) -> dict[str, object]:
+        analytics = self.journal_analytics(limit=limit)
+        signal_horizon = analytics["signal_horizon_performance"]
+        signal_score = analytics["signal_score_performance"]
+        signal_action = analytics["signal_action_performance"]
+        executed_horizon = analytics["horizon_performance"]
+        executed_score = analytics["score_performance"]
+        return {
+            "limit": analytics["limit"],
+            "decision_count": analytics["decision_count"],
+            "accepted_trade_count": analytics["accepted_trade_count"],
+            "outcome_count": analytics["outcome_count"],
+            "executed_trade_quality": analytics["executed_trade_quality"],
+            "all_signal_quality": analytics["signal_quality"],
+            "best_signal_horizons": _positive_rows(signal_horizon, "horizon"),
+            "best_signal_score_buckets": _positive_rows(signal_score, "score_bucket"),
+            "best_signal_actions": _positive_rows(signal_action, "action"),
+            "best_executed_horizons": _positive_rows(executed_horizon, "horizon"),
+            "best_executed_score_buckets": _positive_rows(executed_score, "score_bucket"),
+            "top_block_reasons": analytics["block_reasons"][:10],
+            "agent_scorecard": analytics["agent_scorecard"][:10],
+        }
+
+    def deal_analytics(self, limit: int = 100) -> dict[str, object]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            all_rows = connection.execute(
+                """
+                SELECT profit, commission, swap
+                FROM deal_events
+                """
+            ).fetchall()
+            rows = connection.execute(
+                """
+                SELECT id, ticket, synced_at, source, order_id, position_id, deal_time,
+                       symbol, action, entry, volume, price, profit, commission,
+                       swap, magic, comment
+                FROM deal_events
+                ORDER BY deal_time DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        realized = [
+            float(row["profit"] or 0.0)
+            + float(row["commission"] or 0.0)
+            + float(row["swap"] or 0.0)
+            for row in all_rows
+        ]
+        wins = [value for value in realized if value > 0]
+        losses = [value for value in realized if value < 0]
+        return {
+            "limit": max(1, limit),
+            "total": len(all_rows),
+            "returned": len(items),
+            "net_pnl": round(sum(realized), 2) if realized else 0.0,
+            "wins": len(wins),
+            "losses": len(losses),
+            "winrate_pct": round(len(wins) / (len(wins) + len(losses)) * 100.0, 2) if wins or losses else None,
+            "avg_win": _avg(wins),
+            "avg_loss": _avg(losses),
+            "items": items,
+        }
+
+    def _analytics_decision(self, row: dict[str, object]) -> dict[str, object]:
+        payload = _parse_payload(str(row.pop("payload_json", "{}")))
+        risk = _payload_dict(payload.get("risk"))
+        horizon = _payload_dict(payload.get("horizon"))
+        risk_reason = str(risk.get("reason") or row.get("execution_message") or "")
+        return {
+            **row,
+            "risk_allowed": bool(row.get("risk_allowed")),
+            "execution_accepted": bool(row.get("execution_accepted")),
+            "risk_reason": risk_reason,
+            "block_category": _block_category(risk_reason),
+            "horizon": str(horizon.get("horizon") or "UNKNOWN"),
+            "score_bucket": _score_bucket(row.get("score")),
+            "spread_points": _spread_points(row.get("spread")),
+            "spread_at_send_points": _spread_points(row.get("spread_at_send")),
+        }
+
+    def _analytics_outcome(self, row: dict[str, object]) -> dict[str, object]:
+        payload = _parse_payload(str(row.pop("payload_json", "{}")))
+        horizon = _payload_dict(payload.get("horizon"))
+        direction_correct = row.get("direction_correct")
+        return {
+            **row,
+            "risk_allowed": bool(row.get("risk_allowed")),
+            "execution_accepted": bool(row.get("execution_accepted")),
+            "direction_correct": None if direction_correct is None else bool(direction_correct),
+            "outcome": "open" if direction_correct is None else "win" if bool(direction_correct) else "loss",
+            "horizon": str(horizon.get("horizon") or "UNKNOWN"),
+            "outcome_horizon": _horizon_label(int(row["horizon_minutes"])),
+            "score_bucket": _score_bucket(row.get("score")),
+            "spread_points": _spread_points(row.get("spread")),
+            "spread_at_send_points": _spread_points(row.get("spread_at_send")),
+            "signed_result_points": _signed_result_points(str(row.get("action") or ""), row.get("move_points")),
+            "payload": payload,
+        }
+
+    def pending_outcomes(self, *, horizon_minutes: int, now: datetime | None = None, limit: int = 200) -> list[dict[str, object]]:
+        current = now or datetime.now(timezone.utc)
+        cutoff = current.timestamp() - horizon_minutes * 60
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT d.id, d.created_at, d.symbol, d.price, d.action, d.score, d.risk_allowed
+                FROM decisions d
+                LEFT JOIN outcomes o
+                  ON o.decision_id = d.id AND o.horizon_minutes = ?
+                WHERE o.id IS NULL
+                ORDER BY d.id ASC
+                LIMIT ?
+                """,
+                (horizon_minutes, limit),
+            ).fetchall()
+        return [
+            dict(row)
+            for row in rows
+            if datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00")).timestamp() <= cutoff
+        ]
+
+    def record_outcome(
+        self,
+        *,
+        decision_id: int,
+        horizon_minutes: int,
+        evaluated_at: datetime,
+        price_after: float,
+        move_points: float,
+        direction_correct: bool | None,
+    ) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR REPLACE INTO outcomes (
+                    decision_id,
+                    horizon_minutes,
+                    evaluated_at,
+                    price_after,
+                    move_points,
+                    direction_correct
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision_id,
+                    horizon_minutes,
+                    evaluated_at.isoformat(),
+                    price_after,
+                    move_points,
+                    None if direction_correct is None else int(direction_correct),
+                ),
+            )
+            connection.commit()
+            return int(cursor.lastrowid)
+
+    def daily_report(self, day: str | None = None) -> dict[str, object]:
+        report_day = day or datetime.now(timezone.utc).date().isoformat()
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            deal_rows = connection.execute(
+                """
+                SELECT ticket, deal_time, symbol, action, entry, volume, price,
+                       profit, commission, swap, position_id, comment
+                FROM deal_events
+                WHERE substr(deal_time, 1, 10) = ?
+                ORDER BY deal_time DESC, id DESC
+                """,
+                (report_day,),
+            ).fetchall()
+            decision_rows = connection.execute(
+                """
+                SELECT id, created_at, source, symbol, action, score, risk_level,
+                       risk_allowed, lot_size, stop_loss, take_profit,
+                       execution_accepted, execution_order_id, payload_json
+                FROM decisions
+                WHERE substr(created_at, 1, 10) = ?
+                ORDER BY id DESC
+                LIMIT 300
+                """,
+                (report_day,),
+            ).fetchall()
+
+        deals = [dict(row) for row in deal_rows]
+        close_deals = [item for item in deals if str(item.get("entry") or "").upper() in {"OUT", "OUT_BY"}]
+        realized_values = [
+            float(item.get("profit") or 0.0) + float(item.get("commission") or 0.0) + float(item.get("swap") or 0.0)
+            for item in close_deals
+        ]
+        decisions = []
+        block_counts: Counter[str] = Counter()
+        entry_reasons: list[dict[str, object]] = []
+        for row in decision_rows:
+            item = dict(row)
+            payload = _parse_payload(str(item.pop("payload_json", "{}")))
+            risk = _payload_dict(payload.get("risk"))
+            signal = _payload_dict(payload.get("signal"))
+            horizon = _payload_dict(payload.get("horizon"))
+            risk_reason = str(risk.get("reason") or "")
+            item["risk_reason"] = risk_reason
+            item["horizon"] = horizon.get("horizon")
+            item["signal_reasons"] = signal.get("reasons", []) if isinstance(signal.get("reasons"), list) else []
+            decisions.append(item)
+            if not bool(item.get("risk_allowed")):
+                block_counts[_block_category(risk_reason)] += 1
+            if bool(item.get("execution_accepted")) and item.get("action") in {"BUY", "SELL"}:
+                entry_reasons.append(
+                    {
+                        "id": item.get("id"),
+                        "time": item.get("created_at"),
+                        "source": item.get("source"),
+                        "symbol": item.get("symbol"),
+                        "action": item.get("action"),
+                        "score": item.get("score"),
+                        "risk_level": item.get("risk_level"),
+                        "lot_size": item.get("lot_size"),
+                        "stop_loss": item.get("stop_loss"),
+                        "take_profit": item.get("take_profit"),
+                        "horizon": item.get("horizon"),
+                        "why": risk_reason or "; ".join(str(reason) for reason in item["signal_reasons"][:3]),
+                    }
+                )
+
+        wins = [value for value in realized_values if value > 0]
+        losses = [value for value in realized_values if value < 0]
+        return {
+            "day": report_day,
+            "realized_pnl": round(sum(realized_values), 2),
+            "gross_profit": round(sum(wins), 2),
+            "gross_loss": round(sum(losses), 2),
+            "closed_deals": len(close_deals),
+            "winning_closes": len(wins),
+            "losing_closes": len(losses),
+            "entry_deals": sum(1 for item in deals if str(item.get("entry") or "").upper() == "IN"),
+            "decision_count": len(decisions),
+            "accepted_trade_count": len(entry_reasons),
+            "blocked_count": sum(block_counts.values()),
+            "top_block_reasons": [
+                {"category": category, "count": count}
+                for category, count in block_counts.most_common(8)
+            ],
+            "entry_reasons": entry_reasons[:10],
+            "recent_deals": deals[:20],
+        }
+
+    def latest_outcomes(self, limit: int = 50) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT o.id, o.decision_id, o.horizon_minutes, o.evaluated_at,
+                       o.price_after, o.move_points, o.direction_correct,
+                       d.symbol, d.action, d.score, d.price AS price_before
+                FROM outcomes o
+                JOIN decisions d ON d.id = o.decision_id
+                ORDER BY o.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def forward_stats(self) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT o.horizon_minutes, o.move_points, o.direction_correct,
+                       d.action, d.risk_allowed
+                FROM outcomes o
+                JOIN decisions d ON d.id = o.decision_id
+                ORDER BY o.horizon_minutes ASC, o.id ASC
+                """
+            ).fetchall()
+        groups: dict[int, list[dict[str, object]]] = defaultdict(list)
+        for row in rows:
+            groups[int(row["horizon_minutes"])].append(dict(row))
+        stats: list[dict[str, object]] = []
+        for horizon_minutes in sorted(groups):
+            items = groups[horizon_minutes]
+            directional = [item for item in items if item["direction_correct"] is not None]
+            correct = [item for item in directional if bool(item["direction_correct"])]
+            moves = [float(item["move_points"]) for item in items]
+            action_counts = Counter(str(item["action"]) for item in items)
+            stats.append(
+                {
+                    "horizon_minutes": horizon_minutes,
+                    "label": _horizon_label(horizon_minutes),
+                    "total": len(items),
+                    "directional_total": len(directional),
+                    "direction_correct": len(correct),
+                    "direction_accuracy_pct": round(len(correct) / len(directional) * 100, 2) if directional else None,
+                    "avg_move_points": round(sum(moves) / len(moves), 3) if moves else None,
+                    "avg_abs_move_points": round(sum(abs(move) for move in moves) / len(moves), 3) if moves else None,
+                    "action_counts": dict(action_counts),
+                    "risk_allowed_count": sum(1 for item in items if bool(item["risk_allowed"])),
+                }
+            )
+        return stats
+
+    def _init_db(self) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    price REAL NOT NULL,
+                    spread REAL NOT NULL,
+                    action TEXT NOT NULL,
+                    score REAL NOT NULL,
+                    confidence INTEGER NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    risk_allowed INTEGER NOT NULL,
+                    lot_size REAL NOT NULL,
+                    stop_loss REAL,
+                    take_profit REAL,
+                    execution_accepted INTEGER NOT NULL,
+                    execution_order_id TEXT,
+                    execution_message TEXT,
+                    requested_price REAL,
+                    filled_price REAL,
+                    slippage REAL,
+                    latency_ms INTEGER,
+                    spread_at_send REAL,
+                    order_check_retcode INTEGER,
+                    order_send_retcode INTEGER,
+                    order_check_comment TEXT,
+                    order_send_comment TEXT,
+                    payload_json TEXT NOT NULL
+                )
+                """
+            )
+            _ensure_columns(
+                connection,
+                "decisions",
+                {
+                    "requested_price": "REAL",
+                    "execution_message": "TEXT",
+                    "filled_price": "REAL",
+                    "slippage": "REAL",
+                    "latency_ms": "INTEGER",
+                    "spread_at_send": "REAL",
+                    "order_check_retcode": "INTEGER",
+                    "order_send_retcode": "INTEGER",
+                    "order_check_comment": "TEXT",
+                    "order_send_comment": "TEXT",
+                },
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS execution_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    lot_size REAL,
+                    execution_accepted INTEGER NOT NULL,
+                    execution_order_id TEXT,
+                    execution_message TEXT,
+                    requested_price REAL,
+                    filled_price REAL,
+                    slippage REAL,
+                    latency_ms INTEGER,
+                    spread_at_send REAL,
+                    order_check_retcode INTEGER,
+                    order_send_retcode INTEGER,
+                    order_check_comment TEXT,
+                    order_send_comment TEXT
+                )
+                """
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created_at)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_decisions_symbol ON decisions(symbol)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_execution_events_created ON execution_events(created_at)")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deal_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket TEXT NOT NULL UNIQUE,
+                    synced_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    order_id TEXT,
+                    position_id TEXT,
+                    deal_time TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    entry TEXT NOT NULL,
+                    volume REAL NOT NULL,
+                    price REAL NOT NULL,
+                    profit REAL NOT NULL,
+                    commission REAL NOT NULL,
+                    swap REAL NOT NULL,
+                    magic INTEGER,
+                    comment TEXT,
+                    raw_json TEXT
+                )
+                """
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_time ON deal_events(deal_time)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_symbol ON deal_events(symbol)")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS outcomes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    decision_id INTEGER NOT NULL,
+                    horizon_minutes INTEGER NOT NULL,
+                    evaluated_at TEXT NOT NULL,
+                    price_after REAL NOT NULL,
+                    move_points REAL NOT NULL,
+                    direction_correct INTEGER,
+                    UNIQUE(decision_id, horizon_minutes)
+                )
+                """
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_outcomes_decision ON outcomes(decision_id)")
+            connection.commit()
+
+
+def _parse_payload(value: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _payload_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _without_payload(item: dict[str, object]) -> dict[str, object]:
+    return {key: value for key, value in item.items() if key != "payload"}
+
+
+def _agent_votes(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    votes: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        votes.append(
+            {
+                "agent": item.get("agent"),
+                "bias": item.get("bias"),
+                "confidence": item.get("confidence"),
+                "risk_level": item.get("risk_level"),
+                "reason": item.get("reason"),
+                "metadata": item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
+            }
+        )
+    return votes
+
+
+def _agent_scorecard(outcomes: list[dict[str, object]]) -> list[dict[str, object]]:
+    groups: dict[tuple[str, str], dict[str, object]] = {}
+    for outcome in outcomes:
+        move_points = outcome.get("move_points")
+        if move_points is None:
+            continue
+        try:
+            move = float(move_points)
+        except (TypeError, ValueError):
+            continue
+        payload = outcome.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        signal = _payload_dict(payload.get("signal"))
+        for vote in _agent_votes(signal.get("agent_decisions")):
+            bias = str(vote.get("bias") or "")
+            if bias not in {"BUY", "SELL"}:
+                continue
+            agent = str(vote.get("agent") or "unknown")
+            key = (agent, bias)
+            group = groups.setdefault(
+                key,
+                {
+                    "agent": agent,
+                    "bias": bias,
+                    "total": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "final_action_agree": 0,
+                    "final_action_conflict": 0,
+                    "blocked_supported": 0,
+                    "signed_points": [],
+                    "confidence_values": [],
+                },
+            )
+            signed = move if bias == "BUY" else -move
+            group["total"] = int(group["total"]) + 1
+            if signed > 0:
+                group["wins"] = int(group["wins"]) + 1
+            elif signed < 0:
+                group["losses"] = int(group["losses"]) + 1
+            final_action = str(outcome.get("action") or "")
+            if final_action in {"BUY", "SELL"}:
+                if final_action == bias:
+                    group["final_action_agree"] = int(group["final_action_agree"]) + 1
+                    if not bool(outcome.get("risk_allowed")):
+                        group["blocked_supported"] = int(group["blocked_supported"]) + 1
+                else:
+                    group["final_action_conflict"] = int(group["final_action_conflict"]) + 1
+            signed_points = group["signed_points"]
+            if isinstance(signed_points, list):
+                signed_points.append(signed)
+            confidence_values = group["confidence_values"]
+            if isinstance(confidence_values, list) and vote.get("confidence") is not None:
+                try:
+                    confidence_values.append(float(vote.get("confidence") or 0.0))
+                except (TypeError, ValueError):
+                    pass
+
+    rows: list[dict[str, object]] = []
+    for group in groups.values():
+        total = int(group["total"])
+        wins = int(group["wins"])
+        signed_points = group.pop("signed_points")
+        confidence_values = group.pop("confidence_values")
+        avg_signed = _avg([float(item) for item in signed_points]) if isinstance(signed_points, list) else None
+        avg_confidence = _avg([float(item) for item in confidence_values]) if isinstance(confidence_values, list) else None
+        rows.append(
+            {
+                **group,
+                "winrate_pct": round(wins / total * 100.0, 2) if total else None,
+                "final_action_agreement_pct": round(int(group["final_action_agree"]) / total * 100.0, 2) if total else None,
+                "avg_signed_points": avg_signed,
+                "avg_confidence": avg_confidence,
+            }
+        )
+    return sorted(rows, key=lambda row: (row["winrate_pct"] if row["winrate_pct"] is not None else -1, row["total"]), reverse=True)
+
+
+def _spread_filter(decision: dict[str, object], risk_reason: str, risk_allowed: bool) -> dict[str, object]:
+    lowered_reason = risk_reason.lower()
+    blocked = (not risk_allowed) and (
+        "spread too high" in lowered_reason or "spread above limit" in lowered_reason
+    )
+    controlled = risk_allowed and ("wide spread" in lowered_reason or "spread override" in lowered_reason)
+    return {
+        "spread": decision.get("spread"),
+        "blocked": blocked,
+        "controlled": controlled,
+        "reason": risk_reason if blocked or controlled else "",
+    }
+
+
+def _trend_filters(agent_votes: list[dict[str, object]], signal_reasons: list[str]) -> list[dict[str, object]]:
+    filters: list[dict[str, object]] = []
+    for vote in agent_votes:
+        agent = str(vote.get("agent") or "")
+        metadata = vote.get("metadata") if isinstance(vote.get("metadata"), dict) else {}
+        if agent in {"technical", "ai_technical"} or any(key in metadata for key in ("trend", "ema_fast", "ema_slow", "rsi")):
+            filters.append(
+                {
+                    "agent": agent,
+                    "bias": vote.get("bias"),
+                    "confidence": vote.get("confidence"),
+                    "reason": vote.get("reason"),
+                    "metadata": metadata,
+                }
+            )
+    if filters:
+        return filters
+    return [{"agent": "signal", "reason": reason} for reason in signal_reasons if "trend" in reason.lower()]
+
+
+def _horizon_label(minutes: int) -> str:
+    labels = {15: "15m", 60: "1h", 240: "4h", 1440: "1d"}
+    return labels.get(minutes, f"{minutes}m")
+
+
+def _block_category(reason: str) -> str:
+    lowered = reason.lower()
+    if not lowered:
+        return "unknown"
+    checks = [
+        ("no trade signal", "no trade signal"),
+        ("signal score below threshold", "signal score below threshold"),
+        ("max open positions", "max open positions"),
+        ("without sl/tp", "missing SL/TP"),
+        ("pyramiding blocked", "pyramiding"),
+        ("max trades per day", "daily trade cap"),
+        ("max trades per month", "monthly trade cap"),
+        ("daily loss limit", "daily loss limit"),
+        ("floating loss limit", "floating loss limit"),
+        ("portfolio risk budget", "portfolio risk budget"),
+        ("risk budget too small", "risk budget too small"),
+        ("lot size rounded", "lot rounded to zero"),
+        ("account is not demo", "non-demo account"),
+        ("spread above limit", "spread"),
+    ]
+    for marker, category in checks:
+        if marker in lowered:
+            return category
+    return reason.split(":", 1)[0][:80]
+
+
+def _score_bucket(value: object) -> str:
+    try:
+        score = abs(float(value or 0.0))
+    except (TypeError, ValueError):
+        return "unknown"
+    if score < 60:
+        return "<60"
+    if score < 70:
+        return "60-69"
+    if score < 80:
+        return "70-79"
+    if score < 90:
+        return "80-89"
+    return "90+"
+
+
+def _spread_points(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return round(float(value) / 0.01, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _signed_result_points(action: str, move_points: object) -> float | None:
+    if move_points is None:
+        return None
+    try:
+        move = float(move_points)
+    except (TypeError, ValueError):
+        return None
+    if action == "SELL":
+        return round(-move, 2)
+    if action == "BUY":
+        return round(move, 2)
+    return None
+
+
+def _top_block_reasons(items: list[dict[str, object]]) -> list[dict[str, object]]:
+    groups: dict[str, dict[str, object]] = {}
+    for item in items:
+        category = str(item.get("block_category") or "unknown")
+        group = groups.setdefault(
+            category,
+            {
+                "category": category,
+                "count": 0,
+                "latest_reason": "",
+                "latest_id": None,
+                "actions": Counter(),
+            },
+        )
+        group["count"] = int(group["count"]) + 1
+        if not group["latest_reason"]:
+            group["latest_reason"] = item.get("risk_reason") or ""
+            group["latest_id"] = item.get("id")
+        actions = group["actions"]
+        if isinstance(actions, Counter):
+            actions[str(item.get("action") or "UNKNOWN")] += 1
+    rows = []
+    for group in groups.values():
+        actions = group.pop("actions")
+        if isinstance(actions, Counter):
+            group["actions"] = dict(actions)
+        rows.append(group)
+    return sorted(rows, key=lambda row: int(row["count"]), reverse=True)
+
+
+def _profit_loss_summary(items: list[dict[str, object]]) -> dict[str, object]:
+    wins = [item for item in items if item.get("direction_correct") is True]
+    losses = [item for item in items if item.get("direction_correct") is False]
+    signed = [float(item["signed_result_points"]) for item in items if item.get("signed_result_points") is not None]
+    return {
+        "total": len(items),
+        "wins": len(wins),
+        "losses": len(losses),
+        "winrate_pct": round(len(wins) / len(items) * 100.0, 2) if items else None,
+        "avg_signed_points": round(sum(signed) / len(signed), 2) if signed else None,
+        "best_points": round(max(signed), 2) if signed else None,
+        "worst_points": round(min(signed), 2) if signed else None,
+    }
+
+
+def _spread_win_loss(items: list[dict[str, object]]) -> list[dict[str, object]]:
+    rows = []
+    for label, selected in (("win", [item for item in items if item.get("direction_correct") is True]), ("loss", [item for item in items if item.get("direction_correct") is False])):
+        decision_spreads = [float(item["spread_points"]) for item in selected if item.get("spread_points") is not None]
+        send_spreads = [float(item["spread_at_send_points"]) for item in selected if item.get("spread_at_send_points") is not None]
+        rows.append(
+            {
+                "outcome": label,
+                "count": len(selected),
+                "avg_decision_spread_points": _avg(decision_spreads),
+                "avg_send_spread_points": _avg(send_spreads),
+            }
+        )
+    return rows
+
+
+def _group_performance(items: list[dict[str, object]], key: str) -> list[dict[str, object]]:
+    groups: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for item in items:
+        groups[str(item.get(key) or "UNKNOWN")].append(item)
+    rows = [_performance_row(key, label, selected) for label, selected in groups.items()]
+    return sorted(rows, key=lambda row: (row["winrate_pct"] if row["winrate_pct"] is not None else -1, row["total"]), reverse=True)
+
+
+def _score_performance(items: list[dict[str, object]]) -> list[dict[str, object]]:
+    order = {"<60": 0, "60-69": 1, "70-79": 2, "80-89": 3, "90+": 4, "unknown": 5}
+    rows = _group_performance(items, "score_bucket")
+    return sorted(rows, key=lambda row: order.get(str(row["score_bucket"]), 99))
+
+
+def _positive_rows(rows: object, label_key: str) -> list[dict[str, object]]:
+    if not isinstance(rows, list):
+        return []
+    selected = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and int(row.get("total") or 0) >= 1
+        and (row.get("avg_signed_points") is None or float(row.get("avg_signed_points") or 0.0) >= 0.0)
+    ]
+    return sorted(
+        selected,
+        key=lambda row: (
+            float(row.get("avg_signed_points") or 0.0),
+            float(row.get("winrate_pct") or 0.0),
+            int(row.get("total") or 0),
+        ),
+        reverse=True,
+    )[:10]
+
+
+def _performance_row(key: str, label: str, items: list[dict[str, object]]) -> dict[str, object]:
+    wins = [item for item in items if item.get("direction_correct") is True]
+    losses = [item for item in items if item.get("direction_correct") is False]
+    signed = [float(item["signed_result_points"]) for item in items if item.get("signed_result_points") is not None]
+    spreads = [float(item["spread_points"]) for item in items if item.get("spread_points") is not None]
+    return {
+        key: label,
+        "total": len(items),
+        "wins": len(wins),
+        "losses": len(losses),
+        "winrate_pct": round(len(wins) / len(items) * 100.0, 2) if items else None,
+        "avg_signed_points": round(sum(signed) / len(signed), 2) if signed else None,
+        "avg_spread_points": _avg(spreads),
+    }
+
+
+def _ensure_columns(connection: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    existing = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, column_type in columns.items():
+        if name not in existing:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {column_type}")
+
+
+def _avg(values: list[float] | list[int]) -> float | None:
+    return round(sum(values) / len(values), 5) if values else None
+
+
+def _value_counts(values: object) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for value in values:
+        if value is None:
+            counts["null"] += 1
+        else:
+            counts[str(value)] += 1
+    return dict(counts)

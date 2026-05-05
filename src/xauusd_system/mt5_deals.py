@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from typing import Any
+
+from xauusd_system.journal import TradeJournal
+
+
+@dataclass(frozen=True)
+class DealSyncResult:
+    symbol: str
+    from_time: str
+    to_time: str
+    scanned: int
+    imported: int
+    skipped: int
+
+
+class MT5DealSync:
+    def __init__(self, symbol: str = "GOLD", terminal_path: str | None = None, journal: TradeJournal | None = None) -> None:
+        self.symbol = symbol
+        self.terminal_path = terminal_path or os.getenv("MT5_PATH")
+        self.journal = journal or TradeJournal()
+        self.mt5: Any | None = None
+
+    def __enter__(self) -> "MT5DealSync":
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.shutdown()
+
+    def connect(self) -> None:
+        try:
+            import MetaTrader5 as mt5  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("MetaTrader5 package is not installed") from exc
+        initialized = mt5.initialize(path=self.terminal_path) if self.terminal_path else mt5.initialize()
+        if not initialized:
+            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+        self.mt5 = mt5
+
+    def shutdown(self) -> None:
+        if self.mt5 is not None:
+            self.mt5.shutdown()
+
+    def sync(self, *, days: int = 30, to_time: datetime | None = None) -> DealSyncResult:
+        mt5 = self._require_mt5()
+        end = to_time or datetime.now(timezone.utc)
+        start = end - timedelta(days=max(1, days))
+        deals = list(mt5.history_deals_get(start, end) or [])
+        imported = 0
+        skipped = 0
+        for deal in deals:
+            if str(getattr(deal, "symbol", "")) != self.symbol:
+                skipped += 1
+                continue
+            self.journal.record_deal_event(
+                source="mt5-history-deals",
+                ticket=str(getattr(deal, "ticket", "")),
+                order_id=_optional_str(getattr(deal, "order", None)),
+                position_id=_optional_str(getattr(deal, "position_id", None)),
+                deal_time=_deal_time(deal),
+                symbol=self.symbol,
+                action=_deal_action(mt5, deal),
+                entry=_deal_entry(mt5, deal),
+                volume=float(getattr(deal, "volume", 0.0) or 0.0),
+                price=float(getattr(deal, "price", 0.0) or 0.0),
+                profit=float(getattr(deal, "profit", 0.0) or 0.0),
+                commission=float(getattr(deal, "commission", 0.0) or 0.0),
+                swap=float(getattr(deal, "swap", 0.0) or 0.0),
+                magic=_optional_int(getattr(deal, "magic", None)),
+                comment=_optional_str(getattr(deal, "comment", None)),
+                raw_json=json.dumps(_deal_dict(deal), default=str),
+            )
+            imported += 1
+        return DealSyncResult(
+            symbol=self.symbol,
+            from_time=start.isoformat(),
+            to_time=end.isoformat(),
+            scanned=len(deals),
+            imported=imported,
+            skipped=skipped,
+        )
+
+    def _require_mt5(self) -> Any:
+        if self.mt5 is None:
+            raise RuntimeError("MT5 is not connected")
+        return self.mt5
+
+
+def sync_mt5_deals(*, symbol: str = "GOLD", days: int = 30, journal: TradeJournal | None = None) -> dict[str, Any]:
+    with MT5DealSync(symbol=symbol, journal=journal) as syncer:
+        return asdict(syncer.sync(days=days))
+
+
+def _deal_time(deal: Any) -> datetime:
+    raw = getattr(deal, "time", None)
+    if raw is None:
+        return datetime.now(timezone.utc)
+    return datetime.fromtimestamp(int(raw), tz=timezone.utc)
+
+
+def _deal_action(mt5: Any, deal: Any) -> str:
+    deal_type = int(getattr(deal, "type", -1))
+    if deal_type == getattr(mt5, "DEAL_TYPE_BUY", 0):
+        return "BUY"
+    if deal_type == getattr(mt5, "DEAL_TYPE_SELL", 1):
+        return "SELL"
+    return str(deal_type)
+
+
+def _deal_entry(mt5: Any, deal: Any) -> str:
+    entry = int(getattr(deal, "entry", -1))
+    mapping = {
+        getattr(mt5, "DEAL_ENTRY_IN", 0): "IN",
+        getattr(mt5, "DEAL_ENTRY_OUT", 1): "OUT",
+        getattr(mt5, "DEAL_ENTRY_INOUT", 2): "INOUT",
+        getattr(mt5, "DEAL_ENTRY_OUT_BY", 3): "OUT_BY",
+    }
+    return mapping.get(entry, str(entry))
+
+
+def _optional_str(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    return str(value)
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _deal_dict(deal: Any) -> dict[str, Any]:
+    if hasattr(deal, "_asdict"):
+        value = deal._asdict()
+        return dict(value) if isinstance(value, dict) else {}
+    return {
+        key: getattr(deal, key)
+        for key in dir(deal)
+        if not key.startswith("_") and not callable(getattr(deal, key))
+    }

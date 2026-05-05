@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+from datetime import datetime, time, timezone
+import os
+from typing import Any
+
+from xauusd_system.models import AccountState
+
+
+class MT5AccountReader:
+    def __init__(self, symbol: str = "GOLD", terminal_path: str | None = None, contract_size: float = 100.0) -> None:
+        self.symbol = symbol
+        self.terminal_path = terminal_path or os.getenv("MT5_PATH")
+        self.contract_size = contract_size
+        self.mt5: Any | None = None
+
+    def __enter__(self) -> "MT5AccountReader":
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.shutdown()
+
+    def connect(self) -> None:
+        try:
+            import MetaTrader5 as mt5  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("MetaTrader5 package is not installed") from exc
+        initialized = mt5.initialize(path=self.terminal_path) if self.terminal_path else mt5.initialize()
+        if not initialized:
+            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+        self.mt5 = mt5
+
+    def shutdown(self) -> None:
+        if self.mt5 is not None:
+            self.mt5.shutdown()
+
+    def account_state(self) -> AccountState:
+        mt5 = self._require_mt5()
+        account = mt5.account_info()
+        if account is None:
+            raise RuntimeError("No MT5 account is connected.")
+
+        positions = list(mt5.positions_get(symbol=self.symbol) or [])
+        now = datetime.now(timezone.utc)
+        day_start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+        month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+        day_deals = list(mt5.history_deals_get(day_start, now) or [])
+        month_deals = list(mt5.history_deals_get(month_start, now) or [])
+
+        return AccountState(
+            balance=float(account.balance),
+            equity=float(account.equity),
+            daily_realized_pnl=round(_realized_pnl(day_deals, self.symbol), 2),
+            floating_pnl=round(sum(float(position.profit) for position in positions), 2),
+            open_risk_amount=round(_open_risk_amount(positions, self.contract_size), 2),
+            open_lot_size=round(sum(float(getattr(position, "volume", 0.0) or 0.0) for position in positions), 2),
+            open_positions=len(positions),
+            positions_without_sl_tp=sum(1 for position in positions if float(position.sl or 0.0) <= 0 or float(position.tp or 0.0) <= 0),
+            trades_today=_entry_deal_count(day_deals, self.symbol),
+            trades_this_month=_entry_deal_count(month_deals, self.symbol),
+            is_demo=account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO,
+        )
+
+    def _require_mt5(self) -> Any:
+        if self.mt5 is None:
+            raise RuntimeError("MT5 is not connected")
+        return self.mt5
+
+
+def _realized_pnl(deals: list[Any], symbol: str) -> float:
+    total = 0.0
+    for deal in deals:
+        if getattr(deal, "symbol", "") != symbol:
+            continue
+        total += float(getattr(deal, "profit", 0.0) or 0.0)
+        total += float(getattr(deal, "commission", 0.0) or 0.0)
+        total += float(getattr(deal, "swap", 0.0) or 0.0)
+    return total
+
+
+def _entry_deal_count(deals: list[Any], symbol: str) -> int:
+    count = 0
+    for deal in deals:
+        if getattr(deal, "symbol", "") != symbol:
+            continue
+        entry = int(getattr(deal, "entry", -1))
+        if entry in {0, 2}:
+            count += 1
+    return count
+
+
+def _open_risk_amount(positions: list[Any], contract_size: float) -> float:
+    total = 0.0
+    for position in positions:
+        sl = float(getattr(position, "sl", 0.0) or 0.0)
+        if sl <= 0:
+            continue
+        price_open = float(getattr(position, "price_open", 0.0) or 0.0)
+        position_type = int(getattr(position, "type", -1))
+        volume = float(getattr(position, "volume", 0.0) or 0.0)
+        if position_type == 0:
+            risk_distance = max(price_open - sl, 0.0)
+        elif position_type == 1:
+            risk_distance = max(sl - price_open, 0.0)
+        else:
+            risk_distance = abs(price_open - sl)
+        total += risk_distance * volume * contract_size
+    return total

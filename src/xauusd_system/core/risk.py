@@ -1,0 +1,415 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from xauusd_system.config import RiskConfig, SymbolConfig
+from xauusd_system.models import (
+    AccountState,
+    CompositeSignal,
+    MarketSnapshot,
+    PoliticalRegime,
+    RiskDecision,
+    RiskLevel,
+    TradeAction,
+)
+
+
+class RiskEngine:
+    def __init__(self, symbol_config: SymbolConfig, risk_config: RiskConfig) -> None:
+        self.symbol_config = symbol_config
+        self.risk_config = risk_config
+
+    def evaluate(self, signal: CompositeSignal, snapshot: MarketSnapshot, account: AccountState) -> RiskDecision:
+        if signal.action == TradeAction.NO_TRADE:
+            return RiskDecision(False, TradeAction.NO_TRADE, f"no trade signal: score={signal.score}")
+
+        if self.risk_config.require_demo_account and not account.is_demo:
+            return RiskDecision(False, TradeAction.NO_TRADE, "blocked: account is not demo")
+
+        controls: list[str] = []
+        risk_multiplier = 1.0
+        stop_multiplier = 1.0
+
+        if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_now:
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                "high-impact news active: entry blocked",
+                controls=["news gate: high-impact event active"],
+            )
+
+        if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_soon:
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                "high-impact news soon: entry blocked",
+                controls=["news gate: high-impact event soon"],
+            )
+
+        if (
+            self.risk_config.block_high_political_risk
+            and snapshot.political.regime in {PoliticalRegime.HIGH, PoliticalRegime.EXTREME}
+        ):
+            if snapshot.political.regime == PoliticalRegime.EXTREME:
+                controls.append(f"extreme political risk: risk unchanged, stop x1.50 ({snapshot.political.manual_note})")
+                stop_multiplier *= 1.50
+            else:
+                controls.append(f"high political risk: risk unchanged, stop x1.25 ({snapshot.political.manual_note})")
+                stop_multiplier *= 1.25
+
+        if abs(signal.score) < self.risk_config.min_signal_score:
+            return RiskDecision(False, TradeAction.NO_TRADE, "signal score below threshold")
+
+        if account.open_positions >= self.risk_config.max_open_positions:
+            return RiskDecision(False, TradeAction.NO_TRADE, "max open positions reached")
+
+        available_lot = round(self.risk_config.max_total_open_lot_size - account.open_lot_size, 2)
+        if available_lot < 0.01:
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                (
+                    "max total open lot reached: "
+                    f"open_lot={account.open_lot_size:.2f} limit={self.risk_config.max_total_open_lot_size:.2f}"
+                ),
+            )
+
+        if self.risk_config.require_protected_positions and account.positions_without_sl_tp > 0:
+            return RiskDecision(False, TradeAction.NO_TRADE, "open position without SL/TP protection")
+
+        pyramiding_veto = self._pyramiding_veto(signal, snapshot, account)
+        if pyramiding_veto is not None:
+            return RiskDecision(False, TradeAction.NO_TRADE, pyramiding_veto, controls=controls)
+
+        if self.risk_config.max_trades_per_day > 0 and account.trades_today >= self.risk_config.max_trades_per_day:
+            return RiskDecision(False, TradeAction.NO_TRADE, "max trades per day reached")
+
+        if self.risk_config.max_trades_per_month > 0 and account.trades_this_month >= self.risk_config.max_trades_per_month:
+            return RiskDecision(False, TradeAction.NO_TRADE, "max trades per month reached")
+
+        daily_loss_limit = account.balance * (self.risk_config.max_daily_loss_pct / 100.0)
+        if account.daily_realized_pnl <= -daily_loss_limit:
+            return RiskDecision(False, TradeAction.NO_TRADE, "daily loss limit reached")
+
+        floating_loss_limit = account.balance * (self.risk_config.max_floating_loss_pct / 100.0)
+        if account.floating_pnl <= -floating_loss_limit:
+            return RiskDecision(False, TradeAction.NO_TRADE, "floating loss limit reached")
+
+        atr_value = self._extract_atr(signal)
+        atr_stop_distance = max(
+            atr_value * self.risk_config.atr_stop_multiplier * stop_multiplier,
+            self.symbol_config.min_stop_points * self.symbol_config.point,
+        )
+        price = snapshot.tick.ask if signal.action == TradeAction.BUY else snapshot.tick.bid
+        technical_stop = self._technical_stop(signal, snapshot, price)
+        if technical_stop is not None:
+            technical_stop_distance = abs(price - technical_stop) * stop_multiplier
+            controls.append(f"technical SL from structure: {technical_stop:.2f}")
+        else:
+            technical_stop_distance = 0.0
+        stop_distance = technical_stop_distance if technical_stop is not None else atr_stop_distance
+        if self.risk_config.micro_balance_mode and technical_stop is None:
+            micro_stop_distance = max(
+                float(self.risk_config.micro_balance_stop_distance),
+                self.symbol_config.min_stop_points * self.symbol_config.point,
+            )
+            if stop_distance > micro_stop_distance:
+                controls.append(
+                    f"micro balance stop cap: requested {stop_distance:.2f}, using {micro_stop_distance:.2f}"
+                )
+                stop_distance = micro_stop_distance
+        if stop_distance <= 0:
+            return RiskDecision(False, TradeAction.NO_TRADE, "invalid stop distance")
+
+        slot_risk_pct = self._position_slot_risk_pct(account.open_positions)
+        base_trade_risk_pct = min(self.risk_config.risk_per_trade_pct, slot_risk_pct)
+        base_risk_amount = account.equity * (base_trade_risk_pct / 100.0)
+        if self.risk_config.position_risk_budget_pcts:
+            controls.append(
+                f"position risk slot #{account.open_positions + 1}: "
+                f"{base_trade_risk_pct:.2f}% cap"
+            )
+        risk_amount = base_risk_amount * risk_multiplier
+        total_risk_limit = account.equity * (self.risk_config.max_total_open_risk_pct / 100.0)
+        available_portfolio_risk = max(total_risk_limit - account.open_risk_amount, 0.0)
+        if available_portfolio_risk <= 0:
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                f"portfolio risk budget reached: open_risk={account.open_risk_amount:.2f} limit={total_risk_limit:.2f}",
+                controls=controls,
+            )
+        if risk_amount > available_portfolio_risk:
+            controls.append(
+                f"portfolio risk cap: requested {risk_amount:.2f}, available {available_portfolio_risk:.2f}"
+            )
+            risk_amount = available_portfolio_risk
+        if signal.risk_level == RiskLevel.HIGH:
+            controls.append(f"signal risk HIGH: risk x{self.risk_config.reduce_lot_on_high_political_risk:.2f}")
+            risk_amount *= self.risk_config.reduce_lot_on_high_political_risk
+        elif signal.risk_level == RiskLevel.EXTREME:
+            controls.append("signal risk EXTREME: risk unchanged")
+
+        raw_lot_size = self._raw_lot_size(risk_amount, stop_distance)
+        min_lot_risk = 0.01 * stop_distance * self.symbol_config.contract_size
+        if raw_lot_size < 0.01 and risk_amount < min_lot_risk:
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                f"risk budget too small for 0.01 lot: available={risk_amount:.2f} required={min_lot_risk:.2f}",
+                controls=controls,
+            )
+        lot_size = self._lot_size(risk_amount, stop_distance)
+        capped_lot_size = min(lot_size, self.risk_config.max_lot_size)
+        if capped_lot_size < lot_size:
+            controls.append(f"max lot cap: requested {lot_size:.2f}, using {capped_lot_size:.2f}")
+        lot_size = capped_lot_size
+        if lot_size > available_lot:
+            controls.append(f"total lot cap: requested {lot_size:.2f}, available {available_lot:.2f}")
+            lot_size = available_lot
+        if lot_size <= 0:
+            return RiskDecision(False, TradeAction.NO_TRADE, "lot size rounded to zero")
+        actual_risk_amount = lot_size * stop_distance * self.symbol_config.contract_size
+
+        if signal.action == TradeAction.BUY:
+            stop_loss = price - stop_distance
+            fallback_take_profit = price + (stop_distance * self.risk_config.take_profit_r_multiple)
+        else:
+            stop_loss = price + stop_distance
+            fallback_take_profit = price - (stop_distance * self.risk_config.take_profit_r_multiple)
+
+        technical_target = self._technical_target(signal, snapshot, price, stop_distance)
+        if technical_target is not None:
+            take_profit = technical_target
+            controls.append(f"technical TP from structure: {technical_target:.2f}")
+        else:
+            take_profit = fallback_take_profit
+            if technical_stop is not None:
+                controls.append(f"technical TP from structure risk: {fallback_take_profit:.2f}")
+
+        return RiskDecision(
+            allowed=True,
+            action=signal.action,
+            reason="risk checks passed" if not controls else "risk controlled: " + "; ".join(controls),
+            lot_size=lot_size,
+            stop_loss=round(stop_loss, 2),
+            take_profit=round(take_profit, 2),
+            risk_amount=round(actual_risk_amount, 2),
+            controls=controls,
+        )
+
+    def _lot_size(self, risk_amount: float, stop_distance: float) -> float:
+        raw_lots = self._raw_lot_size(risk_amount, stop_distance)
+        if raw_lots < 0.01:
+            return 0.0
+        lot_steps = int(raw_lots / 0.01)
+        return round(lot_steps * 0.01, 2)
+
+    def _raw_lot_size(self, risk_amount: float, stop_distance: float) -> float:
+        money_per_lot = stop_distance * self.symbol_config.contract_size
+        return risk_amount / money_per_lot if money_per_lot > 0 else 0.0
+
+    def _position_slot_risk_pct(self, open_positions: int) -> float:
+        budgets = self.risk_config.position_risk_budget_pcts
+        if not budgets:
+            return self.risk_config.risk_per_trade_pct
+        slot = max(int(open_positions), 0)
+        if slot < len(budgets):
+            return budgets[slot]
+        return budgets[-1]
+
+    @staticmethod
+    def _extract_atr(signal: CompositeSignal) -> float:
+        for decision in signal.agent_decisions:
+            if decision.agent == "technical":
+                value = decision.metadata.get("atr_m15", 0.0)
+                return float(value or 0.0)
+        return 0.0
+
+    def _technical_stop(
+        self,
+        signal: CompositeSignal,
+        snapshot: MarketSnapshot,
+        entry_price: float,
+    ) -> float | None:
+        technical = next((decision for decision in signal.agent_decisions if decision.agent == "technical"), None)
+        if technical is None:
+            return None
+        atr_value = float(technical.metadata.get("atr_m15", 0.0) or 0.0)
+        buffer_distance = max(
+            atr_value * 0.25,
+            self.symbol_config.min_stop_points * self.symbol_config.point * 0.25,
+        )
+        if signal.action == TradeAction.SELL:
+            resistance = float(technical.metadata.get("resistance_m15", 0.0) or 0.0)
+            if resistance <= entry_price:
+                return None
+            return resistance + buffer_distance
+        if signal.action == TradeAction.BUY:
+            support = float(technical.metadata.get("support_m15", 0.0) or 0.0)
+            if support <= 0 or support >= entry_price:
+                return None
+            return support - buffer_distance
+        return None
+
+    def _technical_target(
+        self,
+        signal: CompositeSignal,
+        snapshot: MarketSnapshot,
+        entry_price: float,
+        stop_distance: float,
+    ) -> float | None:
+        technical = next((decision for decision in signal.agent_decisions if decision.agent == "technical"), None)
+        if technical is None:
+            return None
+        atr_value = float(technical.metadata.get("atr_m15", 0.0) or 0.0)
+        buffer_distance = max(
+            atr_value * 0.15,
+            self.symbol_config.min_stop_points * self.symbol_config.point * 0.10,
+        )
+        min_target_distance = max(stop_distance * 0.80, self.symbol_config.min_stop_points * self.symbol_config.point)
+        if signal.action == TradeAction.SELL:
+            support = float(technical.metadata.get("support_m15", 0.0) or 0.0)
+            if support <= 0 or support >= entry_price:
+                return None
+            target = min(support + buffer_distance, entry_price - min_target_distance)
+            if target >= entry_price or entry_price - target < min_target_distance:
+                return None
+            return round(target, 2)
+        if signal.action == TradeAction.BUY:
+            resistance = float(technical.metadata.get("resistance_m15", 0.0) or 0.0)
+            if resistance <= entry_price:
+                return None
+            target = max(resistance - buffer_distance, entry_price + min_target_distance)
+            if target <= entry_price or target - entry_price < min_target_distance:
+                return None
+            return round(target, 2)
+        return None
+
+    def _spread_veto(self, signal: CompositeSignal, snapshot: MarketSnapshot) -> str | None:
+        spread_points = snapshot.tick.spread / self.symbol_config.point if self.symbol_config.point else 0.0
+        limit = dynamic_spread_limit_points(
+            tick_time=snapshot.tick.time,
+            profile_limit=self.symbol_config.max_spread_points,
+            signal_score=signal.score,
+        )
+        if spread_points <= limit.limit:
+            return None
+        return (
+            "spread above session limit: "
+            f"spread={spread_points:.1f} points limit={limit.limit:.1f} "
+            f"session={limit.session} policy={limit.reason}"
+        )
+
+    def _pyramiding_veto(
+        self,
+        signal: CompositeSignal,
+        snapshot: MarketSnapshot,
+        account: AccountState,
+    ) -> str | None:
+        if account.open_positions <= 0:
+            return None
+
+        technical = next((decision for decision in signal.agent_decisions if decision.agent == "technical"), None)
+        if technical is None:
+            return None
+
+        atr_value = float(technical.metadata.get("atr_m15", 0.0) or 0.0)
+        rsi_value = float(technical.metadata.get("rsi_m15", 50.0) or 50.0)
+        support = float(technical.metadata.get("support_m15", 0.0) or 0.0)
+        resistance = float(technical.metadata.get("resistance_m15", 0.0) or 0.0)
+        structure_buffer = max(atr_value * 0.25, self.symbol_config.point * 20.0)
+
+        if signal.action == TradeAction.SELL:
+            if rsi_value <= 30.0:
+                return f"pyramiding blocked: short add-on RSI oversold ({rsi_value:.1f})"
+            if support > 0 and snapshot.tick.bid <= support + structure_buffer:
+                return (
+                    "pyramiding blocked: short add-on too close to M15 support "
+                    f"price={snapshot.tick.bid:.2f} support={support:.2f}"
+                )
+        elif signal.action == TradeAction.BUY:
+            if rsi_value >= 70.0:
+                return f"pyramiding blocked: buy add-on RSI overbought ({rsi_value:.1f})"
+            if resistance > 0 and snapshot.tick.ask >= resistance - structure_buffer:
+                return (
+                    "pyramiding blocked: buy add-on too close to M15 resistance "
+                    f"price={snapshot.tick.ask:.2f} resistance={resistance:.2f}"
+                )
+        return None
+
+
+class SpreadLimit:
+    def __init__(self, *, limit: float, session: str, reason: str) -> None:
+        self.limit = limit
+        self.session = session
+        self.reason = reason
+
+
+def dynamic_spread_limit_points(*, tick_time: Any, profile_limit: float, signal_score: float) -> SpreadLimit:
+    """Return a session-aware spread cap in points.
+
+    The absolute cap is intentionally 40 points: strong signals may get room above
+    the short-term 30 point profile, but not the 49-53 point spreads seen live.
+    """
+
+    session = spread_session(tick_time)
+    score = abs(float(signal_score or 0.0))
+    active_base = min(float(profile_limit), 40.0)
+
+    if session in {"london", "new_york", "overlap"}:
+        if score >= 90.0:
+            return SpreadLimit(limit=max(active_base, 40.0), session=session, reason="active_session_super_signal")
+        if score >= 85.0:
+            return SpreadLimit(limit=max(active_base, 35.0), session=session, reason="active_session_strong_signal")
+        return SpreadLimit(limit=active_base, session=session, reason="active_session")
+
+    if session == "night":
+        if score >= 90.0:
+            return SpreadLimit(limit=min(30.0, 40.0), session=session, reason="night_super_signal")
+        if score >= 85.0:
+            return SpreadLimit(limit=25.0, session=session, reason="night_strong_signal")
+        return SpreadLimit(limit=min(active_base, 20.0), session=session, reason="night_strict")
+
+    if session == "rollover":
+        if score >= 90.0:
+            return SpreadLimit(limit=20.0, session=session, reason="rollover_super_signal")
+        if score >= 85.0:
+            return SpreadLimit(limit=18.0, session=session, reason="rollover_strong_signal")
+        return SpreadLimit(limit=min(active_base, 15.0), session=session, reason="rollover_strict")
+
+    if score >= 90.0:
+        return SpreadLimit(limit=30.0, session=session, reason="off_session_super_signal")
+    if score >= 85.0:
+        return SpreadLimit(limit=28.0, session=session, reason="off_session_strong_signal")
+    return SpreadLimit(limit=min(active_base, 25.0), session=session, reason="off_session")
+
+
+def spread_session(tick_time: Any) -> str:
+    parsed = _utc_datetime(tick_time)
+    hour = parsed.hour
+    if hour >= 21 or hour < 1:
+        return "rollover"
+    if 1 <= hour < 7:
+        return "night"
+    if 7 <= hour < 12:
+        return "london"
+    if 12 <= hour < 16:
+        return "overlap"
+    if 16 <= hour < 20:
+        return "new_york"
+    return "off_session"
+
+
+def _utc_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return datetime.now(timezone.utc)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)

@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from xauusd_system.config import AgentWeights
+from xauusd_system.models import AgentDecision, Bias, CompositeSignal, RiskLevel, TradeAction, TradingHorizon
+
+
+class SignalAggregator:
+    def __init__(self, weights: AgentWeights) -> None:
+        self._weights = {
+            "technical": weights.technical,
+            "gold_regime": weights.gold_regime,
+            "structure_fibonacci": weights.structure_fibonacci,
+            "fundamental": weights.fundamental,
+            "political": weights.political,
+            "ai_technical": weights.ai_technical,
+            "ai_fundamental": weights.ai_fundamental,
+            "ai_macro_political": weights.ai_macro_political,
+        }
+
+    def combine(
+        self,
+        symbol: str,
+        decisions: list[AgentDecision],
+        now: datetime,
+        horizon: TradingHorizon | None = None,
+    ) -> CompositeSignal:
+        score = 0.0
+        reasons: list[str] = []
+        risk = RiskLevel.LOW
+        valid_decisions: list[AgentDecision] = []
+
+        for decision in decisions:
+            if decision.valid_until < now:
+                reasons.append(f"{decision.agent}: expired")
+                continue
+            valid_decisions.append(decision)
+
+            weight = self._weights.get(decision.agent, 0.0)
+            direction = self._direction(decision.bias)
+            score += direction * weight * (decision.confidence / 100.0)
+            reasons.append(f"{decision.agent}: {decision.bias.value} {decision.confidence}% - {decision.reason}")
+            risk = self._max_risk(risk, decision.risk_level)
+
+        forecast = self._forecast(valid_decisions, round(score, 2), horizon)
+        action = TradeAction(str(forecast["action"]))
+        forecast_score = float(forecast["score"])
+        return CompositeSignal(
+            symbol=symbol,
+            action=action,
+            score=round(forecast_score, 2),
+            confidence=int(min(abs(forecast_score), 100)),
+            risk_level=risk,
+            reasons=reasons,
+            agent_decisions=decisions,
+            forecast=forecast,
+        )
+
+    @staticmethod
+    def _direction(bias: Bias) -> int:
+        if bias == Bias.BUY:
+            return 1
+        if bias == Bias.SELL:
+            return -1
+        return 0
+
+    @staticmethod
+    def _max_risk(left: RiskLevel, right: RiskLevel) -> RiskLevel:
+        order = {
+            RiskLevel.LOW: 0,
+            RiskLevel.MEDIUM: 1,
+            RiskLevel.HIGH: 2,
+            RiskLevel.EXTREME: 3,
+        }
+        return left if order[left] >= order[right] else right
+
+    def _forecast(
+        self,
+        decisions: list[AgentDecision],
+        weighted_score: float,
+        horizon: TradingHorizon | None,
+    ) -> dict[str, object]:
+        horizon = horizon or TradingHorizon.LONG
+        technical = _find(decisions, "technical")
+        gold_regime = _find(decisions, "gold_regime")
+        structure_fibonacci = _find(decisions, "structure_fibonacci")
+        fundamental = _find(decisions, "fundamental")
+        political = _find(decisions, "political")
+        threshold = {
+            TradingHorizon.SHORT: 70.0,
+            TradingHorizon.DAY: 60.0,
+            TradingHorizon.LONG: 75.0,
+        }[horizon]
+        basis = "weighted-agent-vote"
+        forecast_direction = 1 if weighted_score > 0 else -1 if weighted_score < 0 else 0
+        confidence = min(abs(weighted_score), 100.0)
+        components: list[str] = [f"weighted_score={weighted_score}"]
+
+        if horizon == TradingHorizon.SHORT and technical and technical.bias != Bias.NEUTRAL:
+            forecast_direction = self._direction(technical.bias)
+            confidence = float(technical.confidence)
+            basis = "short-technical-forecast"
+            adx = _metadata_float(technical, "adx_h1")
+            rsi = _metadata_float(technical, "rsi_m15")
+            if adx >= 25:
+                confidence += 10.0
+                components.append(f"trend_bonus_adx={adx:.1f}")
+            if technical.bias == Bias.SELL and rsi >= 55:
+                confidence += 5.0
+                components.append(f"sell_momentum_rsi={rsi:.1f}")
+            if technical.bias == Bias.BUY and rsi <= 45:
+                confidence += 5.0
+                components.append(f"buy_pullback_rsi={rsi:.1f}")
+            confidence += self._agreement_bonus(technical, [gold_regime, structure_fibonacci, fundamental, political], components)
+        elif horizon == TradingHorizon.LONG and technical and technical.bias != Bias.NEUTRAL:
+            forecast_direction = self._direction(technical.bias)
+            confidence = float(technical.confidence)
+            basis = "long-alignment-forecast"
+            adx = _metadata_float(technical, "adx_h1")
+            if adx >= 30:
+                confidence += 5.0
+                components.append(f"long_trend_bonus_adx={adx:.1f}")
+            confidence += self._agreement_bonus(technical, [gold_regime, structure_fibonacci, fundamental, political], components)
+            if not fundamental or fundamental.bias != technical.bias or fundamental.confidence < 25:
+                confidence -= 12.0
+                components.append("long_penalty_weak_fundamental_confirmation")
+        elif technical and technical.bias == Bias.NEUTRAL and gold_regime and gold_regime.bias != Bias.NEUTRAL:
+            forecast_direction = self._direction(gold_regime.bias)
+            confidence = float(gold_regime.confidence)
+            basis = "gold-regime-forecast"
+            components.append(f"gold_regime={gold_regime.metadata.get('regime', 'unknown')}")
+            confidence += self._agreement_bonus(gold_regime, [structure_fibonacci, fundamental, political], components)
+
+        confidence = max(0.0, min(confidence, 100.0))
+        score = confidence * forecast_direction
+        if confidence < threshold or forecast_direction == 0:
+            action = TradeAction.NO_TRADE
+        elif forecast_direction > 0:
+            action = TradeAction.BUY
+        else:
+            action = TradeAction.SELL
+        return {
+            "basis": basis,
+            "horizon": horizon.value,
+            "direction": "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL",
+            "confidence": round(confidence, 2),
+            "threshold": threshold,
+            "score": round(score, 2),
+            "action": action.value,
+            "weighted_score": weighted_score,
+            "components": components,
+        }
+
+    def _agreement_bonus(
+        self,
+        primary: AgentDecision,
+        peers: list[AgentDecision | None],
+        components: list[str],
+    ) -> float:
+        bonus = 0.0
+        for peer in peers:
+            if peer is None or peer.bias == Bias.NEUTRAL:
+                continue
+            if peer.bias == primary.bias:
+                value = min(peer.confidence * 0.15, 8.0)
+                bonus += value
+                components.append(f"{peer.agent}_agreement_bonus={value:.1f}")
+            else:
+                value = min(peer.confidence * 0.20, 12.0)
+                bonus -= value
+                components.append(f"{peer.agent}_conflict_penalty={value:.1f}")
+        return bonus
+
+
+def _find(decisions: list[AgentDecision], agent: str) -> AgentDecision | None:
+    return next((decision for decision in decisions if decision.agent == agent), None)
+
+
+def _metadata_float(decision: AgentDecision, key: str) -> float:
+    try:
+        return float(decision.metadata.get(key) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
