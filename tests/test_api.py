@@ -55,7 +55,7 @@ def test_business_agents_endpoints_and_ui() -> None:
     assert keys.status_code == 200
     assert keys.json()["status"] == "key-ready"
     assert corrections.status_code == 200
-    assert corrections.json()["risk_strategy"]["spread_policy"] == "session_aware_entry_gate"
+    assert corrections.json()["risk_strategy"]["spread_policy"] == "observability_only_not_trade_gate"
     assert dev_prompts.status_code == 200
     assert dev_prompts.json()["status"] == "development-prompts-ready"
     assert dev_prompts.json()["prompt_count"] >= 7

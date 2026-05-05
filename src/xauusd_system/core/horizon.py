@@ -21,7 +21,7 @@ class HorizonSelector:
         warnings: list[str] = []
 
         if horizon == TradingHorizon.SHORT:
-            notes.append("SHORT mode prioritizes technical confirmation; spread/session limits are enforced by RiskEngine.")
+            notes.append("SHORT mode prioritizes technical confirmation; spread is observed but not used as an entry veto.")
             self._warn_if_ai_only(decisions, warnings)
         elif horizon == TradingHorizon.DAY:
             notes.append("DAY mode is research-only until it has separate approval.")
