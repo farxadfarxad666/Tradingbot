@@ -47,6 +47,8 @@ cd C:\Trading\xauusd-trading-system
 .\deploy\windows\install.ps1 -ProjectDir "C:\Trading\xauusd-trading-system"
 ```
 
+Deploy writes one runtime risk policy for the server. Demo and real accounts are not split into separate risk presets.
+
 Edit `.env`:
 
 ```text
@@ -68,6 +70,12 @@ $env:PYTHONPATH="src"
 
 ```powershell
 .\deploy\windows\start_supervisor.ps1 -ProjectDir "C:\Trading\xauusd-trading-system" -DemoLive -EnableAi
+```
+
+To rewrite the server runtime risk policy without changing code:
+
+```powershell
+.\deploy\windows\write_runtime_risk.ps1 -ProjectDir "C:\Trading\xauusd-trading-system"
 ```
 
 Open dashboard on the server:
@@ -122,7 +130,7 @@ cd C:\Trading\xauusd-trading-system
 .\deploy\windows\update_from_git.ps1 -ProjectDir "C:\Trading\xauusd-trading-system" -Branch main
 ```
 
-The update script stops the scheduled task if it exists, pulls the latest code, reinstalls Python dependencies, runs core tests, and starts the task again.
+The update script stops the scheduled task if it exists, pulls the latest code, reinstalls Python dependencies, runs core tests, rewrites the same server runtime risk policy, and starts the task again.
 
 ## Logs
 

@@ -19,4 +19,6 @@ if (-not (Test-Path ".env") -and (Test-Path ".env.example")) {
 
 New-Item -ItemType Directory -Force -Path "data\runtime\logs" | Out-Null
 
+& .\deploy\windows\write_runtime_risk.ps1 -ProjectDir $ProjectDir
+
 Write-Host "Installed. Edit $ProjectDir\.env, then run deploy\windows\start_supervisor.ps1"

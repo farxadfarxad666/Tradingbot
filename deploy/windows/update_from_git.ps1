@@ -20,6 +20,8 @@ git pull --ff-only origin $Branch
 & .\.venv\Scripts\python.exe -m pip install -e ".[mt5,ai]"
 & .\.venv\Scripts\python.exe -m pytest tests/test_system.py tests/test_api.py -q
 
+& .\deploy\windows\write_runtime_risk.ps1 -ProjectDir $ProjectDir
+
 if ($null -ne $task) {
     Start-ScheduledTask -TaskName $TaskName
     Write-Host "Updated and restarted task: $TaskName"
