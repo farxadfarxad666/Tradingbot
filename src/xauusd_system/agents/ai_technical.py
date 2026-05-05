@@ -26,7 +26,7 @@ class AITechnicalAgent(AIJsonAgent):
         return (
             f"Symbol: {snapshot.symbol}\n"
             f"Price: {snapshot.tick.mid:.2f}\n"
-            "Spread policy: direction ignores spread, but RiskEngine can block entries on session-aware spread limits.\n"
+            "Spread policy: direction ignores spread, and RiskEngine does not block entries only because spread is wide.\n"
             f"H1 EMA50: {ema50:.2f}\n"
             f"H1 EMA200: {ema200:.2f}\n"
             f"H1 ADX14: {adx(snapshot.candles_h1, 14):.2f}\n"

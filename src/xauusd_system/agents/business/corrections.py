@@ -41,10 +41,10 @@ def build_business_corrections(
             agent="risk_agent",
             key="agent.risk.portfolio_guard.v1",
             status="applied",
-            correction="Use session-aware spread/news gates for trade approval while keeping spread in execution analytics.",
-            reason="Consensus P0 policy: XAUUSD entries must not pass through rollover/news/high-spread conditions unchecked.",
+            correction="Keep spread in execution analytics only; do not use spread as a trade approval gate.",
+            reason="Operator policy: spread must not block entries; position sizing and technical SL remain the risk controls.",
             applied=True,
-            guardrail="Spread is saved at decision/send time and RiskEngine remains the final deterministic authority.",
+            guardrail="Spread is saved at decision/send time, but RiskEngine must not veto only because spread is wide.",
         ),
         BusinessCorrection(
             agent="research_agent",
@@ -68,7 +68,7 @@ def build_business_corrections(
             agent="performance_agent",
             key="agent.performance.journal_analyst.v1",
             status="watching",
-            correction="Track whether wins/losses depend on horizon, signal score, session, and spread gate policy.",
+            correction="Track whether wins/losses depend on horizon, signal score, session, and observed spread.",
             reason=_performance_reason(analytics),
             applied=True,
             guardrail="Analytics can recommend changes; it cannot execute orders.",
@@ -95,7 +95,7 @@ def _risk_strategy(config: AppConfig) -> dict[str, Any]:
         "position_risk_budget_pcts": list(config.risk.position_risk_budget_pcts),
         "max_total_open_risk_pct": config.risk.max_total_open_risk_pct,
         "max_lot_size": config.risk.max_lot_size,
-        "spread_policy": "session_aware_entry_gate",
+        "spread_policy": "observability_only_not_trade_gate",
         "final_authority": "RiskEngine",
     }
 

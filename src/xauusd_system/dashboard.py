@@ -240,13 +240,10 @@ def _risk_dashboard(
         for horizon in ("SHORT", "LONG")
     ]
     for item in spread_by_horizon:
-        item["ok"] = spread_points <= item["max_spread_points"]
-        item["enforced"] = True
-    blocked_spread = [item["horizon"] for item in spread_by_horizon if not item["ok"]]
-    if not blocked_spread:
-        spread_status = "ok"
-    else:
-        spread_status = "blocked"
+        item["ok"] = True
+        item["would_have_blocked"] = spread_points > item["max_spread_points"]
+        item["enforced"] = False
+    spread_status = "observed_only"
 
     latest_reason = str(latest.get("risk_reason") or "")
     block_reason = _current_block_reason(
@@ -257,8 +254,6 @@ def _risk_dashboard(
         risk_budget=risk_budget,
         open_positions=open_positions,
         max_positions=max_positions,
-        blocked_spread=blocked_spread,
-        spread_points=spread_points,
     )
 
     return {
@@ -312,8 +307,6 @@ def _current_block_reason(
     risk_budget: float | None,
     open_positions: int,
     max_positions: int,
-    blocked_spread: list[str],
-    spread_points: float,
 ) -> str:
     if latest_reason and latest_risk_allowed is False:
         return latest_reason
@@ -321,8 +314,6 @@ def _current_block_reason(
         return f"portfolio risk budget reached: open_risk={open_risk:.2f} limit={risk_budget:.2f}"
     if open_positions >= max_positions:
         return f"max open positions reached: {open_positions}/{max_positions}"
-    if blocked_spread:
-        return f"spread warning {', '.join(blocked_spread)}: {spread_points:.1f} points"
     if latest_reason:
         return latest_reason
     return "no current block in latest decision"

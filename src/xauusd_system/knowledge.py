@@ -36,7 +36,7 @@ class TradingKnowledgeBase:
         notes: list[str] = []
         warnings: list[str] = []
 
-        notes.append("Execution costs are recorded; spread/session limits can block entries.")
+        notes.append("Execution costs are recorded; spread is observed but not used as an entry veto.")
         notes.append("Evidence discipline: signal should be trusted only after backtest and forward test.")
         notes.append("Risk discipline: prediction quality is secondary to loss control.")
         self._add_training_profile_notes(notes, warnings)

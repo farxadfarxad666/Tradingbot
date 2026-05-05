@@ -287,21 +287,6 @@ class RiskEngine:
             return round(target, 2)
         return None
 
-    def _spread_veto(self, signal: CompositeSignal, snapshot: MarketSnapshot) -> str | None:
-        spread_points = snapshot.tick.spread / self.symbol_config.point if self.symbol_config.point else 0.0
-        limit = dynamic_spread_limit_points(
-            tick_time=snapshot.tick.time,
-            profile_limit=self.symbol_config.max_spread_points,
-            signal_score=signal.score,
-        )
-        if spread_points <= limit.limit:
-            return None
-        return (
-            "spread above session limit: "
-            f"spread={spread_points:.1f} points limit={limit.limit:.1f} "
-            f"session={limit.session} policy={limit.reason}"
-        )
-
     def _pyramiding_veto(
         self,
         signal: CompositeSignal,

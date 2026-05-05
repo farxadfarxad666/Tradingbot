@@ -299,7 +299,7 @@ def _current_market_context(symbol: str) -> dict[str, Any]:
         "symbol": snapshot.symbol,
         "price": round(snapshot.tick.mid, 2),
         "spread": round(snapshot.tick.spread, 5),
-        "spread_policy": "session_aware_risk_gate",
+        "spread_policy": "observability_only_not_trade_gate",
         "macro_event_now": snapshot.macro.high_impact_event_now,
         "macro_event_soon": snapshot.macro.high_impact_event_soon,
         "political_regime": snapshot.political.regime.value,
@@ -474,7 +474,7 @@ def dashboard_ui() -> str:
       const availableCls = risk.available_risk > 0 ? 'good' : 'bad';
       const posCls = risk.open_positions < risk.max_positions ? 'good' : 'bad';
       const lotCls = risk.open_lot_size < risk.max_total_open_lot_size ? 'good' : 'bad';
-      const spreadText = risk.spread_status === 'blocked' ? 'блокирует вход' : 'нормальный';
+      const spreadText = risk.spread_status === 'observed_only' ? 'только учет' : 'нормальный';
       const account = risk.account_error ? `<div class="muted">MT5 account fallback: ${text(risk.account_error)}</div>` : '';
       return `<div class="grid">
         ${cell('Баланс', fmt(risk.balance))}
@@ -622,7 +622,7 @@ def dashboard_ui() -> str:
       const data = await fetch('/dashboard?symbol=GOLD&_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
       document.getElementById('last-refresh').textContent = `обновлено ${new Date().toLocaleTimeString('ru-RU', { hour12: false })}`;
       document.getElementById('price').textContent = `${Number(data.price.bid).toFixed(2)} / ${Number(data.price.ask).toFixed(2)}`;
-      document.getElementById('spread').textContent = `спред ${Number(data.price.spread).toFixed(2)}, RiskEngine проверяет по сессии`;
+      document.getElementById('spread').textContent = `спред ${Number(data.price.spread).toFixed(2)}, не блокирует вход`;
       const latest = data.latest_decisions && data.latest_decisions.length ? data.latest_decisions[0] : null;
       const explain = data.decision_explanations && data.decision_explanations.length ? data.decision_explanations[0] : null;
       document.getElementById('latest-decision').innerHTML = latest ? statusPill(latest.action) : 'нет';

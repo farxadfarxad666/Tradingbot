@@ -9,7 +9,7 @@ from xauusd_system.data.mock_market import MockMarketData
 from xauusd_system.models import AccountState, Tick
 
 
-def test_risk_dashboard_exposes_budget_positions_and_spread_status() -> None:
+def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
     snapshot = replace(
         MockMarketData().snapshot(),
         tick=Tick(time=datetime(2026, 4, 29, 13, 0, tzinfo=timezone.utc), bid=4500.00, ask=4500.49),
@@ -53,12 +53,16 @@ def test_risk_dashboard_exposes_budget_positions_and_spread_status() -> None:
     assert risk["open_lot_size"] == 0.1
     assert risk["max_total_open_lot_size"] == 0.5
     assert risk["available_lot_size"] == 0.4
-    assert risk["spread_status"] == "blocked"
+    assert risk["spread_status"] == "observed_only"
     assert {item["horizon"]: item["ok"] for item in risk["spread_by_horizon"]} == {
+        "SHORT": True,
+        "LONG": True,
+    }
+    assert {item["horizon"]: item["enforced"] for item in risk["spread_by_horizon"]} == {
         "SHORT": False,
         "LONG": False,
     }
-    assert {item["horizon"]: item["enforced"] for item in risk["spread_by_horizon"]} == {
+    assert {item["horizon"]: item["would_have_blocked"] for item in risk["spread_by_horizon"]} == {
         "SHORT": True,
         "LONG": True,
     }

@@ -35,7 +35,7 @@ def build_ai_memory_context(
         ),
         (
             "market="
-            f"price:{snapshot.tick.mid:.2f}, spread_policy:session_aware_risk_gate, "
+            f"price:{snapshot.tick.mid:.2f}, spread_policy:observability_only_not_trade_gate, "
             f"macro_event_now:{snapshot.macro.high_impact_event_now}, "
             f"macro_event_soon:{snapshot.macro.high_impact_event_soon}, "
             f"political:{snapshot.political.regime.value}, "
