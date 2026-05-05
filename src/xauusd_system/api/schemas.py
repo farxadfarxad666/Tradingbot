@@ -53,15 +53,22 @@ class RiskConfigPatchRequest(BaseModel):
     risk_per_trade_pct: float | None = Field(default=None, gt=0, le=10)
     slot_risk_pct: float | None = Field(default=None, gt=0, le=10)
     max_total_open_risk_pct: float | None = Field(default=None, gt=0, le=50)
-    max_daily_loss_pct: float | None = Field(default=None, gt=0, le=20)
-    max_floating_loss_pct: float | None = Field(default=None, gt=0, le=20)
+    max_daily_loss_pct: float | None = Field(default=None, gt=0, le=50)
+    max_floating_loss_pct: float | None = Field(default=None, gt=0, le=50)
     max_open_positions: int | None = Field(default=None, ge=1, le=10)
     max_trades_per_day: int | None = Field(default=None, ge=0, le=200)
+    max_trades_per_month: int | None = Field(default=None, ge=0, le=5000)
     max_total_open_lot_size: float | None = Field(default=None, gt=0, le=0.5)
     max_lot_size: float | None = Field(default=None, gt=0, le=0.5)
     min_signal_score: float | None = Field(default=None, ge=1, le=100)
+    atr_stop_multiplier: float | None = Field(default=None, gt=0, le=10)
+    take_profit_r_multiple: float | None = Field(default=None, gt=0, le=10)
     micro_balance_mode: bool | None = None
     micro_balance_stop_distance: float | None = Field(default=None, gt=0, le=20)
+    reduce_lot_on_high_political_risk: float | None = Field(default=None, ge=0, le=2)
+    block_high_impact_news: bool | None = None
+    block_high_political_risk: bool | None = None
+    require_protected_positions: bool | None = None
     require_demo_account: bool | None = None
     live_trading_enabled: bool | None = None
 

@@ -270,13 +270,20 @@ def _risk_dashboard(
         "next_position_risk_budget_pct": min(config.risk.risk_per_trade_pct, next_position_risk_budget_pct),
         "max_daily_loss_pct": config.risk.max_daily_loss_pct,
         "max_floating_loss_pct": config.risk.max_floating_loss_pct,
+        "atr_stop_multiplier": config.risk.atr_stop_multiplier,
+        "take_profit_r_multiple": config.risk.take_profit_r_multiple,
         "micro_balance_mode": config.risk.micro_balance_mode,
         "micro_balance_stop_distance": config.risk.micro_balance_stop_distance,
+        "reduce_lot_on_high_political_risk": config.risk.reduce_lot_on_high_political_risk,
+        "block_high_impact_news": config.risk.block_high_impact_news,
+        "block_high_political_risk": config.risk.block_high_political_risk,
+        "require_protected_positions": config.risk.require_protected_positions,
         "require_demo_account": config.risk.require_demo_account,
         "max_lot_size": config.risk.max_lot_size,
         "open_positions": open_positions,
         "max_positions": max_positions,
         "max_trades_per_day": config.risk.max_trades_per_day,
+        "max_trades_per_month": config.risk.max_trades_per_month,
         "available_positions": max(max_positions - open_positions, 0),
         "open_lot_size": round(open_lot_size, 2),
         "max_total_open_lot_size": config.risk.max_total_open_lot_size,
@@ -360,16 +367,25 @@ def _runtime_status(path: str | Path = "data/runtime/supervisor_status.json") ->
     services = payload.get("services", {})
     trader_services = {name: service for name, service in services.items() if name.startswith("trader_")}
     demo_live = bool(payload.get("config", {}).get("demo_live", False))
+    real_account_allowed = not load_runtime_app_config().risk.require_demo_account
     supervisor_running = bool(services) and all(service.get("running") for service in services.values())
     traders_running = bool(trader_services) and all(service.get("running") for service in trader_services.values())
     effective_live_order_enabled = demo_live and supervisor_running and traders_running
-    supervisor_mode = "demo_live" if demo_live else "supervised_paper"
+    supervisor_mode = "real_live" if demo_live and real_account_allowed else "demo_live" if demo_live else "supervised_paper"
+    effective_order_mode = (
+        "real_mt5"
+        if effective_live_order_enabled and real_account_allowed
+        else "demo_mt5"
+        if effective_live_order_enabled
+        else "paper"
+    )
     return {
         "api_mode": "paper",
         "supervisor_mode": supervisor_mode,
-        "effective_order_mode": "demo_mt5" if effective_live_order_enabled else "paper",
+        "effective_order_mode": effective_order_mode,
         "supervisor_running": supervisor_running,
         "demo_live": demo_live,
+        "real_account_allowed": real_account_allowed,
         "effective_live_order_enabled": effective_live_order_enabled,
         "trader_services": trader_services,
     }

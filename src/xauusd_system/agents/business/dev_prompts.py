@@ -172,12 +172,18 @@ def _risk_prompt(context: dict[str, Any]) -> DevelopmentPrompt:
         prompt=(
             _base_prompt(context)
             + "Task: propose code for adaptive slot risk that uses validated edge quality by horizon and score bucket. "
-            "Keep current caps: 3 positions, 5/5/5 slot budgets, max 15% open risk, max 0.05 lot. "
-            "Spread/session/news gates must remain deterministic RiskEngine authority and be recorded for analytics."
+            "Use the dashboard/runtime risk strategy as the source of truth for positions, slot budgets, open risk, and lot caps. "
+            "News, account protection, technical SL/TP, and portfolio caps remain deterministic RiskEngine authority; "
+            "spread is analytics-only and must not become a trade approval gate."
         ),
         context_sources=["risk strategy", "score performance", "horizon performance"],
         expected_code_change="Risk recommendation module that can suggest slot risk adjustments but cannot bypass RiskEngine.",
-        guardrails=["Never exceed configured max_total_open_risk_pct.", "No real-live enable switch.", "Do not bypass spread/session/news gates."],
+        guardrails=[
+            "Never exceed configured max_total_open_risk_pct.",
+            "No real-live enable switch.",
+            "Do not bypass news, account protection, technical SL/TP, or portfolio risk caps.",
+            "Do not reintroduce spread as an entry veto.",
+        ],
     )
 
 
@@ -194,7 +200,7 @@ def _performance_prompt(context: dict[str, Any]) -> DevelopmentPrompt:
         ),
         context_sources=["journal decisions", "journal outcomes", "journal analytics"],
         expected_code_change="Dashboard/API report that converts performance history into prioritized development tasks.",
-        guardrails=["Do not hide losses.", "Include sample sizes.", "Include spread/session gate impact."],
+        guardrails=["Do not hide losses.", "Include sample sizes.", "Include spread/session outcome impact as analytics only."],
     )
 
 
@@ -210,7 +216,7 @@ def _execution_prompt(context: dict[str, Any]) -> DevelopmentPrompt:
             "Add tests or code so execution page always shows accepted/rejected orders, retcodes, latency, slippage, and spread_at_send."
         ),
         context_sources=["src/xauusd_system/mt5_connector.py", "src/xauusd_system/journal.py", "execution analytics"],
-        expected_code_change="Consistent execution telemetry for all demo MT5 order paths.",
+        expected_code_change="Consistent execution telemetry for all MT5 order paths.",
         guardrails=["Do not send test orders from unit tests.", "Do not change lot sizing here.", "Keep journal schema backward-compatible."],
     )
 

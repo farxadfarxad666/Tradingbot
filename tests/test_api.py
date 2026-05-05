@@ -247,13 +247,20 @@ def test_risk_config_endpoint_updates_live_runtime_risk(monkeypatch) -> None:
             "max_total_open_risk_pct": 35.0,
             "max_open_positions": 10,
             "max_trades_per_day": 0,
+            "max_trades_per_month": 0,
             "max_total_open_lot_size": 0.5,
             "max_lot_size": 0.02,
-            "max_daily_loss_pct": 15.0,
-            "max_floating_loss_pct": 15.0,
+            "max_daily_loss_pct": 50.0,
+            "max_floating_loss_pct": 25.0,
             "min_signal_score": 55.0,
+            "atr_stop_multiplier": 1.6,
+            "take_profit_r_multiple": 2.0,
             "micro_balance_mode": True,
             "micro_balance_stop_distance": 3.0,
+            "reduce_lot_on_high_political_risk": 0.75,
+            "block_high_impact_news": False,
+            "block_high_political_risk": False,
+            "require_protected_positions": True,
             "require_demo_account": False,
         },
     )
@@ -263,12 +270,19 @@ def test_risk_config_endpoint_updates_live_runtime_risk(monkeypatch) -> None:
     assert risk["risk_per_trade_pct"] == 4.0
     assert risk["position_risk_budget_pcts"] == [4.0] * 10
     assert risk["max_total_open_risk_pct"] == 35.0
-    assert risk["max_daily_loss_pct"] == 15.0
-    assert risk["max_floating_loss_pct"] == 15.0
+    assert risk["max_daily_loss_pct"] == 50.0
+    assert risk["max_floating_loss_pct"] == 25.0
     assert risk["max_trades_per_day"] == 0
+    assert risk["max_trades_per_month"] == 0
     assert risk["max_lot_size"] == 0.02
+    assert risk["atr_stop_multiplier"] == 1.6
+    assert risk["take_profit_r_multiple"] == 2.0
     assert risk["micro_balance_mode"] is True
     assert risk["micro_balance_stop_distance"] == 3.0
+    assert risk["reduce_lot_on_high_political_risk"] == 0.75
+    assert risk["block_high_impact_news"] is False
+    assert risk["block_high_political_risk"] is False
+    assert risk["require_protected_positions"] is True
     assert risk["require_demo_account"] is False
     assert saved
 
@@ -530,6 +544,7 @@ def test_status_endpoint_exposes_supervisor_demo_live(monkeypatch) -> None:
     )
     monkeypatch.setattr(server, "SUPERVISOR_STATUS_PATH", status_path)
     monkeypatch.setattr(server, "_pid_is_running", lambda pid: pid in {9, 10, 11})
+    monkeypatch.setattr(server, "_config", AppConfig(risk=server.replace(AppConfig().risk, require_demo_account=True)))
 
     response = client.get("/status")
 
@@ -538,11 +553,45 @@ def test_status_endpoint_exposes_supervisor_demo_live(monkeypatch) -> None:
     assert body["api_mode"] == "paper"
     assert body["supervisor_mode"] == "demo_live"
     assert body["effective_order_mode"] == "demo_mt5"
-    assert body["mode"] == "paper"
+    assert body["mode"] == "demo_mt5"
     assert body["api_live_trading_enabled"] is False
     assert body["supervisor_demo_live"] is True
     assert body["effective_live_order_enabled"] is True
+    assert body["live_orders_enabled"] is True
+    assert body["real_account_allowed"] is False
     assert set(body["trader_services"]) == {"trader_long", "trader_short"}
+
+
+def test_status_endpoint_labels_real_mt5_when_real_account_allowed(monkeypatch) -> None:
+    tmp_path = _workspace_tmp("status-real-live")
+    status_path = tmp_path / "supervisor_status.json"
+    status_path.write_text(
+        json.dumps(
+            {
+                "updated_at": _now_iso(),
+                "config": {"demo_live": True},
+                "services": {
+                    "api": {"running": True, "pid": 9},
+                    "trader_long": {"running": True, "pid": 10},
+                    "trader_short": {"running": True, "pid": 11},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(server, "SUPERVISOR_STATUS_PATH", status_path)
+    monkeypatch.setattr(server, "_pid_is_running", lambda pid: pid in {9, 10, 11})
+    monkeypatch.setattr(server, "_config", AppConfig(risk=server.replace(AppConfig().risk, require_demo_account=False)))
+
+    response = client.get("/status")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["supervisor_mode"] == "real_live"
+    assert body["effective_order_mode"] == "real_mt5"
+    assert body["mode"] == "real_mt5"
+    assert body["live_orders_enabled"] is True
+    assert body["real_account_allowed"] is True
 
 
 def test_supervisor_status_endpoint_reads_status_file(monkeypatch) -> None:

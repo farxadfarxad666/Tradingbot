@@ -52,23 +52,22 @@ class RiskConfig:
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
+        # Runtime/dashboard risk is the source of truth. Horizon profiles keep
+        # execution context such as descriptive metadata and observed spread
+        # bands, but they must not silently override live risk controls.
         risk = RiskConfig(
-            risk_per_trade_pct=profile.risk_per_trade_pct,
+            risk_per_trade_pct=self.risk_per_trade_pct,
             position_risk_budget_pcts=self.position_risk_budget_pcts,
             max_total_open_risk_pct=self.max_total_open_risk_pct,
             max_total_open_lot_size=self.max_total_open_lot_size,
             max_daily_loss_pct=self.max_daily_loss_pct,
             max_floating_loss_pct=self.max_floating_loss_pct,
-            max_open_positions=min(self.max_open_positions, profile.max_open_positions),
-            max_trades_per_day=(
-                0
-                if self.max_trades_per_day <= 0 or profile.max_trades_per_day <= 0
-                else min(self.max_trades_per_day, profile.max_trades_per_day)
-            ),
+            max_open_positions=self.max_open_positions,
+            max_trades_per_day=self.max_trades_per_day,
             max_trades_per_month=self.max_trades_per_month,
-            min_signal_score=profile.min_signal_score,
-            atr_stop_multiplier=profile.atr_stop_multiplier,
-            take_profit_r_multiple=profile.take_profit_r_multiple,
+            min_signal_score=self.min_signal_score,
+            atr_stop_multiplier=self.atr_stop_multiplier,
+            take_profit_r_multiple=self.take_profit_r_multiple,
             micro_balance_mode=self.micro_balance_mode,
             micro_balance_stop_distance=self.micro_balance_stop_distance,
             reduce_lot_on_high_political_risk=self.reduce_lot_on_high_political_risk,
@@ -148,7 +147,7 @@ HORIZON_PROFILES: dict[str, HorizonConfig] = {
         max_spread_points=30.0,
         max_open_positions=10,
         max_trades_per_day=0,
-        description="Intraday short-term mode: strict spread, live slot-based risk, faster exits.",
+        description="Intraday short-term mode: dashboard risk controls, faster exits, observed spread context.",
     ),
     "DAY": HorizonConfig(
         min_signal_score=60.0,
@@ -158,7 +157,7 @@ HORIZON_PROFILES: dict[str, HorizonConfig] = {
         max_spread_points=50.0,
         max_open_positions=10,
         max_trades_per_day=0,
-        description="Default day-trading mode: H1/M15 trend-following with ATR stops.",
+        description="Default day-trading mode: H1/M15 trend-following with dashboard-controlled risk.",
     ),
     "LONG": HorizonConfig(
         min_signal_score=75.0,
@@ -168,6 +167,6 @@ HORIZON_PROFILES: dict[str, HorizonConfig] = {
         max_spread_points=70.0,
         max_open_positions=10,
         max_trades_per_day=0,
-        description="Longer-horizon mode: requires stronger score and wider ATR stop.",
+        description="Longer-horizon mode: structure-aware signals with dashboard-controlled risk.",
     ),
 }
