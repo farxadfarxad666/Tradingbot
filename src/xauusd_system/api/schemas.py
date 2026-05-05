@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class MacroOverrideRequest(BaseModel):
+    dxy_trend: float | None = None
+    us10y_trend: float | None = None
+    real_yield_trend: float | None = None
+    fed_bias: float | None = None
+    inflation_surprise: float | None = None
+    jobs_surprise: float | None = None
+    high_impact_event_now: bool | None = None
+    high_impact_event_soon: bool | None = None
+
+
+class AnalyzeRequest(BaseModel):
+    symbol: str | None = None
+    use_live_data: bool = False
+    trading_horizon: Literal["SHORT", "DAY", "LONG"] = "LONG"
+    balance: float = Field(default=10_000.0, gt=0)
+    equity: float = Field(default=10_000.0, gt=0)
+    daily_realized_pnl: float = 0.0
+    floating_pnl: float = 0.0
+    open_risk_amount: float = Field(default=0.0, ge=0)
+    open_lot_size: float = Field(default=0.0, ge=0)
+    open_positions: int = Field(default=0, ge=0)
+    positions_without_sl_tp: int = Field(default=0, ge=0)
+    trades_today: int = Field(default=0, ge=0)
+    trades_this_month: int = Field(default=0, ge=0)
+    is_demo: bool = True
+    macro: MacroOverrideRequest | None = None
+    enable_ai: bool = False
+    enable_ai_technical: bool = False
+    enable_ai_fundamental: bool = False
+    enable_ai_macro_political: bool = False
+    ai_context: str = ""
+    ai_technical_context: str = ""
+    ai_fundamental_context: str = ""
+    ai_macro_political_context: str = ""
+    record_journal: bool = True
+
+
+class PoliticalOverrideRequest(BaseModel):
+    regime: Literal["NORMAL", "CAUTION", "HIGH", "EXTREME"] = "NORMAL"
+    safe_haven_pressure: float = Field(default=0.0, ge=-1.0, le=1.0)
+    note: str = "manual override"
+
+
+class RiskConfigPatchRequest(BaseModel):
+    risk_per_trade_pct: float | None = Field(default=None, gt=0, le=10)
+    slot_risk_pct: float | None = Field(default=None, gt=0, le=10)
+    max_total_open_risk_pct: float | None = Field(default=None, gt=0, le=50)
+    max_daily_loss_pct: float | None = Field(default=None, gt=0, le=20)
+    max_floating_loss_pct: float | None = Field(default=None, gt=0, le=20)
+    max_open_positions: int | None = Field(default=None, ge=1, le=10)
+    max_trades_per_day: int | None = Field(default=None, ge=0, le=200)
+    max_total_open_lot_size: float | None = Field(default=None, gt=0, le=0.5)
+    max_lot_size: float | None = Field(default=None, gt=0, le=0.5)
+    min_signal_score: float | None = Field(default=None, ge=1, le=100)
+    micro_balance_mode: bool | None = None
+    micro_balance_stop_distance: float | None = Field(default=None, gt=0, le=20)
+    require_demo_account: bool | None = None
+    live_trading_enabled: bool | None = None
+
+
+class DataRefreshRequest(BaseModel):
+    from_date: str = "2021-04-27"
+    to_date: str = "2026-04-27"
+    refresh_fundamentals: bool = True
+    refresh_political: bool = True
+
+
+class GoldStrategyLabRequest(BaseModel):
+    from_date: str = "2021-04-27"
+    to_date: str = "2026-04-30"
+    refresh_mt5_prices: bool = True
+    timeframe: Literal["M5", "M15", "H1", "H4", "D1"] = "M15"
+    prices_output: str = "data/raw/xauusd_prices.csv"
+    output_path: str = "artifacts/gold_strategy_blueprint.json"
+
+
+class CalendarEventRequest(BaseModel):
+    time: str
+    currency: str = "USD"
+    impact: Literal["LOW", "MEDIUM", "HIGH"] = "HIGH"
+    event: str
+    actual: str = ""
+    forecast: str = ""
+    previous: str = ""
+    source: str = "investing.com frontend"
+
+
+class CalendarImportRequest(BaseModel):
+    events: list[CalendarEventRequest]

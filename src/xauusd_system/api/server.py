@@ -1,0 +1,1682 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import HTMLResponse, Response
+
+from xauusd_system.api.schemas import (
+    AnalyzeRequest,
+    CalendarImportRequest,
+    DataRefreshRequest,
+    GoldStrategyLabRequest,
+    PoliticalOverrideRequest,
+    RiskConfigPatchRequest,
+)
+from xauusd_system.agents.business import business_agent_manifest
+from xauusd_system.agents.business.backlog import build_supervisor_backlog
+from xauusd_system.agents.business.corrections import build_business_corrections
+from xauusd_system.agents.business.dev_prompts import build_business_dev_prompts
+from xauusd_system.ai.context import build_ai_memory_context
+from xauusd_system.config import AppConfig, load_runtime_app_config, save_runtime_app_config
+from xauusd_system.core.engine import TradingEngine
+from xauusd_system.data.fundamental_collector import FundamentalDataCollector
+from xauusd_system.data.collector import MT5DataCollector
+from xauusd_system.data.economic_calendar import EconomicCalendar, EconomicEvent
+from xauusd_system.data.fred_release_calendar import FredReleaseCalendarCollector
+from xauusd_system.data.mock_market import MockMarketData
+from xauusd_system.data.live_source import LiveDataSource
+from xauusd_system.data.political_collector import PoliticalDataCollector
+from xauusd_system.dashboard import build_dashboard
+from xauusd_system.env import load_env_file
+from xauusd_system.journal import TradeJournal
+from xauusd_system.models import AccountState, MacroState, PoliticalRegime, PoliticalState, TradingHorizon
+from xauusd_system.mt5_deals import sync_mt5_deals
+from xauusd_system.research.gold_strategy_lab import build_gold_strategy_blueprint
+from xauusd_system.research.indicator_discovery import build_indicator_discovery_report
+from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
+from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
+from xauusd_system.validation_report import build_live_vs_backtest_report
+
+load_env_file()
+
+app = FastAPI(
+    title="XAUUSD Trading Agent API",
+    version="0.1.0",
+    description="API layer for technical, fundamental, and political XAUUSD agents.",
+)
+
+_config = load_runtime_app_config()
+_political_state: PoliticalState | None = None
+_journal = TradeJournal()
+MONITOR_STATUS_PATH = Path("data/runtime/data_monitor_status.json")
+SUPERVISOR_STATUS_PATH = Path("data/runtime/supervisor_status.json")
+SUPERVISOR_STALE_SECONDS = 120
+MONITOR_STALE_SECONDS = 180
+
+
+def _to_json(value: Any) -> Any:
+    return jsonable_encoder(value, custom_encoder={Enum: lambda item: item.value})
+
+
+def _macro_with_override(base: MacroState, request: AnalyzeRequest) -> MacroState:
+    if request.macro is None:
+        return base
+    patch = request.macro.model_dump(exclude_none=True)
+    return replace(base, **patch)
+
+
+def _snapshot_from_request(request: AnalyzeRequest):
+    symbol = request.symbol or _config.symbol.symbol_candidates[0]
+    snapshot = (
+        LiveDataSource(_config).snapshot(symbol=symbol)
+        if request.use_live_data
+        else MockMarketData().snapshot(symbol=symbol)
+    )
+    return replace(
+        snapshot,
+        macro=_macro_with_override(snapshot.macro, request),
+        political=_political_state or snapshot.political,
+    )
+
+
+def _read_supervisor_status() -> dict[str, Any] | None:
+    if not SUPERVISOR_STATUS_PATH.exists():
+        return None
+    try:
+        return json.loads(SUPERVISOR_STATUS_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+
+
+def _parse_status_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _status_age_seconds(payload: dict[str, Any]) -> float | None:
+    updated_at = _parse_status_time(payload.get("updated_at"))
+    if updated_at is None:
+        return None
+    return max((datetime.now(timezone.utc) - updated_at).total_seconds(), 0.0)
+
+
+def _status_is_fresh(payload: dict[str, Any], max_age_seconds: int) -> bool:
+    age = _status_age_seconds(payload)
+    return age is not None and age <= max_age_seconds
+
+
+def _pid_is_running(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    try:
+        import ctypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return False
+        exit_code = ctypes.c_ulong()
+        try:
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _service_running(service: dict[str, Any], *, require_pid: bool = True) -> bool:
+    declared_running = bool(service.get("running"))
+    if not declared_running:
+        return False
+    if not require_pid:
+        return True
+    return _pid_is_running(service.get("pid"))
+
+
+def _services_with_runtime_state(services: dict[str, Any], *, require_pid: bool = True) -> dict[str, Any]:
+    enriched: dict[str, Any] = {}
+    for name, service in services.items():
+        service_payload = dict(service) if isinstance(service, dict) else {"running": False}
+        service_payload["pid_running"] = _pid_is_running(service_payload.get("pid"))
+        service_payload["running"] = _service_running(service_payload, require_pid=require_pid)
+        enriched[name] = service_payload
+    return enriched
+
+
+def _evaluate(request: AnalyzeRequest):
+    snapshot = _snapshot_from_request(request)
+    account = AccountState(
+        balance=request.balance,
+        equity=request.equity,
+        daily_realized_pnl=request.daily_realized_pnl,
+        floating_pnl=request.floating_pnl,
+        open_risk_amount=request.open_risk_amount,
+        open_lot_size=request.open_lot_size,
+        open_positions=request.open_positions,
+        positions_without_sl_tp=request.positions_without_sl_tp,
+        trades_today=request.trades_today,
+        trades_this_month=request.trades_this_month,
+        is_demo=request.is_demo,
+    )
+    ai_context = request.ai_context
+    if request.enable_ai or request.enable_ai_technical or request.enable_ai_fundamental or request.enable_ai_macro_political:
+        memory_context = build_ai_memory_context(
+            snapshot=snapshot,
+            account=account,
+            horizon=TradingHorizon(request.trading_horizon),
+            journal=_journal,
+        )
+        ai_context = f"{ai_context}\n\n{memory_context}".strip() if ai_context else memory_context
+    result = TradingEngine(_config).evaluate_once(
+        snapshot,
+        account,
+        enable_ai=request.enable_ai,
+        enable_ai_technical=request.enable_ai_technical,
+        enable_ai_fundamental=request.enable_ai_fundamental,
+        enable_ai_macro_political=request.enable_ai_macro_political,
+        ai_context=ai_context,
+        ai_technical_context=request.ai_technical_context,
+        ai_fundamental_context=request.ai_fundamental_context,
+        ai_macro_political_context=request.ai_macro_political_context,
+        trading_horizon=TradingHorizon(request.trading_horizon),
+    )
+    return snapshot, result
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/agents/business")
+def business_agents() -> dict[str, Any]:
+    return _to_json(business_agent_manifest())
+
+
+@app.get("/agents/keys")
+def business_agent_keys() -> dict[str, Any]:
+    manifest = business_agent_manifest()
+    return {"status": manifest["status"], "keys": manifest["keys"]}
+
+
+@app.get("/agents/business/corrections")
+def business_agent_corrections(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_business_corrections(config=_config, journal=_journal))
+
+
+@app.get("/agents/business/dev-prompts")
+def business_agent_dev_prompts(response: Response, symbol: str = "GOLD") -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(
+        build_business_dev_prompts(
+            config=_config,
+            journal=_journal,
+            current_market=_current_market_context(symbol),
+        )
+    )
+
+
+@app.get("/agents/business/backlog")
+def business_agent_backlog(response: Response, symbol: str = "GOLD") -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(
+        build_supervisor_backlog(
+            config=_config,
+            journal=_journal,
+            current_market=_current_market_context(symbol),
+        )
+    )
+
+
+@app.get("/status")
+def status() -> dict[str, Any]:
+    supervisor = _read_supervisor_status()
+    supervisor_config = supervisor.get("config", {}) if supervisor else {}
+    supervisor_demo_live = bool(supervisor_config.get("demo_live", False))
+    supervisor_fresh = _status_is_fresh(supervisor, SUPERVISOR_STALE_SECONDS) if supervisor else False
+    services = _services_with_runtime_state(supervisor.get("services", {}) if supervisor else {})
+    trader_services = {
+        name: service
+        for name, service in services.items()
+        if name.startswith("trader_")
+    }
+    traders_running = bool(trader_services) and all(service.get("running") for service in trader_services.values())
+    effective_live_order_enabled = supervisor_demo_live and supervisor_fresh and traders_running
+    api_mode = "paper"
+    supervisor_mode = "demo_live" if supervisor_demo_live else "supervised_paper"
+    effective_order_mode = "demo_mt5" if effective_live_order_enabled else "paper"
+    return {
+        "api_mode": api_mode,
+        "supervisor_mode": supervisor_mode,
+        "effective_order_mode": effective_order_mode,
+        "mode": api_mode,
+        "live_trading_enabled": _config.risk.live_trading_enabled,
+        "api_live_trading_enabled": _config.risk.live_trading_enabled,
+        "supervisor_demo_live": supervisor_demo_live,
+        "supervisor_status_fresh": supervisor_fresh,
+        "effective_live_order_enabled": effective_live_order_enabled,
+        "trader_services": _to_json(trader_services),
+        "symbol_candidates": list(_config.symbol.symbol_candidates),
+        "risk": _to_json(asdict(_config.risk)),
+        "political_override": _to_json(asdict(_political_state)) if _political_state is not None else None,
+        "journal_path": str(_journal.path),
+    }
+
+
+def _current_market_context(symbol: str) -> dict[str, Any]:
+    try:
+        snapshot = LiveDataSource(_config).snapshot(symbol=symbol)
+    except Exception as exc:
+        return {"symbol": symbol, "error": type(exc).__name__, "message": str(exc)}
+    return {
+        "symbol": snapshot.symbol,
+        "price": round(snapshot.tick.mid, 2),
+        "spread": round(snapshot.tick.spread, 5),
+        "spread_policy": "session_aware_risk_gate",
+        "macro_event_now": snapshot.macro.high_impact_event_now,
+        "macro_event_soon": snapshot.macro.high_impact_event_soon,
+        "political_regime": snapshot.political.regime.value,
+        "safe_haven_pressure": snapshot.political.safe_haven_pressure,
+    }
+
+
+@app.get("/data-monitor/status")
+def data_monitor_status() -> dict[str, Any]:
+    if not MONITOR_STATUS_PATH.exists():
+        return {"running": False, "status_path": str(MONITOR_STATUS_PATH), "message": "status file not found"}
+    try:
+        payload = json.loads(MONITOR_STATUS_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=500, detail=f"invalid monitor status JSON: {exc}") from exc
+    fresh = _status_is_fresh(payload, MONITOR_STALE_SECONDS)
+    supervisor = _read_supervisor_status()
+    services = _services_with_runtime_state(supervisor.get("services", {}) if supervisor else {})
+    monitor_service = services.get("data_monitor", {})
+    running = fresh and (bool(monitor_service.get("running")) if supervisor else True)
+    return {
+        "running": running,
+        "fresh": fresh,
+        "age_seconds": _status_age_seconds(payload),
+        "process": _to_json(monitor_service) if monitor_service else None,
+        "status_path": str(MONITOR_STATUS_PATH),
+        **payload,
+    }
+
+
+@app.get("/supervisor/status")
+def supervisor_status() -> dict[str, Any]:
+    payload = _read_supervisor_status()
+    if payload is None:
+        return {"running": False, "status_path": str(SUPERVISOR_STATUS_PATH), "message": "status file not found"}
+    fresh = _status_is_fresh(payload, SUPERVISOR_STALE_SECONDS)
+    services = _services_with_runtime_state(payload.get("services", {}))
+    all_running = fresh and bool(services) and all(service.get("running") for service in services.values())
+    enriched = dict(payload)
+    enriched["services"] = services
+    return {
+        "running": all_running,
+        "fresh": fresh,
+        "age_seconds": _status_age_seconds(payload),
+        "status_path": str(SUPERVISOR_STATUS_PATH),
+        **enriched,
+    }
+
+
+@app.get("/dashboard")
+def dashboard(response: Response, symbol: str = "GOLD", full: bool = False) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    if full:
+        return _to_json(build_dashboard(symbol, include_heavy=True))
+    return _to_json(build_dashboard(symbol))
+
+
+@app.get("/ui", response_class=HTMLResponse)
+def dashboard_ui() -> str:
+    return """
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Панель торговли GOLD</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; --bg:#f3f5f7; --panel:#ffffff; --line:#d9e0e8; --text:#18212f; --muted:#667085; --good:#067647; --bad:#b42318; --warn:#9a5b00; --brand:#0f766e; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    header { padding: 14px 18px; background: #172033; color: white; display: flex; justify-content: space-between; align-items: center; gap: 14px; position: sticky; top: 0; z-index: 10; }
+    header a { color: white; margin-right: 10px; text-decoration: none; font-size: 13px; opacity: .92; }
+    button { border: 0; background: var(--brand); color: white; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+    main { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); }
+    section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; box-shadow: 0 1px 2px rgba(20, 30, 45, .05); min-width: 0; }
+    h1 { margin: 0; font-size: 18px; line-height: 1.2; }
+    h2 { margin: 0 0 10px; font-size: 15px; }
+    .span-3 { grid-column: span 3; }
+    .span-4 { grid-column: span 4; }
+    .span-5 { grid-column: span 5; }
+    .span-6 { grid-column: span 6; }
+    .span-7 { grid-column: span 7; }
+    .span-12 { grid-column: span 12; }
+    .value { font-size: 25px; font-weight: 700; line-height: 1.15; overflow-wrap: anywhere; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .good { color: var(--good); font-weight: 700; }
+    .bad { color: var(--bad); font-weight: 700; }
+    .warn { color: var(--warn); font-weight: 700; }
+    .pill { display: inline-block; padding: 3px 8px; border-radius: 999px; background: #eef2f6; margin: 2px 4px 2px 0; font-size: 12px; }
+    .pill.good { background: #dcfae6; color: var(--good); }
+    .pill.bad { background: #fee4e2; color: var(--bad); }
+    .pill.warn { background: #fff4e5; color: var(--warn); }
+    .grid { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)); gap: 10px; }
+    .cell { border: 1px solid #e6ebf1; border-radius: 6px; padding: 10px; background: #fbfcfe; min-width: 0; }
+    .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
+    .number { margin-top: 4px; font-size: 18px; font-weight: 700; overflow-wrap: anywhere; }
+    .reason { padding: 12px; border-left: 4px solid var(--warn); background: #fffaf2; border-radius: 6px; line-height: 1.45; }
+    .forecast { display: grid; grid-template-columns: repeat(4, minmax(110px, 1fr)); gap: 8px; margin-top: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 7px; border-bottom: 1px solid #e8edf3; vertical-align: top; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
+    .table-wrap { overflow-x: auto; }
+    .agent-list { display: grid; gap: 8px; }
+    .agent { border: 1px solid #e6ebf1; border-radius: 6px; padding: 9px; background: #fbfcfe; }
+    .agent-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+    .agent-name { font-weight: 700; }
+    .control-grid { display: grid; grid-template-columns: repeat(2, minmax(120px, 1fr)); gap: 9px; }
+    .control-grid label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+    .control-grid input { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 14px; color: var(--text); background: white; }
+    .control-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+    .control-status { font-size: 12px; color: var(--muted); }
+    @media (max-width: 1050px) { .span-3, .span-4, .span-5, .span-6, .span-7 { grid-column: span 12; } .grid, .forecast { grid-template-columns: repeat(2, minmax(0, 1fr)); } header { align-items: flex-start; flex-direction: column; } }
+    @media (max-width: 620px) { main { padding: 10px; } .grid, .forecast { grid-template-columns: 1fr; } header nav { display: flex; flex-wrap: wrap; gap: 6px; } header a { margin-right: 0; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><h1>Панель торговли GOLD</h1><div id="last-refresh" class="muted">загрузка...</div></div>
+    <nav><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
+  </header>
+  <main>
+    <section class="span-3"><h2>Цена</h2><div id="price" class="value">...</div><div id="spread" class="muted"></div></section>
+    <section class="span-3"><h2>Решение</h2><div id="latest-decision" class="value">...</div><div id="latest-decision-meta" class="muted"></div></section>
+    <section class="span-3"><h2>Режим</h2><div id="system-mode" class="value">...</div><div id="system-mode-meta" class="muted"></div></section>
+    <section class="span-3"><h2>Позиции</h2><div id="positions-count" class="value">...</div><div id="positions-meta" class="muted"></div></section>
+    <section class="span-7"><h2>Live PnL / Risk / Next action</h2><div id="live-summary"></div></section>
+    <section class="span-5"><h2>Daily report</h2><div id="daily-report"></div></section>
+    <section class="span-7"><h2>Почему сейчас не торгует / что мешает</h2><div id="why-no-trade"></div></section>
+    <section class="span-5"><h2>Риск и лимиты</h2><div id="risk-dashboard"></div></section>
+    <section class="span-5"><h2>Risk Control</h2><div id="risk-control"></div></section>
+    <section class="span-6"><h2>Голоса агентов</h2><div id="agent-votes"></div></section>
+    <section class="span-6"><h2>Макро и новости</h2><div id="market-context"></div></section>
+    <section class="span-6"><h2>Agent Scorecard</h2><div id="agent-scorecard"></div></section>
+    <section class="span-6"><h2>Mixed Regime Research</h2><div id="mixed-regime"></div></section>
+    <section class="span-12"><h2>Indicator Discovery</h2><div id="indicator-discovery"></div></section>
+    <section class="span-6"><h2>Открытые позиции</h2><div id="positions"></div></section>
+    <section class="span-6"><h2>Ближайшие события USD</h2><div id="events"></div></section>
+    <section class="span-6"><h2>Последние решения</h2><div id="decisions"></div></section>
+    <section class="span-6"><h2>Результаты решений</h2><div id="outcomes"></div></section>
+    <section class="span-12"><h2>Исследование / backtest</h2><div id="backtest"></div></section>
+  </main>
+  <script>
+    function table(rows, cols) {
+      if (!rows || !rows.length) return '<div class="muted">Данных пока нет</div>';
+      return '<table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => `<td>${c[2] ? c[2](r[c[1]], r) : text(r[c[1]])}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table>';
+    }
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function fmt(value, suffix = '') {
+      if (value === null || value === undefined || Number.isNaN(value)) return 'n/a';
+      return `${Number(value).toFixed(2)}${suffix}`;
+    }
+    function time(value) {
+      if (!value) return '';
+      const parsed = new Date(value);
+      if (Number.isNaN(parsed.getTime())) return text(value);
+      return parsed.toLocaleString('ru-RU', { hour12: false });
+    }
+    function statusPill(value) {
+      const v = String(value || '');
+      const cls = v === 'BUY' || v === 'SELL' || v === 'yes' || v === 'true' ? 'good' : v === 'NO_TRADE' || v === 'no' || v === 'false' ? 'warn' : '';
+      return `<span class="pill ${cls}">${text(v)}</span>`;
+    }
+    function cell(label, value, cls = '') {
+      return `<div class="cell"><div class="label">${text(label)}</div><div class="number ${cls}">${text(value)}</div></div>`;
+    }
+    function renderRiskDashboard(risk) {
+      if (!risk) return '<div class="muted">Нет данных по риску</div>';
+      const availableCls = risk.available_risk > 0 ? 'good' : 'bad';
+      const posCls = risk.open_positions < risk.max_positions ? 'good' : 'bad';
+      const lotCls = risk.open_lot_size < risk.max_total_open_lot_size ? 'good' : 'bad';
+      const spreadText = risk.spread_status === 'blocked' ? 'блокирует вход' : 'нормальный';
+      const account = risk.account_error ? `<div class="muted">MT5 account fallback: ${text(risk.account_error)}</div>` : '';
+      return `<div class="grid">
+        ${cell('Баланс', fmt(risk.balance))}
+        ${cell('Equity', fmt(risk.equity))}
+        ${cell('Открытый риск', fmt(risk.open_risk))}
+        ${cell('Бюджет риска', `${fmt(risk.risk_budget)} (${text(risk.risk_budget_pct)}%)`)}
+        ${cell('Свободный риск', fmt(risk.available_risk), availableCls)}
+        ${cell('Риск след. сделки', `${text(risk.next_position_risk_budget_pct ?? 'n/a')}%`)}
+        ${cell('Позиции', `${text(risk.open_positions)} / ${text(risk.max_positions)}`, posCls)}
+        ${cell('Лот', `${text(risk.open_lot_size)} / ${text(risk.max_total_open_lot_size)}`, lotCls)}
+        ${cell('Спред', `${fmt(risk.spread)} (${spreadText})`)}
+      </div>
+      <div class="muted">Источник счета: ${text(risk.account_source || 'unknown')} | floating P/L: ${fmt(risk.floating_pnl)} | сделки сегодня: ${text(risk.trades_today ?? 'n/a')}</div>${account}`;
+    }
+    function renderRiskControl(risk) {
+      const slot = Array.isArray(risk?.position_risk_budget_pcts) && risk.position_risk_budget_pcts.length ? risk.position_risk_budget_pcts[0] : risk?.risk_per_trade_pct;
+      return `<form onsubmit="applyRiskConfig(event)">
+        <div class="control-grid">
+          <label>Risk per trade %<input id="risk-per-trade" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.risk_per_trade_pct ?? 4)}"></label>
+          <label>Slot risk %<input id="slot-risk" type="number" step="0.1" min="0.1" max="10" value="${text(slot ?? 4)}"></label>
+          <label>Total open risk %<input id="total-risk" type="number" step="0.5" min="1" max="50" value="${text(risk?.risk_budget_pct ?? 35)}"></label>
+          <label>Max positions<input id="max-positions" type="number" step="1" min="1" max="10" value="${text(risk?.max_positions ?? 10)}"></label>
+          <label>Max trades/day<input id="max-trades-day" type="number" step="1" min="0" max="200" value="${text(risk?.max_trades_per_day ?? 0)}"></label>
+          <label>Max total lot<input id="max-total-lot" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_total_open_lot_size ?? 0.5)}"></label>
+          <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_lot_size ?? 0.05)}"></label>
+          <label>Min signal score<input id="min-score" type="number" step="1" min="1" max="100" value="${text(risk?.min_signal_score ?? 60)}"></label>
+          <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="20" value="${text(risk?.max_daily_loss_pct ?? 10)}"></label>
+          <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="20" value="${text(risk?.max_floating_loss_pct ?? 10)}"></label>
+          <label>Micro balance<input id="micro-balance" type="checkbox" ${risk?.micro_balance_mode ? 'checked' : ''}></label>
+          <label>Micro SL distance<input id="micro-stop" type="number" step="0.1" min="0.1" max="20" value="${text(risk?.micro_balance_stop_distance ?? 3)}"></label>
+          <label>Demo only<input id="demo-only" type="checkbox" ${risk?.require_demo_account === false ? '' : 'checked'}></label>
+        </div>
+        <div class="control-actions"><button type="submit">Apply risk</button><span id="risk-control-status" class="control-status">live trader uses saved values on next cycle</span></div>
+      </form>`;
+    }
+    async function applyRiskConfig(event) {
+      event.preventDefault();
+      const status = document.getElementById('risk-control-status');
+      const payload = {
+        risk_per_trade_pct: Number(document.getElementById('risk-per-trade').value),
+        slot_risk_pct: Number(document.getElementById('slot-risk').value),
+        max_total_open_risk_pct: Number(document.getElementById('total-risk').value),
+        max_open_positions: Number(document.getElementById('max-positions').value),
+        max_trades_per_day: Number(document.getElementById('max-trades-day').value),
+        max_total_open_lot_size: Number(document.getElementById('max-total-lot').value),
+        max_lot_size: Number(document.getElementById('max-lot-size').value),
+        min_signal_score: Number(document.getElementById('min-score').value),
+        max_daily_loss_pct: Number(document.getElementById('daily-loss').value),
+        max_floating_loss_pct: Number(document.getElementById('floating-loss').value),
+        micro_balance_mode: document.getElementById('micro-balance').checked,
+        micro_balance_stop_distance: Number(document.getElementById('micro-stop').value),
+        require_demo_account: document.getElementById('demo-only').checked
+      };
+      status.textContent = 'saving...';
+      const response = await fetch('/risk-config', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) {
+        status.textContent = 'save failed';
+        return;
+      }
+      status.textContent = 'saved';
+      await load();
+    }
+    function renderLiveSummary(summary) {
+      if (!summary) return '<div class="muted">No live summary yet</div>';
+      const pnlCls = Number(summary.live_pnl || 0) >= 0 ? 'good' : 'bad';
+      const riskCls = Number(summary.available_risk || 0) > 0 ? 'good' : 'bad';
+      return `<div class="grid">
+        ${cell('Live PnL', fmt(summary.live_pnl), pnlCls)}
+        ${cell('Floating PnL', fmt(summary.floating_pnl), Number(summary.floating_pnl || 0) >= 0 ? 'good' : 'bad')}
+        ${cell('Current risk', `${fmt(summary.open_risk)} / ${fmt(summary.risk_budget)}`)}
+        ${cell('Free risk', fmt(summary.available_risk), riskCls)}
+        ${cell('Min SL distance', summary.min_sl_distance == null ? 'n/a' : fmt(summary.min_sl_distance))}
+        ${cell('Avg SL distance', summary.avg_sl_distance == null ? 'n/a' : fmt(summary.avg_sl_distance))}
+        ${cell('Next action', summary.next_action || 'scan')}
+      </div>`;
+    }
+    function renderDailyReport(report) {
+      if (!report) return '<div class="muted">No report yet</div>';
+      const pnlCls = Number(report.realized_pnl || 0) >= 0 ? 'good' : 'bad';
+      const blocks = (report.top_block_reasons || []).slice(0, 4).map(item => `<span class="pill warn">${text(item.category)}: ${text(item.count)}</span>`).join('');
+      const entries = (report.entry_reasons || []).slice(0, 3).map(item => `<div class="muted">#${text(item.id)} ${text(item.action)} ${text(item.lot_size)} lot, score ${text(item.score)} - ${text(item.why)}</div>`).join('');
+      return `<div class="grid">
+        ${cell('Realized today', fmt(report.realized_pnl), pnlCls)}
+        ${cell('Closed deals', report.closed_deals ?? 0)}
+        ${cell('Wins / losses', `${text(report.winning_closes ?? 0)} / ${text(report.losing_closes ?? 0)}`)}
+        ${cell('Entries', report.accepted_trade_count ?? 0)}
+      </div>
+      <div style="margin-top:8px">${blocks || '<span class="muted">No blocks today</span>'}</div>
+      <div style="margin-top:8px">${entries || '<span class="muted">No accepted entries today</span>'}</div>`;
+    }
+    function renderWhy(item) {
+      if (!item) return '<div class="muted">Решений пока нет</div>';
+      const reasons = (item.signal_reasons || []).slice(0, 8).map(r => `<span class="pill">${text(r)}</span>`).join('');
+      const forecast = item.forecast || {};
+      const directionCls = forecast.direction === 'BUY' || forecast.direction === 'SELL' ? 'good' : 'warn';
+      return `<div class="reason"><strong>Главная причина:</strong> ${text(item.risk_reason || 'нет блока')}</div>
+        <div class="forecast">
+          ${cell('Forecast', forecast.direction || item.action || 'n/a', directionCls)}
+          ${cell('Score', forecast.score ?? item.score ?? 'n/a')}
+          ${cell('Порог входа', forecast.threshold ?? 'n/a')}
+          ${cell('Risk veto', item.risk_veto ? 'да' : 'нет', item.risk_veto ? 'bad' : 'good')}
+        </div>
+        <div style="margin-top:10px">${reasons || '<span class="muted">Причин сигнала пока нет</span>'}</div>`;
+    }
+    function renderAgents(item) {
+      if (!item || !item.agent_votes) return '<div class="muted">Нет голосов агентов</div>';
+      return `<div class="agent-list">${item.agent_votes.map(v => `<div class="agent">
+        <div class="agent-head"><span class="agent-name">${text(v.agent)}</span>${statusPill(v.bias)}<span class="muted">${text(v.confidence)}%</span></div>
+        <div class="muted">${text(v.risk_level)} | ${text(v.reason)}</div>
+      </div>`).join('')}</div>`;
+    }
+    function renderStrategyStatus(status) {
+      if (!status) return '<div class="muted">Нет статуса</div>';
+      const runtime = status.runtime || {};
+      const cls = runtime.effective_order_mode === 'demo_mt5' ? 'good' : 'warn';
+      return `<span class="${cls}">${text(runtime.effective_order_mode || 'paper')}</span>`;
+    }
+    function renderMarketContext(data) {
+      const macro = data.macro || {};
+      const political = data.political || {};
+      const news = macro.high_impact_event_now ? '<span class="bad">сейчас есть важная новость</span>' : macro.high_impact_event_soon ? '<span class="warn">скоро важная новость</span>' : '<span class="good">сейчас чисто</span>';
+      return `<div class="grid">
+        ${cell('Политика', political.regime || 'n/a', political.regime === 'NORMAL' ? 'good' : 'warn')}
+        ${cell('Safe haven', political.safe_haven_pressure ?? 'n/a')}
+        ${cell('Real yield', macro.real_yield_trend ?? 'n/a')}
+        ${cell('Jobs surprise', macro.jobs_surprise ?? 'n/a')}
+      </div><div style="margin-top:8px">${news}</div><div class="muted">${text(political.note || '')}</div>`;
+    }
+    function renderBacktest(summary) {
+      const approved = summary.approved_long_short || {};
+      const wf = summary.walk_forward_approved_long_short || {};
+      const forward = wf.forward_2026 || {};
+      return `<div class="grid">
+        ${cell('Return', `${approved.return_pct ?? 'n/a'}%`)}
+        ${cell('Max DD', `${approved.max_drawdown_pct ?? 'n/a'}%`)}
+        ${cell('Expectancy', approved.expectancy_r ?? 'n/a')}
+        ${cell('Forward 2026', `${forward.return_pct ?? 'n/a'}%`, Number(forward.return_pct || 0) >= 0 ? 'good' : 'bad')}
+      </div><div class="muted">Backtest это фильтр качества, не гарантия прибыли.</div>`;
+    }
+    async function load() {
+      const data = await fetch('/dashboard?symbol=GOLD&_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
+      document.getElementById('last-refresh').textContent = `обновлено ${new Date().toLocaleTimeString('ru-RU', { hour12: false })}`;
+      document.getElementById('price').textContent = `${Number(data.price.bid).toFixed(2)} / ${Number(data.price.ask).toFixed(2)}`;
+      document.getElementById('spread').textContent = `спред ${Number(data.price.spread).toFixed(2)}, RiskEngine проверяет по сессии`;
+      const latest = data.latest_decisions && data.latest_decisions.length ? data.latest_decisions[0] : null;
+      const explain = data.decision_explanations && data.decision_explanations.length ? data.decision_explanations[0] : null;
+      document.getElementById('latest-decision').innerHTML = latest ? statusPill(latest.action) : 'нет';
+      document.getElementById('latest-decision-meta').textContent = latest ? `#${latest.id} | score ${latest.score} | ${time(latest.created_at)}` : '';
+      document.getElementById('system-mode').innerHTML = renderStrategyStatus(data.strategy_status);
+      const runtime = data.strategy_status?.runtime || {};
+      document.getElementById('system-mode-meta').textContent = `supervisor ${runtime.supervisor_mode || 'unknown'}, live orders ${runtime.effective_live_order_enabled ? 'on' : 'off'}`;
+      document.getElementById('positions-count').textContent = data.positions.length;
+      document.getElementById('positions-meta').textContent = `${data.risk_dashboard?.open_positions ?? data.positions.length} / ${data.risk_dashboard?.max_positions ?? 'n/a'} максимум`;
+      document.getElementById('live-summary').innerHTML = renderLiveSummary(data.live_summary);
+      document.getElementById('daily-report').innerHTML = renderDailyReport(data.daily_report);
+      document.getElementById('risk-dashboard').innerHTML = renderRiskDashboard(data.risk_dashboard);
+      document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard);
+      document.getElementById('why-no-trade').innerHTML = renderWhy(explain);
+      document.getElementById('agent-votes').innerHTML = renderAgents(explain);
+      document.getElementById('market-context').innerHTML = renderMarketContext(data);
+      loadResearchWidgets();
+      document.getElementById('positions').innerHTML = `<div class="table-wrap">${table(data.positions, [['Ticket','ticket'], ['Side','side'], ['Lot','volume'], ['Profit','profit'], ['SL','sl'], ['SL dist','sl_distance'], ['Cash risk','cash_risk'], ['TP','tp'], ['Защита','protected', v => v ? '<span class="good">да</span>' : '<span class="bad">нет</span>']])}</div>`;
+      document.getElementById('events').innerHTML = `<div class="table-wrap">${table((data.upcoming_events || []).slice(0, 8), [['Время','time', time], ['Impact','impact'], ['Событие','event'], ['Forecast','forecast']])}</div>`;
+      document.getElementById('decisions').innerHTML = `<div class="table-wrap">${table((data.latest_decisions || []).slice(0, 10), [['ID','id'], ['Время','created_at', time], ['Action','action', statusPill], ['Score','score'], ['Risk','risk_level']])}</div>`;
+      document.getElementById('outcomes').innerHTML = `<div class="table-wrap">${table((data.latest_outcomes || []).slice(0, 10), [['Decision','decision_id'], ['Horizon','horizon_minutes'], ['Action','action', statusPill], ['Move','move_points'], ['Correct','direction_correct']])}</div>`;
+      document.getElementById('backtest').innerHTML = renderBacktest(data.backtest_summary || {});
+    }
+    async function loadResearchWidgets() {
+      const [journal, mixed, indicators] = await Promise.all([
+        fetch('/journal-analytics?limit=2000&_=' + Date.now(), { cache: 'no-store' }).then(r => r.json()),
+        fetch('/research/mixed-regime-report?_=' + Date.now(), { cache: 'no-store' }).then(r => r.json()),
+        fetch('/research/indicator-discovery?_=' + Date.now(), { cache: 'no-store' }).then(r => r.json()),
+      ]);
+      document.getElementById('agent-scorecard').innerHTML = `<div class="table-wrap">${table((journal.agent_scorecard || []).slice(0, 8), [['Agent','agent'], ['Bias','bias', statusPill], ['Total','total'], ['Winrate','winrate_pct'], ['Avg pts','avg_signed_points'], ['Agree %','final_action_agreement_pct'], ['Blocked supported','blocked_supported']])}</div>`;
+      document.getElementById('mixed-regime').innerHTML = `<div class="table-wrap">${table((mixed.best_candidates || []).slice(0, 8), [['Setup','setup'], ['H','horizon_bars'], ['N','sample_count'], ['Direction','preferred_direction', statusPill], ['Avg pts','avg_move_points'], ['Up %','up_rate_pct'], ['Down %','down_rate_pct']])}</div><div class="muted">${text(mixed.implementation_note || '')}</div>`;
+      document.getElementById('indicator-discovery').innerHTML = `<div class="table-wrap">${table((indicators.best_candidates || indicators.rows || []).slice(0, 10), [['Indicator','indicator'], ['Rule','rule'], ['Direction','direction', statusPill], ['N','sample_count'], ['Winrate','winrate_pct'], ['Avg pts','avg_move_points'], ['Score','score'], ['Use','recommendation']])}</div><div class="muted">${text(indicators.implementation_note || '')}</div>`;
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/agents", response_class=HTMLResponse)
+def agents_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Keys</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #1e293b; color: white; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    header a { color: white; margin-right: 12px; text-decoration: none; font-size: 13px; }
+    button { border: 0; background: #0f766e; color: white; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+    main { padding: 18px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; }
+    section { grid-column: span 12; background: white; border: 1px solid #e5eaf1; border-radius: 6px; padding: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .card { border: 1px solid #e5eaf1; border-radius: 6px; padding: 12px; background: #fbfcfe; min-width: 0; }
+    .name { font-size: 16px; font-weight: 700; }
+    .key { font-family: Consolas, monospace; overflow-wrap: anywhere; color: #0f766e; margin-top: 5px; }
+    .muted { color: #64748b; font-size: 12px; }
+    .pill { display: inline-block; margin: 8px 6px 0 0; padding: 4px 8px; border-radius: 999px; background: #e6f4f1; color: #0f766e; font-size: 12px; }
+    ul { margin: 8px 0 0; padding-left: 18px; }
+    li { margin: 3px 0; }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } header { flex-direction: column; align-items: flex-start; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Business Agent Keys</strong><div id="summary" class="muted">loading...</div></div>
+    <div><a href="/ui">Main dashboard</a><a href="/ui/agents/corrections">Business corrections</a><a href="/ui/agents/dev-prompts">Dev prompts</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/journal-analytics">Journal analytics</a><a href="/ui/execution">Execution analytics</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section>
+      <h2>Active Scaffold</h2>
+      <div id="keys"></div>
+    </section>
+    <section>
+      <h2>Agents</h2>
+      <div id="agents" class="grid"></div>
+    </section>
+  </main>
+  <script>
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function list(items) {
+      return '<ul>' + (items || []).map(item => `<li>${text(item)}</li>`).join('') + '</ul>';
+    }
+    function renderAgent(agent) {
+      return `<div class="card">
+        <div class="name">${text(agent.agent)}</div>
+        <div class="key">${text(agent.key)}</div>
+        <div class="muted">${text(agent.status)} | ${text(agent.maturity)}</div>
+        <p>${text(agent.role)}</p>
+        <div class="muted">Owns</div>${list(agent.owns)}
+        <div class="muted">Next actions</div>${list(agent.next_actions)}
+      </div>`;
+    }
+    async function load() {
+      const data = await fetch('/agents/business?_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
+      document.getElementById('summary').textContent = `${data.agent_count} agents | ${data.status}`;
+      document.getElementById('keys').innerHTML = data.keys.map(key => `<span class="pill">${text(key)}</span>`).join('');
+      document.getElementById('agents').innerHTML = data.agents.map(renderAgent).join('');
+    }
+    load();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/agents/corrections", response_class=HTMLResponse)
+def agent_corrections_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Business Corrections</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #1e293b; color: white; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    header a { color: white; margin-right: 12px; text-decoration: none; font-size: 13px; }
+    button { border: 0; background: #0f766e; color: white; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+    main { padding: 18px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; }
+    section { grid-column: span 12; background: white; border: 1px solid #e5eaf1; border-radius: 6px; padding: 14px; }
+    .span-4 { grid-column: span 4; }
+    .span-8 { grid-column: span 8; }
+    .value { font-size: 22px; font-weight: 700; }
+    .muted { color: #64748b; font-size: 12px; }
+    .pill { display: inline-block; margin: 4px 6px 0 0; padding: 4px 8px; border-radius: 999px; background: #e6f4f1; color: #0f766e; font-size: 12px; }
+    .pending { background: #fff4e5; color: #9a5b00; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #e5eaf1; vertical-align: top; }
+    @media (max-width: 860px) { .span-4, .span-8 { grid-column: span 12; } header { flex-direction: column; align-items: flex-start; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Business Corrections</strong><div id="summary" class="muted">loading...</div></div>
+    <div><a href="/ui">Main dashboard</a><a href="/ui/agents">Agent keys</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-4"><h2>Risk Strategy</h2><div id="risk-strategy"></div></section>
+    <section class="span-4"><h2>Research</h2><div id="research"></div></section>
+    <section class="span-4"><h2>Journal</h2><div id="journal"></div></section>
+    <section class="span-12"><h2>Corrections</h2><div id="corrections"></div></section>
+  </main>
+  <script>
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function rows(obj) {
+      return Object.entries(obj || {}).map(([k, v]) => `<div><span class="muted">${text(k)}</span><div>${text(Array.isArray(v) ? v.join(', ') : v)}</div></div>`).join('');
+    }
+    function table(items) {
+      if (!items || !items.length) return '<div class="muted">No corrections</div>';
+      return '<table><thead><tr><th>Agent</th><th>Status</th><th>Correction</th><th>Reason</th><th>Guardrail</th></tr></thead><tbody>' +
+        items.map(item => `<tr>
+          <td><strong>${text(item.agent)}</strong><div class="muted">${text(item.key)}</div></td>
+          <td><span class="pill ${item.applied ? '' : 'pending'}">${text(item.status)}</span></td>
+          <td>${text(item.correction)}</td>
+          <td>${text(item.reason)}</td>
+          <td>${text(item.guardrail)}</td>
+        </tr>`).join('') +
+        '</tbody></table>';
+    }
+    async function load() {
+      const data = await fetch('/agents/business/corrections?_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
+      document.getElementById('summary').textContent = data.status;
+      document.getElementById('risk-strategy').innerHTML = rows(data.risk_strategy);
+      document.getElementById('research').innerHTML = rows(data.research);
+      document.getElementById('journal').innerHTML = rows(data.journal);
+      document.getElementById('corrections').innerHTML = table(data.corrections);
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/agents/dev-prompts", response_class=HTMLResponse)
+def agent_dev_prompts_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Development Prompts</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #1e293b; color: white; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    header a { color: white; margin-right: 12px; text-decoration: none; font-size: 13px; }
+    button { border: 0; background: #0f766e; color: white; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+    main { padding: 18px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; }
+    section { grid-column: span 12; background: white; border: 1px solid #e5eaf1; border-radius: 6px; padding: 14px; }
+    .prompt { border: 1px solid #e5eaf1; border-radius: 6px; padding: 12px; background: #fbfcfe; margin-bottom: 12px; }
+    .meta { color: #64748b; font-size: 12px; }
+    .pill { display: inline-block; margin: 4px 6px 0 0; padding: 4px 8px; border-radius: 999px; background: #e6f4f1; color: #0f766e; font-size: 12px; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #101828; color: #f8fafc; padding: 12px; border-radius: 6px; font-size: 12px; line-height: 1.45; }
+    @media (max-width: 860px) { header { flex-direction: column; align-items: flex-start; } main { padding: 10px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Development Prompts</strong><div id="summary" class="meta">loading...</div></div>
+    <div><a href="/ui">Main dashboard</a><a href="/ui/agents">Agent keys</a><a href="/ui/agents/corrections">Business corrections</a><a href="/ui/agents/backlog">Backlog</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section>
+      <h2>Context</h2>
+      <pre id="context">loading...</pre>
+    </section>
+    <section>
+      <h2>Agent Prompts</h2>
+      <div id="prompts"></div>
+    </section>
+  </main>
+  <script>
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function renderPrompt(item) {
+      const sources = (item.context_sources || []).map(source => `<span class="pill">${text(source)}</span>`).join('');
+      const guardrails = (item.guardrails || []).map(rule => `<span class="pill">${text(rule)}</span>`).join('');
+      return `<div class="prompt">
+        <h3>${text(item.title)}</h3>
+        <div class="meta">${text(item.agent)} | ${text(item.key)} | priority ${text(item.priority)}</div>
+        <div>${sources}</div>
+        <pre>${text(item.prompt)}</pre>
+        <div class="meta">Expected code change: ${text(item.expected_code_change)}</div>
+        <div>${guardrails}</div>
+      </div>`;
+    }
+    async function load() {
+      const data = await fetch('/agents/business/dev-prompts?symbol=GOLD&_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
+      document.getElementById('summary').textContent = `${data.prompt_count} prompts | ${data.status}`;
+      document.getElementById('context').textContent = JSON.stringify(data.context, null, 2);
+      document.getElementById('prompts').innerHTML = (data.prompts || []).map(renderPrompt).join('');
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/agents/backlog", response_class=HTMLResponse)
+def agent_backlog_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Supervisor Backlog</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #1e293b; color: white; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    header a { color: white; margin-right: 12px; text-decoration: none; font-size: 13px; }
+    button { border: 0; background: #0f766e; color: white; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+    main { padding: 18px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; }
+    section { grid-column: span 12; background: white; border: 1px solid #e5eaf1; border-radius: 6px; padding: 14px; }
+    .span-4 { grid-column: span 4; }
+    .value { font-size: 22px; font-weight: 700; }
+    .muted { color: #64748b; font-size: 12px; }
+    .item { border: 1px solid #e5eaf1; border-radius: 6px; padding: 12px; background: #fbfcfe; margin-bottom: 12px; }
+    .rank { color: #0f766e; font-weight: 700; }
+    .pill { display: inline-block; margin: 4px 6px 0 0; padding: 4px 8px; border-radius: 999px; background: #e6f4f1; color: #0f766e; font-size: 12px; }
+    .critical { background: #fee4e2; color: #b42318; }
+    .high { background: #fff4e5; color: #9a5b00; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #101828; color: #f8fafc; padding: 12px; border-radius: 6px; font-size: 12px; line-height: 1.45; }
+    ul { margin: 8px 0 0; padding-left: 18px; }
+    li { margin: 4px 0; }
+    @media (max-width: 860px) { .span-4 { grid-column: span 12; } header { flex-direction: column; align-items: flex-start; } main { padding: 10px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Supervisor Backlog</strong><div id="summary" class="muted">loading...</div></div>
+    <div><a href="/ui">Main dashboard</a><a href="/ui/agents">Agent keys</a><a href="/ui/agents/dev-prompts">Dev prompts</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-4"><h2>Top Blocker</h2><div id="top-blocker" class="value">...</div><div id="top-blocker-meta" class="muted"></div></section>
+    <section class="span-4"><h2>Execution</h2><div id="execution" class="value">...</div><div id="execution-meta" class="muted"></div></section>
+    <section class="span-4"><h2>Research</h2><div id="research" class="value">...</div><div id="research-meta" class="muted"></div></section>
+    <section><h2>Ranked Development Backlog</h2><div id="items"></div></section>
+    <section><h2>Context</h2><pre id="context">loading...</pre></section>
+  </main>
+  <script>
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function list(items) {
+      return '<ul>' + (items || []).map(item => `<li>${text(item)}</li>`).join('') + '</ul>';
+    }
+    function priorityClass(value) {
+      if (value === 'critical') return 'critical';
+      if (value === 'high') return 'high';
+      return '';
+    }
+    function renderItem(item) {
+      return `<div class="item">
+        <div><span class="rank">#${text(item.rank)}</span> <strong>${text(item.title)}</strong></div>
+        <div><span class="pill ${priorityClass(item.priority)}">${text(item.priority)}</span><span class="pill">${text(item.owner_agent)}</span><span class="pill">${text(item.linked_prompt_key)}</span></div>
+        <div class="muted">Evidence</div>${list(item.evidence)}
+        <div class="muted">Acceptance criteria</div>${list(item.acceptance_criteria)}
+      </div>`;
+    }
+    async function load() {
+      const data = await fetch('/agents/business/backlog?symbol=GOLD&_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
+      const ctx = data.context || {};
+      const top = data.top_blocker || {};
+      const execution = ctx.execution || {};
+      const research = ctx.research || {};
+      document.getElementById('summary').textContent = `${data.item_count} items | ${data.status}`;
+      document.getElementById('top-blocker').textContent = top.category || 'n/a';
+      document.getElementById('top-blocker-meta').textContent = top.share_pct == null ? '' : `${top.count}/${top.blocked_count} blocked, ${top.share_pct}%`;
+      document.getElementById('execution').textContent = `${execution.accepted ?? 0}/${execution.total ?? 0}`;
+      document.getElementById('execution-meta').textContent = `rejected ${execution.rejected ?? 0}, missing telemetry ${execution.missing_telemetry ?? 0}`;
+      document.getElementById('research').textContent = `${research.backtest_return_pct ?? 'n/a'}%`;
+      document.getElementById('research-meta').textContent = `DD ${research.backtest_max_drawdown_pct ?? 'n/a'}%, 2026 ${research.walk_forward_forward_2026 ?? 'n/a'}`;
+      document.getElementById('items').innerHTML = (data.items || []).map(renderItem).join('');
+      document.getElementById('context').textContent = JSON.stringify(ctx, null, 2);
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/execution-analytics")
+def execution_analytics(response: Response, limit: int = 100) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(_journal.execution_analytics(limit=max(1, min(limit, 500))))
+
+
+@app.get("/journal-analytics")
+def journal_analytics(response: Response, limit: int = 1000) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(_journal.journal_analytics(limit=max(1, min(limit, 10_000))))
+
+
+@app.get("/strategy/quality")
+def strategy_quality(response: Response, limit: int = 2000) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(_journal.signal_quality_report(limit=max(1, min(limit, 10_000))))
+
+
+@app.post("/strategy/auto-optimize")
+def strategy_auto_optimize(response: Response, limit: int = 2000) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    report = optimize_live_profile(journal=_journal, limit=max(1, min(limit, 10_000)))
+    save_auto_optimizer_report(report)
+    return _to_json(report)
+
+
+@app.get("/deals/analytics")
+def deal_analytics(response: Response, limit: int = 100) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(_journal.deal_analytics(limit=max(1, min(limit, 500))))
+
+
+@app.post("/mt5/deals/sync")
+def mt5_deals_sync(response: Response, symbol: str = "GOLD", days: int = 30) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    result = sync_mt5_deals(symbol=symbol, days=max(1, min(days, 365)), journal=_journal)
+    return {"status": "synced", "sync": _to_json(result), "deals": _to_json(_journal.deal_analytics(limit=100))}
+
+
+@app.get("/validation/live-vs-backtest")
+def live_vs_backtest_validation(response: Response, limit: int = 2000) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_live_vs_backtest_report(_journal, limit=max(1, min(limit, 10_000))))
+
+
+@app.get("/research/mixed-regime-report")
+def mixed_regime_report(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_mixed_regime_report())
+
+
+@app.get("/research/indicator-discovery")
+def indicator_discovery(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_indicator_discovery_report())
+
+
+@app.get("/ui/research/indicator-discovery", response_class=HTMLResponse)
+def indicator_discovery_ui() -> str:
+    return """
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Indicator Discovery</title>
+  <style>
+    :root { font-family: Arial, sans-serif; color-scheme: light; }
+    body { margin:0; background:#f4f6f8; color:#18212f; }
+    header { padding:16px 24px; background:#172033; color:white; display:flex; justify-content:space-between; gap:12px; align-items:center; }
+    header a { color:white; margin-right:12px; text-decoration:none; font-size:13px; }
+    button { border:0; background:#0f766e; color:white; padding:8px 10px; border-radius:6px; cursor:pointer; }
+    main { padding:16px; display:grid; gap:12px; grid-template-columns:repeat(12,1fr); }
+    section { grid-column:span 12; background:white; border:1px solid #d9e0e8; border-radius:8px; padding:14px; }
+    .span-4 { grid-column:span 4; }
+    .value { font-size:24px; font-weight:700; }
+    .muted { color:#667085; font-size:12px; }
+    .good { color:#067647; font-weight:700; }
+    .warn { color:#9a5b00; font-weight:700; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th,td { text-align:left; padding:8px 7px; border-bottom:1px solid #e8edf3; vertical-align:top; }
+    th { color:#667085; font-size:11px; text-transform:uppercase; }
+    @media(max-width:900px){ .span-4{grid-column:span 12;} header{flex-direction:column; align-items:flex-start;} }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Indicator Discovery</strong><div id="status" class="muted">loading...</div></div>
+    <div><a href="/ui">Dashboard</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-4"><h2>Price rows</h2><div id="rows" class="value">...</div><div id="coverage" class="muted"></div></section>
+    <section class="span-4"><h2>Best candidates</h2><div id="candidates" class="value">...</div><div class="muted">historical indicator rules</div></section>
+    <section class="span-4"><h2>Forward horizon</h2><div id="horizon" class="value">...</div><div class="muted">M15 bars</div></section>
+    <section><h2>Model-ranked indicators</h2><div id="table"></div><div id="note" class="muted"></div></section>
+  </main>
+  <script>
+    function text(value) { return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+    function table(rows) {
+      if (!rows || !rows.length) return '<div class="muted">No discovered candidates yet</div>';
+      const cols = [['Indicator','indicator'], ['Rule','rule'], ['Direction','direction'], ['N','sample_count'], ['Winrate','winrate_pct'], ['Avg pts','avg_move_points'], ['Score','score'], ['Use','recommendation']];
+      return '<table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => `<td>${text(r[c[1]])}</td>`).join('') + '</tr>').join('') + '</tbody></table>';
+    }
+    async function load() {
+      document.getElementById('status').textContent = 'running...';
+      const data = await fetch('/research/indicator-discovery?_=' + Date.now(), {cache:'no-store'}).then(r => r.json());
+      const coverage = data.data_coverage || {};
+      document.getElementById('status').textContent = data.status || 'done';
+      document.getElementById('rows').textContent = coverage.price_rows ?? 'n/a';
+      document.getElementById('coverage').textContent = `${coverage.price_start || ''} -> ${coverage.price_end || ''}`;
+      document.getElementById('candidates').textContent = (data.best_candidates || []).length;
+      document.getElementById('horizon').textContent = coverage.forward_horizon_bars ?? 'n/a';
+      document.getElementById('table').innerHTML = table((data.best_candidates || data.rows || []).slice(0, 30));
+      document.getElementById('note').textContent = data.implementation_note || '';
+    }
+    load();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/validation", response_class=HTMLResponse)
+def live_validation_ui() -> str:
+    return """
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live vs Backtest</title>
+  <style>
+    :root { font-family: Arial, sans-serif; color-scheme: light; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #172033; color: white; display:flex; justify-content:space-between; gap:12px; align-items:center; }
+    header a { color:white; margin-right:12px; text-decoration:none; font-size:13px; }
+    button { border:0; background:#0f766e; color:white; padding:8px 10px; border-radius:6px; cursor:pointer; }
+    main { padding:16px; display:grid; gap:12px; grid-template-columns:repeat(12,1fr); }
+    section { grid-column:span 12; background:white; border:1px solid #d9e0e8; border-radius:8px; padding:14px; }
+    .span-4 { grid-column:span 4; }
+    .value { font-size:24px; font-weight:700; }
+    .muted { color:#667085; font-size:12px; }
+    .good { color:#067647; font-weight:700; }
+    .bad { color:#b42318; font-weight:700; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th,td { text-align:left; padding:8px 7px; border-bottom:1px solid #e8edf3; vertical-align:top; }
+    @media(max-width:900px){ .span-4{grid-column:span 12;} header{flex-direction:column; align-items:flex-start;} }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Live vs Backtest</strong><div id="summary" class="muted">loading...</div></div>
+    <div><a href="/ui">Dashboard</a><a href="/ui/journal-analytics">Journal</a><button onclick="syncDeals()">Sync MT5 deals</button><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-4"><h2>Verdict</h2><div id="verdict" class="value">...</div><div class="muted">готовность к масштабированию</div></section>
+    <section class="span-4"><h2>MT5 Deals PnL</h2><div id="pnl" class="value">...</div><div id="pnl-meta" class="muted"></div></section>
+    <section class="span-4"><h2>Forward 2026</h2><div id="forward" class="value">...</div><div id="forward-meta" class="muted"></div></section>
+    <section><h2>Checks</h2><div id="checks"></div></section>
+    <section><h2>Live Quality</h2><pre id="live"></pre></section>
+  </main>
+  <script>
+    function text(value){ return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+    function table(rows){
+      if(!rows || !rows.length) return '<div class="muted">Нет данных</div>';
+      return '<table><thead><tr><th>Check</th><th>Status</th><th>Value</th><th>Target</th><th>Reason</th></tr></thead><tbody>' +
+        rows.map(r => `<tr><td>${text(r.name)}</td><td class="${r.passed ? 'good' : 'bad'}">${r.passed ? 'passed' : 'failed'}</td><td>${text(r.value)}</td><td>${text(r.target)}</td><td>${text(r.reason)}</td></tr>`).join('') +
+        '</tbody></table>';
+    }
+    async function load(){
+      const data = await fetch('/validation/live-vs-backtest?_=' + Date.now(), {cache:'no-store'}).then(r => r.json());
+      document.getElementById('summary').textContent = data.status;
+      document.getElementById('verdict').textContent = data.verdict;
+      document.getElementById('verdict').className = data.verdict === 'ready_for_small_demo' ? 'value good' : 'value bad';
+      document.getElementById('pnl').textContent = data.mt5_deals.net_pnl;
+      document.getElementById('pnl').className = Number(data.mt5_deals.net_pnl || 0) >= 0 ? 'value good' : 'value bad';
+      document.getElementById('pnl-meta').textContent = `${data.mt5_deals.total} deals, winrate ${data.mt5_deals.winrate_pct ?? 'n/a'}%`;
+      document.getElementById('forward').textContent = `${data.forward_2026.return_pct ?? 'n/a'}%`;
+      document.getElementById('forward').className = Number(data.forward_2026.return_pct || 0) >= 0 ? 'value good' : 'value bad';
+      document.getElementById('forward-meta').textContent = `DD ${data.forward_2026.max_drawdown_pct ?? 'n/a'}%, expectancy ${data.forward_2026.expectancy_r ?? 'n/a'}`;
+      document.getElementById('checks').innerHTML = table(data.checks || []);
+      document.getElementById('live').textContent = JSON.stringify(data.live, null, 2);
+    }
+    async function syncDeals(){
+      document.getElementById('summary').textContent = 'syncing MT5 deals...';
+      await fetch('/mt5/deals/sync?symbol=GOLD&days=60', {method:'POST'});
+      await load();
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/journal-analytics", response_class=HTMLResponse)
+def journal_analytics_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>XAUUSD Journal Analytics</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #1e293b; color: white; display: flex; justify-content: space-between; align-items: center; }
+    header a { color: white; margin-right: 12px; text-decoration: none; font-size: 13px; }
+    main { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); }
+    section { background: white; border: 1px solid #d8dee8; border-radius: 8px; padding: 14px; box-shadow: 0 1px 2px rgba(20, 30, 45, .06); }
+    h2 { margin: 0 0 10px; font-size: 15px; }
+    .span-3 { grid-column: span 3; }
+    .span-4 { grid-column: span 4; }
+    .span-6 { grid-column: span 6; }
+    .span-12 { grid-column: span 12; }
+    .value { font-size: 24px; font-weight: 700; }
+    .muted { color: #64748b; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid #e5eaf1; vertical-align: top; }
+    .good { color: #067647; font-weight: 700; }
+    .bad { color: #b42318; font-weight: 700; }
+    .mono { font-family: Consolas, monospace; font-size: 12px; }
+    .time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    @media (max-width: 900px) { .span-3, .span-4, .span-6 { grid-column: span 12; } main { padding: 10px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Journal Analytics</strong><div id="last-refresh" class="muted">Decision, block, outcome and score quality</div></div>
+    <div><a href="/ui">Main dashboard</a><a href="/ui/execution">Execution analytics</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-3"><h2>Decisions</h2><div id="decision-count" class="value">...</div><div class="muted">latest journal rows</div></section>
+    <section class="span-3"><h2>Blocked</h2><div id="blocked-count" class="value">...</div><div class="muted">risk not allowed</div></section>
+    <section class="span-3"><h2>Accepted</h2><div id="accepted-count" class="value">...</div><div class="muted">accepted trade decisions</div></section>
+    <section class="span-3"><h2>Winrate</h2><div id="winrate" class="value">...</div><div id="profit-loss-meta" class="muted"></div></section>
+    <section class="span-6"><h2>Top Block Reasons</h2><div id="block-reasons"></div></section>
+    <section class="span-6"><h2>Spread Win/Loss</h2><div id="spread-win-loss"></div></section>
+    <section class="span-6"><h2>Horizon Performance</h2><div id="horizon-performance"></div></section>
+    <section class="span-6"><h2>Score Performance</h2><div id="score-performance"></div></section>
+    <section class="span-6"><h2>Action Performance</h2><div id="action-performance"></div></section>
+    <section class="span-6"><h2>Recent Accepted</h2><div id="recent-accepted"></div></section>
+    <section class="span-12"><h2>Recent Profit/Loss Outcomes</h2><div id="recent-outcomes"></div></section>
+    <section class="span-12"><h2>Recent Blocks</h2><div id="recent-blocked"></div></section>
+  </main>
+  <script>
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function fmt(value, digits = 2) {
+      if (value === null || value === undefined || Number.isNaN(Number(value))) return 'n/a';
+      return Number(value).toFixed(digits);
+    }
+    function formatTime(value) {
+      if (!value) return '';
+      const parsed = new Date(value);
+      if (Number.isNaN(parsed.getTime())) return text(value);
+      return `<span class="time">${text(parsed.toLocaleString())}</span>`;
+    }
+    function table(rows, cols, empty = 'No data') {
+      if (!rows || !rows.length) return `<div class="muted">${empty}</div>`;
+      return '<table><thead><tr>' + cols.map(c => `<th>${text(c[0])}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => `<td>${c[2] ? c[2](r[c[1]], r) : text(r[c[1]])}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table>';
+    }
+    function pct(value) { return value == null ? 'n/a' : `${fmt(value)}%`; }
+    function outcome(value) {
+      if (value === 'win') return '<span class="good">win</span>';
+      if (value === 'loss') return '<span class="bad">loss</span>';
+      return text(value);
+    }
+    function signed(value) {
+      const cls = Number(value) >= 0 ? 'good' : 'bad';
+      return value == null ? '' : `<span class="${cls}">${fmt(value)}</span>`;
+    }
+    async function load() {
+      const data = await fetch('/journal-analytics?limit=2000&_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
+      const pl = data.profit_loss || {};
+      document.getElementById('last-refresh').textContent = `Last refresh ${new Date().toLocaleTimeString()}`;
+      document.getElementById('decision-count').textContent = data.decision_count ?? 0;
+      document.getElementById('blocked-count').textContent = data.blocked_count ?? 0;
+      document.getElementById('accepted-count').textContent = data.accepted_trade_count ?? 0;
+      document.getElementById('winrate').textContent = pct(pl.winrate_pct);
+      document.getElementById('profit-loss-meta').textContent = `wins ${pl.wins ?? 0}, losses ${pl.losses ?? 0}, avg ${pl.avg_signed_points ?? 'n/a'} pts`;
+      document.getElementById('block-reasons').innerHTML = table(data.block_reasons || [], [
+        ['Reason','category'], ['Count','count'], ['Latest ID','latest_id'], ['Latest message','latest_reason']
+      ]);
+      document.getElementById('spread-win-loss').innerHTML = table(data.spread_win_loss || [], [
+        ['Outcome','outcome', outcome], ['Count','count'], ['Avg decision spread','avg_decision_spread_points'], ['Avg send spread','avg_send_spread_points']
+      ]);
+      document.getElementById('horizon-performance').innerHTML = table(data.horizon_performance || [], [
+        ['Horizon','horizon'], ['Total','total'], ['Wins','wins'], ['Losses','losses'], ['Winrate','winrate_pct', pct], ['Avg pts','avg_signed_points', signed], ['Avg spread','avg_spread_points']
+      ]);
+      document.getElementById('score-performance').innerHTML = table(data.score_performance || [], [
+        ['Score','score_bucket'], ['Total','total'], ['Wins','wins'], ['Losses','losses'], ['Winrate','winrate_pct', pct], ['Avg pts','avg_signed_points', signed], ['Avg spread','avg_spread_points']
+      ]);
+      document.getElementById('action-performance').innerHTML = table(data.action_performance || [], [
+        ['Action','action'], ['Total','total'], ['Wins','wins'], ['Losses','losses'], ['Winrate','winrate_pct', pct], ['Avg pts','avg_signed_points', signed], ['Avg spread','avg_spread_points']
+      ]);
+      document.getElementById('recent-accepted').innerHTML = table((data.recent_accepted || []).slice(0, 20), [
+        ['ID','id'], ['Time','created_at', formatTime], ['Horizon','horizon'], ['Action','action'], ['Score','score'], ['Spread','spread_points'], ['Order','execution_order_id']
+      ]);
+      document.getElementById('recent-outcomes').innerHTML = table((data.recent_outcomes || []).slice(0, 50), [
+        ['Decision','decision_id'], ['Eval','evaluated_at', formatTime], ['Horizon','horizon'], ['Outcome H','outcome_horizon'], ['Action','action'], ['Score','score'], ['Outcome','outcome', outcome], ['Signed pts','signed_result_points', signed], ['Spread','spread_points']
+      ]);
+      document.getElementById('recent-blocked').innerHTML = table((data.recent_blocked || []).slice(0, 50), [
+        ['ID','id'], ['Time','created_at', formatTime], ['Horizon','horizon'], ['Action','action'], ['Score','score'], ['Category','block_category'], ['Reason','risk_reason']
+      ]);
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/execution", response_class=HTMLResponse)
+def execution_analytics_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>XAUUSD Execution Analytics</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #1e293b; color: white; display: flex; justify-content: space-between; align-items: center; }
+    header a { color: white; margin-right: 12px; text-decoration: none; font-size: 13px; }
+    main { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); }
+    section { background: white; border: 1px solid #d8dee8; border-radius: 8px; padding: 14px; box-shadow: 0 1px 2px rgba(20, 30, 45, .06); }
+    h2 { margin: 0 0 10px; font-size: 15px; }
+    .span-3 { grid-column: span 3; }
+    .span-6 { grid-column: span 6; }
+    .span-12 { grid-column: span 12; }
+    .value { font-size: 24px; font-weight: 700; }
+    .muted { color: #64748b; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid #e5eaf1; vertical-align: top; }
+    .bad { color: #b42318; font-weight: 700; }
+    .good { color: #067647; font-weight: 700; }
+    .mono { font-family: Consolas, monospace; font-size: 12px; }
+    .time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .type { color: #475569; font-size: 12px; white-space: nowrap; }
+    @media (max-width: 900px) { .span-3, .span-6 { grid-column: span 12; } main { padding: 10px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Execution Analytics</strong><div id="last-refresh" class="muted">MT5 fill quality and retcodes</div></div>
+    <div><a href="/ui">Main dashboard</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-3"><h2>Accepted</h2><div id="accepted" class="value">...</div><div id="total" class="muted"></div></section>
+    <section class="span-3"><h2>Avg Slippage</h2><div id="avg-slippage" class="value">...</div><div class="muted">signed, adverse positive</div></section>
+    <section class="span-3"><h2>Avg Latency</h2><div id="avg-latency" class="value">...</div><div id="max-latency" class="muted"></div></section>
+    <section class="span-3"><h2>Avg Spread</h2><div id="avg-spread" class="value">...</div><div class="muted">at order send</div></section>
+    <section class="span-6"><h2>Order Check Retcodes</h2><div id="check-retcodes"></div></section>
+    <section class="span-6"><h2>Order Send Retcodes</h2><div id="send-retcodes"></div></section>
+    <section class="span-12"><h2>Recent Executions</h2><div id="executions"></div></section>
+  </main>
+  <script>
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function table(rows, cols) {
+      if (!rows || !rows.length) return '<div class="muted">No data yet. New MT5 orders will populate this table.</div>';
+      return '<table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => `<td>${c[2] ? c[2](r[c[1]], r) : text(r[c[1]])}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table>';
+    }
+    function counts(obj) {
+      return table(Object.entries(obj || {}).map(([retcode, count]) => ({ retcode, count })), [['Retcode','retcode'], ['Count','count']]);
+    }
+    function formatTime(value) {
+      if (!value) return '';
+      const parsed = new Date(value);
+      if (Number.isNaN(parsed.getTime())) return text(value);
+      const parts = new Intl.DateTimeFormat(undefined, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }).formatToParts(parsed).reduce((acc, part) => {
+        acc[part.type] = part.value;
+        return acc;
+      }, {});
+      return `<span class="time">${parts.day}.${parts.month}.${parts.year} ${parts.hour}:${parts.minute}:${parts.second}</span>`;
+    }
+    function recordType(value) {
+      return `<span class="type">${value === 'execution_event' ? 'event' : 'decision'}</span>`;
+    }
+    async function load() {
+      const data = await fetch('/execution-analytics?limit=150&_=' + Date.now(), { cache: 'no-store' }).then(r => r.json());
+      document.getElementById('last-refresh').textContent = `Last refresh ${new Date().toLocaleTimeString()}`;
+      document.getElementById('accepted').textContent = `${data.accepted} / ${data.total}`;
+      document.getElementById('total').textContent = `rejected ${data.rejected}, missing telemetry ${data.missing_telemetry}`;
+      document.getElementById('avg-slippage').textContent = data.avg_slippage ?? 'n/a';
+      document.getElementById('avg-latency').textContent = data.avg_latency_ms == null ? 'n/a' : `${data.avg_latency_ms} ms`;
+      document.getElementById('max-latency').textContent = data.max_latency_ms == null ? '' : `max ${data.max_latency_ms} ms`;
+      document.getElementById('avg-spread').textContent = data.avg_spread_at_send ?? 'n/a';
+      document.getElementById('check-retcodes').innerHTML = counts(data.order_check_retcode_counts);
+      document.getElementById('send-retcodes').innerHTML = counts(data.order_send_retcode_counts);
+      document.getElementById('executions').innerHTML = table(data.items || [], [
+        ['Type','record_type', recordType],
+        ['ID','id'],
+        ['Time','created_at', formatTime],
+        ['Action','action'],
+        ['Lot','lot_size'],
+        ['Accepted','execution_accepted', v => v ? '<span class="good">yes</span>' : '<span class="bad">no</span>'],
+        ['Order','execution_order_id', v => `<span class="mono">${text(v)}</span>`],
+        ['Message','execution_message'],
+        ['Requested','requested_price'],
+        ['Filled','filled_price'],
+        ['Slippage','slippage'],
+        ['Latency','latency_ms', v => v == null ? '' : `${text(v)} ms`],
+        ['Spread','spread_at_send'],
+        ['Check','order_check_retcode'],
+        ['Send','order_send_retcode'],
+        ['Send comment','order_send_comment'],
+      ]);
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/journal/latest")
+def journal_latest(limit: int = 20) -> dict[str, Any]:
+    return {"items": _journal.latest(limit=max(1, min(limit, 100)))}
+
+
+@app.get("/daily-report")
+def daily_report(response: Response, day: str | None = None) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(_journal.daily_report(day=day))
+
+
+@app.get("/calendar/upcoming")
+def calendar_upcoming(hours: int = 48, currency: str = "USD", impact: str = "HIGH") -> dict[str, Any]:
+    events = EconomicCalendar().upcoming(
+        hours=max(1, min(hours, 240)),
+        currency=currency,
+        min_impact=impact,
+    )
+    return {"items": _to_json([asdict(event) for event in events])}
+
+
+@app.post("/calendar/import")
+def calendar_import(request: CalendarImportRequest) -> dict[str, Any]:
+    events = [
+        EconomicEvent(
+            time=_parse_event_time(item.time),
+            currency=item.currency.upper(),
+            impact=item.impact.upper(),
+            event=item.event,
+            actual=item.actual,
+            forecast=item.forecast,
+            previous=item.previous,
+            source=item.source,
+        )
+        for item in request.events
+    ]
+    count = EconomicCalendar().save_events(events)
+    try:
+        from xauusd_system.data.store import MarketDataStore
+
+        db_count = MarketDataStore().import_calendar_csv("data/raw/economic_calendar.csv")
+    except Exception:
+        db_count = None
+    return {"imported": count, "db_calendar_rows": db_count}
+
+
+@app.post("/data/refresh")
+def data_refresh(request: DataRefreshRequest) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    if request.refresh_fundamentals:
+        result["fundamentals_rows"] = FundamentalDataCollector().collect(
+            from_date=request.from_date,
+            to_date=request.to_date,
+            output="data/raw/fundamentals.csv",
+        )
+    if request.refresh_political:
+        result["political_rows"] = PoliticalDataCollector().collect(
+            from_date=request.from_date,
+            to_date=request.to_date,
+            output="data/raw/political.csv",
+        )
+    result["economic_calendar_rows"] = FredReleaseCalendarCollector().collect(
+        from_date=request.from_date,
+        to_date=request.to_date,
+        output="data/raw/economic_calendar.csv",
+    )
+    return result
+
+
+@app.post("/research/gold-strategy-lab")
+def gold_strategy_lab(request: GoldStrategyLabRequest) -> dict[str, Any]:
+    refresh: dict[str, Any] = {"mt5_prices": "skipped"}
+    if request.refresh_mt5_prices:
+        result = MT5DataCollector(_config).collect_candles(
+            timeframe=request.timeframe,
+            from_date=request.from_date,
+            to_date=request.to_date,
+            output=request.prices_output,
+        )
+        refresh["mt5_prices"] = _to_json(asdict(result))
+        try:
+            from xauusd_system.data.store import MarketDataStore
+
+            refresh["db_prices_rows"] = MarketDataStore().import_price_csv(
+                request.prices_output,
+                symbol="GOLD",
+                timeframe=request.timeframe,
+            )
+        except Exception as exc:
+            refresh["db_prices_error"] = f"{type(exc).__name__}: {exc}"
+    blueprint = build_gold_strategy_blueprint(
+        prices_path=request.prices_output,
+        fundamentals_path="data/raw/fundamentals.csv",
+        political_path="data/raw/political.csv",
+        political_news_path="data/raw/political_news.csv",
+        calendar_path="data/raw/economic_calendar.csv",
+        output_path=request.output_path,
+    )
+    return {"refresh": refresh, "blueprint": _to_json(blueprint)}
+
+
+@app.get("/ui/research/gold-strategy-lab", response_class=HTMLResponse)
+def gold_strategy_lab_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gold Strategy Lab</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; background: #f4f6f8; color: #18212f; }
+    header { padding: 16px 24px; background: #1e293b; color: white; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    header a { color: white; margin-right: 12px; text-decoration: none; font-size: 13px; }
+    main { padding: 18px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; }
+    section { grid-column: span 12; background: white; border: 1px solid #e5eaf1; border-radius: 6px; padding: 14px; }
+    .span-4 { grid-column: span 4; }
+    button { border: 0; background: #0f766e; color: white; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+    label { display: inline-flex; align-items: center; gap: 6px; margin-right: 10px; font-size: 13px; }
+    .value { font-size: 22px; font-weight: 700; }
+    .muted { color: #64748b; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #e5eaf1; vertical-align: top; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #101828; color: #f8fafc; padding: 12px; border-radius: 6px; font-size: 12px; line-height: 1.45; }
+    @media (max-width: 860px) { .span-4 { grid-column: span 12; } header { flex-direction: column; align-items: flex-start; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Gold Strategy Lab</strong><div id="status" class="muted">ready</div></div>
+    <div><a href="/ui">Main dashboard</a><a href="/ui/agents/dev-prompts">Dev prompts</a></div>
+  </header>
+  <main>
+    <section>
+      <label><input id="refresh-mt5" type="checkbox" /> Refresh MT5 price history</label>
+      <button onclick="runLab()">Run Gold Lab</button>
+      <div class="muted">Refresh MT5 rewrites data/raw/xauusd_prices.csv from broker history.</div>
+    </section>
+    <section class="span-4"><h2>Price Rows</h2><div id="price-rows" class="value">...</div><div id="coverage" class="muted"></div></section>
+    <section class="span-4"><h2>Fundamentals</h2><div id="fund-rows" class="value">...</div><div class="muted">macro rows</div></section>
+    <section class="span-4"><h2>Candidates</h2><div id="candidate-count" class="value">...</div><div class="muted">rules proposed</div></section>
+    <section><h2>Candidate Rules</h2><div id="rules"></div></section>
+    <section><h2>Next Code Prompt</h2><pre id="next">...</pre></section>
+  </main>
+  <script>
+    function text(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function table(rows) {
+      if (!rows || !rows.length) return '<div class="muted">No candidate rules</div>';
+      return '<table><thead><tr><th>Name</th><th>Direction</th><th>Evidence</th><th>Target</th></tr></thead><tbody>' +
+        rows.map(r => `<tr><td>${text(r.name)}</td><td>${text(r.direction)}</td><td>${text(r.evidence)}</td><td>${text(r.implementation_target)}</td></tr>`).join('') +
+        '</tbody></table>';
+    }
+    async function runLab() {
+      document.getElementById('status').textContent = 'running...';
+      const refresh = document.getElementById('refresh-mt5').checked;
+      const data = await fetch('/research/gold-strategy-lab', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_mt5_prices: refresh, output_path: 'artifacts/gold_strategy_blueprint.json' }),
+      }).then(r => r.json());
+      const b = data.blueprint || {};
+      const c = b.data_coverage || {};
+      document.getElementById('status').textContent = b.status || 'done';
+      document.getElementById('price-rows').textContent = c.price_rows ?? 'n/a';
+      document.getElementById('coverage').textContent = `${c.price_start || ''} -> ${c.price_end || ''}`;
+      document.getElementById('fund-rows').textContent = c.fundamental_rows ?? 'n/a';
+      document.getElementById('candidate-count').textContent = (b.candidate_rules || []).length;
+      document.getElementById('rules').innerHTML = table(b.candidate_rules || []);
+      document.getElementById('next').textContent = b.next_code_prompt || '';
+    }
+    runLab();
+  </script>
+</body>
+</html>
+"""
+
+
+def _parse_event_time(value: str):
+    return __import__("datetime").datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@app.post("/political-override")
+def political_override(request: PoliticalOverrideRequest) -> dict[str, Any]:
+    global _political_state
+    _political_state = PoliticalState(
+        regime=PoliticalRegime(request.regime),
+        safe_haven_pressure=request.safe_haven_pressure,
+        manual_note=request.note,
+    )
+    return {"political_override": _to_json(asdict(_political_state))}
+
+
+@app.post("/risk-config")
+def patch_risk_config(request: RiskConfigPatchRequest) -> dict[str, Any]:
+    global _config
+    patch = request.model_dump(exclude_none=True)
+    if patch.get("live_trading_enabled") is True:
+        raise HTTPException(
+            status_code=400,
+            detail="live_trading_enabled cannot be enabled through the API",
+        )
+    patch.pop("live_trading_enabled", None)
+    slot_risk_pct = patch.pop("slot_risk_pct", None)
+    if slot_risk_pct is not None:
+        slot_count = int(patch.get("max_open_positions") or _config.risk.max_open_positions)
+        patch["position_risk_budget_pcts"] = tuple(float(slot_risk_pct) for _ in range(slot_count))
+    if patch:
+        _config = replace(_config, risk=replace(_config.risk, **patch))
+        save_runtime_app_config(_config)
+    return {"risk": _to_json(asdict(_config.risk))}
+
+
+@app.post("/analyze")
+def analyze(request: AnalyzeRequest) -> dict[str, Any]:
+    snapshot, result = _evaluate(request)
+    journal_id = _journal.record_decision(snapshot, result, "api.analyze") if request.record_journal else None
+    return {
+        "journal_id": journal_id,
+        "symbol": snapshot.symbol,
+        "price": snapshot.tick.mid,
+        "spread": snapshot.tick.spread,
+        "signal": _to_json(asdict(result.signal)),
+        "horizon": _to_json(asdict(result.horizon)),
+        "risk": _to_json(asdict(result.risk)),
+        "knowledge": _to_json(asdict(result.knowledge)),
+        "execution": _to_json(asdict(result.execution)),
+    }
+
+
+@app.post("/risk-check")
+def risk_check(request: AnalyzeRequest) -> dict[str, Any]:
+    snapshot, result = _evaluate(request)
+    return {
+        "symbol": snapshot.symbol,
+        "price": snapshot.tick.mid,
+        "spread": snapshot.tick.spread,
+        "signal_action": result.signal.action.value,
+        "signal_score": result.signal.score,
+        "horizon": _to_json(asdict(result.horizon)),
+        "risk": _to_json(asdict(result.risk)),
+        "knowledge": _to_json(asdict(result.knowledge)),
+    }
+
+
+@app.post("/trader/decide")
+def trader_decide(request: AnalyzeRequest) -> dict[str, Any]:
+    snapshot, result = _evaluate(request)
+    journal_id = (
+        _journal.record_decision(snapshot, result, "api.trader_decide")
+        if request.record_journal
+        else None
+    )
+    return {
+        "journal_id": journal_id,
+        "brain": "TraderBrain",
+        "api_mode": "paper",
+        "effective_order_mode": "paper",
+        "mode": "paper",
+        "symbol": snapshot.symbol,
+        "decision": result.signal.action.value,
+        "horizon": _to_json(asdict(result.horizon)),
+        "score": result.signal.score,
+        "confidence": result.signal.confidence,
+        "risk_allowed": result.risk.allowed,
+        "risk_reason": result.risk.reason,
+        "lot_size": result.risk.lot_size,
+        "stop_loss": result.risk.stop_loss,
+        "take_profit": result.risk.take_profit,
+        "knowledge": _to_json(asdict(result.knowledge)),
+        "execution": _to_json(asdict(result.execution)),
+        "agent_decisions": _to_json([asdict(item) for item in result.signal.agent_decisions]),
+    }

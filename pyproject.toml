@@ -1,0 +1,18 @@
+[project]
+name = "xauusd-trading-system"
+version = "0.1.0"
+description = "Multi-agent XAUUSD trading architecture for XM MT5."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.30.0",
+]
+
+[project.optional-dependencies]
+ai = ["openai>=1.0.0"]
+mt5 = ["MetaTrader5>=5.0.45"]
+dev = ["pytest>=8.0.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

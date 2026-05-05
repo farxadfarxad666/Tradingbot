@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from datetime import timedelta
+
+from xauusd_system.agents.base import Agent
+from xauusd_system.indicators import adx, atr, ema, recent_high, recent_low, rsi
+from xauusd_system.models import AgentDecision, Bias, MarketSnapshot, RiskLevel
+
+
+class TechnicalAgent(Agent):
+    name = "technical"
+
+    def analyze(self, snapshot: MarketSnapshot) -> AgentDecision:
+        candles_h1 = snapshot.candles_h1
+        candles_m15 = snapshot.candles_m15
+        now = snapshot.tick.time
+        valid_until = now + timedelta(minutes=15)
+
+        if len(candles_h1) < 200 or len(candles_m15) < 50:
+            return AgentDecision(
+                agent=self.name,
+                symbol=snapshot.symbol,
+                bias=Bias.NEUTRAL,
+                confidence=0,
+                risk_level=RiskLevel.HIGH,
+                reason="not enough candle history",
+                valid_until=valid_until,
+            )
+
+        h1_closes = [c.close for c in candles_h1]
+        m15_closes = [c.close for c in candles_m15]
+        ema50 = ema(h1_closes, 50)[-1]
+        ema200 = ema(h1_closes, 200)[-1]
+        trend_adx = adx(candles_h1, 14)
+        current = snapshot.tick.mid
+        m15_rsi = rsi(m15_closes, 14)
+        m15_atr = atr(candles_m15, 14)
+        resistance = recent_high(candles_m15, 24)
+        support = recent_low(candles_m15, 24)
+
+        score = 0
+        reasons: list[str] = []
+
+        if ema50 > ema200:
+            score += 35
+            reasons.append("H1 EMA50 above EMA200")
+        elif ema50 < ema200:
+            score -= 35
+            reasons.append("H1 EMA50 below EMA200")
+
+        if current > ema50:
+            score += 20
+            reasons.append("price above H1 EMA50")
+        elif current < ema50:
+            score -= 20
+            reasons.append("price below H1 EMA50")
+
+        if trend_adx >= 20:
+            score += 10 if score >= 0 else -10
+            reasons.append("ADX confirms trend")
+        else:
+            reasons.append("ADX weak")
+
+        if m15_rsi < 35 and score > 0:
+            score += 10
+            reasons.append("M15 pullback RSI supports buy")
+        elif m15_rsi > 65 and score < 0:
+            score -= 10
+            reasons.append("M15 pullback RSI supports sell")
+
+        if current > resistance:
+            score += 10
+            reasons.append("M15 breakout above resistance")
+        elif current < support:
+            score -= 10
+            reasons.append("M15 breakdown below support")
+
+        confidence = min(abs(score), 95)
+        if score >= 45:
+            bias = Bias.BUY
+        elif score <= -45:
+            bias = Bias.SELL
+        else:
+            bias = Bias.NEUTRAL
+
+        risk_level = RiskLevel.MEDIUM if trend_adx >= 20 else RiskLevel.HIGH
+        return AgentDecision(
+            agent=self.name,
+            symbol=snapshot.symbol,
+            bias=bias,
+            confidence=int(confidence),
+            risk_level=risk_level,
+            reason=", ".join(reasons) or "no technical edge",
+            valid_until=valid_until,
+            metadata={
+                "ema50_h1": ema50,
+                "ema200_h1": ema200,
+                "adx_h1": trend_adx,
+                "rsi_m15": m15_rsi,
+                "atr_m15": m15_atr,
+                "support_m15": support,
+                "resistance_m15": resistance,
+            },
+        )
+

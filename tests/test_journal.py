@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+from xauusd_system.config import AppConfig
+from xauusd_system.core.engine import TradingEngine
+from xauusd_system.data.mock_market import MockMarketData
+from xauusd_system.journal import TradeJournal
+from xauusd_system.models import AccountState, AgentDecision, Bias, ExecutionResult, RiskDecision, RiskLevel, TradeAction
+
+
+def test_trade_journal_records_decision(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+
+    journal_id = journal.record_decision(snapshot, result, "test")
+    latest = journal.latest()
+
+    assert journal_id >= 1
+    assert latest[0]["symbol"] == snapshot.symbol
+    assert latest[0]["source"] == "test"
+
+    explain = journal.latest_explanations()
+    assert explain[0]["id"] == journal_id
+    assert "agent_votes" in explain[0]
+    assert "risk_reason" in explain[0]
+
+
+def test_trade_journal_records_execution_telemetry(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+    result = replace(
+        result,
+        execution=ExecutionResult(
+            accepted=True,
+            order_id="728-test",
+            message="order accepted",
+            requested_price=2300.10,
+            filled_price=2300.15,
+            slippage=0.05,
+            latency_ms=123,
+            spread_at_send=0.5,
+            order_check_retcode=0,
+            order_send_retcode=10009,
+            order_check_comment="Done",
+            order_send_comment="Request executed",
+        ),
+    )
+
+    journal_id = journal.record_decision(snapshot, result, "test")
+    latest = journal.latest(include_payload=True)
+    analytics = journal.execution_analytics()
+    explain = journal.latest_explanations()
+
+    assert latest[0]["id"] == journal_id
+    assert latest[0]["requested_price"] == 2300.10
+    assert latest[0]["filled_price"] == 2300.15
+    assert latest[0]["slippage"] == 0.05
+    assert latest[0]["latency_ms"] == 123
+    assert latest[0]["spread_at_send"] == 0.5
+    assert latest[0]["order_check_retcode"] == 0
+    assert latest[0]["order_send_retcode"] == 10009
+    assert latest[0]["execution_message"] == "order accepted"
+    assert analytics["accepted"] == 1
+    assert analytics["avg_slippage"] == 0.05
+    assert analytics["order_send_retcode_counts"] == {"10009": 1}
+    assert analytics["items"][0]["execution_message"] == "order accepted"
+    assert explain[0]["execution"]["message"] == "order accepted"
+    assert explain[0]["execution"]["filled_price"] == 2300.15
+
+
+def test_trade_journal_exposes_rejected_execution_message(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+    result = replace(
+        result,
+        execution=ExecutionResult(
+            accepted=False,
+            order_id=None,
+            message="order_send exception: RuntimeError: timeout",
+            requested_price=2300.10,
+            latency_ms=50,
+            spread_at_send=0.5,
+            order_check_retcode=0,
+            order_check_comment="Done",
+        ),
+    )
+
+    journal.record_decision(snapshot, result, "test")
+    analytics = journal.execution_analytics()
+
+    assert analytics["rejected"] == 1
+    assert analytics["items"][0]["execution_message"] == "order_send exception: RuntimeError: timeout"
+
+
+def test_trade_journal_includes_planned_order_exception_without_mt5_telemetry(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+    result = replace(
+        result,
+        risk=RiskDecision(
+            allowed=True,
+            action=TradeAction.BUY,
+            reason="risk checks passed",
+            lot_size=0.01,
+            stop_loss=2295.0,
+            take_profit=2310.0,
+            risk_amount=5.0,
+        ),
+        execution=ExecutionResult(
+            accepted=False,
+            order_id=None,
+            message="mt5 execution exception: RuntimeError: MT5 initialize failed",
+        ),
+    )
+
+    journal.record_decision(snapshot, result, "test")
+    analytics = journal.execution_analytics()
+
+    assert analytics["total"] == 1
+    assert analytics["missing_telemetry"] == 1
+    assert analytics["items"][0]["execution_message"] == "mt5 execution exception: RuntimeError: MT5 initialize failed"
+
+
+def test_trade_journal_execution_analytics_includes_execution_events(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+
+    event_id = journal.record_execution_event(
+        source="position-manager",
+        symbol="GOLD",
+        action="close",
+        lot_size=0.01,
+        execution_accepted=True,
+        execution_order_id="9001",
+        execution_message="ticket=1 close accepted",
+        requested_price=2301.0,
+        filled_price=2300.9,
+        slippage=0.1,
+        latency_ms=20,
+        spread_at_send=0.5,
+        order_send_retcode=10009,
+        order_send_comment="Request executed",
+    )
+    analytics = journal.execution_analytics()
+
+    assert event_id >= 1
+    assert analytics["total"] == 1
+    assert analytics["items"][0]["record_type"] == "execution_event"
+    assert analytics["items"][0]["source"] == "position-manager"
+    assert analytics["items"][0]["execution_order_id"] == "9001"
+
+
+def test_trade_journal_records_outcomes(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+
+    journal_id = journal.record_decision(snapshot, result, "test")
+    outcome_id = journal.record_outcome(
+        decision_id=journal_id,
+        horizon_minutes=15,
+        evaluated_at=datetime.now(timezone.utc),
+        price_after=snapshot.tick.mid + 1.0,
+        move_points=1.0,
+        direction_correct=None,
+    )
+    outcomes = journal.latest_outcomes()
+
+    assert outcome_id >= 1
+    assert outcomes[0]["decision_id"] == journal_id
+    assert outcomes[0]["horizon_minutes"] == 15
+
+    stats = journal.forward_stats()
+    assert stats[0]["label"] == "15m"
+    assert stats[0]["total"] == 1
+    assert stats[0]["directional_total"] == 0
+
+
+def test_trade_journal_analytics_groups_blocks_outcomes_spread_horizon_and_score(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    base = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+    blocked = replace(
+        base,
+        risk=RiskDecision(
+            allowed=False,
+            action=TradeAction.NO_TRADE,
+            reason="max open positions reached",
+        ),
+        execution=ExecutionResult(False, None, "no approved trade request"),
+    )
+    accepted = replace(
+        base,
+        signal=replace(
+            base.signal,
+            action=TradeAction.SELL,
+            score=-80.0,
+            agent_decisions=[
+                AgentDecision(
+                    agent="technical",
+                    symbol=snapshot.symbol,
+                    bias=Bias.SELL,
+                    confidence=80,
+                    risk_level=RiskLevel.MEDIUM,
+                    reason="test sell",
+                    valid_until=snapshot.tick.time + timedelta(minutes=15),
+                )
+            ],
+        ),
+        risk=RiskDecision(
+            allowed=True,
+            action=TradeAction.SELL,
+            reason="risk checks passed",
+            lot_size=0.01,
+            stop_loss=snapshot.tick.bid + 5.0,
+            take_profit=snapshot.tick.bid - 5.0,
+            risk_amount=5.0,
+        ),
+        execution=ExecutionResult(
+            True,
+            "order-1",
+            "order accepted",
+            requested_price=snapshot.tick.bid,
+            filled_price=snapshot.tick.bid,
+            spread_at_send=snapshot.tick.spread,
+        ),
+    )
+
+    blocked_id = journal.record_decision(snapshot, blocked, "test")
+    accepted_id = journal.record_decision(snapshot, accepted, "test")
+    journal.record_outcome(
+        decision_id=accepted_id,
+        horizon_minutes=15,
+        evaluated_at=datetime.now(timezone.utc),
+        price_after=snapshot.tick.mid - 2.0,
+        move_points=-2.0,
+        direction_correct=True,
+    )
+
+    analytics = journal.journal_analytics()
+
+    assert analytics["decision_count"] == 2
+    assert analytics["blocked_count"] == 1
+    assert analytics["accepted_trade_count"] == 1
+    assert analytics["executed_directional_outcome_count"] == 1
+    assert analytics["block_reasons"][0]["category"] == "max open positions"
+    assert analytics["block_reasons"][0]["latest_id"] == blocked_id
+    assert analytics["profit_loss"]["wins"] == 1
+    assert analytics["executed_trade_quality"]["wins"] == 1
+    assert analytics["signal_quality"]["wins"] == 1
+    assert analytics["agent_scorecard"][0]["agent"] == "technical"
+    assert analytics["agent_scorecard"][0]["bias"] == "SELL"
+    assert analytics["agent_scorecard"][0]["wins"] == 1
+    assert analytics["agent_scorecard"][0]["final_action_agree"] == 1
+    assert analytics["agent_scorecard"][0]["final_action_agreement_pct"] == 100.0
+    assert analytics["spread_win_loss"][0]["outcome"] == "win"
+    assert analytics["horizon_performance"][0]["horizon"] == "LONG"
+    assert analytics["score_performance"]
+    assert analytics["deal_analytics"]["total"] == 0
+
+    report = journal.signal_quality_report()
+    assert report["accepted_trade_count"] == 1
+    assert report["best_signal_horizons"][0]["horizon"] == "LONG"
+    assert report["best_signal_actions"][0]["action"] == "SELL"
+
+
+def test_trade_journal_records_mt5_deal_events(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    event_id = journal.record_deal_event(
+        source="test",
+        ticket="deal-1",
+        order_id="order-1",
+        position_id="pos-1",
+        deal_time=datetime.now(timezone.utc),
+        symbol="GOLD",
+        action="SELL",
+        entry="OUT",
+        volume=0.01,
+        price=2300.0,
+        profit=4.0,
+        commission=-0.5,
+        swap=0.0,
+        magic=260427,
+        comment="closed",
+    )
+
+    analytics = journal.deal_analytics()
+
+    assert event_id >= 1
+    assert analytics["total"] == 1
+    assert analytics["net_pnl"] == 3.5
+    assert analytics["wins"] == 1
+    assert analytics["items"][0]["ticket"] == "deal-1"
+
+
+def test_trade_journal_finds_pending_outcomes(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+
+    journal.record_decision(snapshot, result, "test")
+    pending = journal.pending_outcomes(
+        horizon_minutes=15,
+        now=datetime.now(timezone.utc) + timedelta(minutes=16),
+    )
+
+    assert len(pending) == 1

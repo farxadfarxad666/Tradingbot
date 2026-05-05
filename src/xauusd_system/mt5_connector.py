@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from time import perf_counter
+from typing import Any
+
+from xauusd_system.models import Candle, ExecutionResult, Tick, TradeRequest
+
+
+class MT5Connector:
+    def __init__(self, symbol_candidates: tuple[str, ...], terminal_path: str | None = None) -> None:
+        self.symbol_candidates = symbol_candidates
+        self.terminal_path = terminal_path or os.getenv("MT5_PATH")
+        self.mt5: Any | None = None
+        self.symbol: str | None = None
+
+    def connect(self) -> None:
+        try:
+            import MetaTrader5 as mt5  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("MetaTrader5 package is not installed") from exc
+
+        initialized = mt5.initialize(path=self.terminal_path) if self.terminal_path else mt5.initialize()
+        if not initialized:
+            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+        self.mt5 = mt5
+        self.symbol = self._select_symbol()
+
+    def shutdown(self) -> None:
+        if self.mt5 is not None:
+            self.mt5.shutdown()
+
+    def current_tick(self) -> Tick:
+        mt5 = self._require_mt5()
+        symbol = self._require_symbol()
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            raise RuntimeError(f"no tick for {symbol}")
+        return Tick(time=datetime.fromtimestamp(tick.time), bid=float(tick.bid), ask=float(tick.ask))
+
+    def rates(self, timeframe: int, count: int) -> list[Candle]:
+        mt5 = self._require_mt5()
+        symbol = self._require_symbol()
+        rows = mt5.copy_rates_from_pos(symbol, timeframe, 0, count)
+        if rows is None:
+            raise RuntimeError(f"no rates for {symbol}: {mt5.last_error()}")
+        return [
+            Candle(
+                time=datetime.fromtimestamp(int(row["time"])),
+                open=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                tick_volume=int(row["tick_volume"]),
+            )
+            for row in rows
+        ]
+
+    def send_order(self, request: TradeRequest) -> ExecutionResult:
+        mt5 = self._require_mt5()
+        symbol = self._require_symbol()
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            return ExecutionResult(False, None, f"no tick for {symbol}")
+
+        order_type = mt5.ORDER_TYPE_BUY if request.action.value == "BUY" else mt5.ORDER_TYPE_SELL
+        price = tick.ask if request.action.value == "BUY" else tick.bid
+        spread_at_send = float(tick.ask) - float(tick.bid)
+        trade_request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": request.lot_size,
+            "type": order_type,
+            "price": price,
+            "sl": request.stop_loss,
+            "tp": request.take_profit,
+            "deviation": 20,
+            "magic": 260427,
+            "comment": request.comment,
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        started = perf_counter()
+        try:
+            check = mt5.order_check(trade_request)
+        except Exception as exc:
+            return ExecutionResult(
+                False,
+                None,
+                f"order_check exception: {type(exc).__name__}: {exc}",
+                requested_price=float(price),
+                latency_ms=_latency_ms(started),
+                spread_at_send=spread_at_send,
+            )
+        check_retcode = _retcode(check)
+        check_comment = _comment(check)
+        if check is None or check.retcode not in {0, mt5.TRADE_RETCODE_DONE}:
+            return ExecutionResult(
+                False,
+                None,
+                f"order_check failed: {check}",
+                requested_price=float(price),
+                latency_ms=_latency_ms(started),
+                spread_at_send=spread_at_send,
+                order_check_retcode=check_retcode,
+                order_check_comment=check_comment,
+            )
+        try:
+            result = mt5.order_send(trade_request)
+        except Exception as exc:
+            return ExecutionResult(
+                False,
+                None,
+                f"order_send exception: {type(exc).__name__}: {exc}",
+                requested_price=float(price),
+                latency_ms=_latency_ms(started),
+                spread_at_send=spread_at_send,
+                order_check_retcode=check_retcode,
+                order_check_comment=check_comment,
+            )
+        latency_ms = _latency_ms(started)
+        send_retcode = _retcode(result)
+        send_comment = _comment(result)
+        filled_price = _filled_price(result)
+        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+            return ExecutionResult(
+                False,
+                None,
+                f"order_send failed: {result}",
+                requested_price=float(price),
+                filled_price=filled_price,
+                slippage=_slippage(request.action.value, float(price), filled_price),
+                latency_ms=latency_ms,
+                spread_at_send=spread_at_send,
+                order_check_retcode=check_retcode,
+                order_send_retcode=send_retcode,
+                order_check_comment=check_comment,
+                order_send_comment=send_comment,
+            )
+        return ExecutionResult(
+            True,
+            str(result.order),
+            "order accepted",
+            requested_price=float(price),
+            filled_price=filled_price,
+            slippage=_slippage(request.action.value, float(price), filled_price),
+            latency_ms=latency_ms,
+            spread_at_send=spread_at_send,
+            order_check_retcode=check_retcode,
+            order_send_retcode=send_retcode,
+            order_check_comment=check_comment,
+            order_send_comment=send_comment,
+        )
+
+    def _select_symbol(self) -> str:
+        mt5 = self._require_mt5()
+        for candidate in self.symbol_candidates:
+            info = mt5.symbol_info(candidate)
+            if info is not None:
+                if not info.visible:
+                    mt5.symbol_select(candidate, True)
+                return candidate
+        raise RuntimeError(f"none of symbol candidates found: {self.symbol_candidates}")
+
+    def _require_mt5(self) -> Any:
+        if self.mt5 is None:
+            raise RuntimeError("MT5 is not connected")
+        return self.mt5
+
+    def _require_symbol(self) -> str:
+        if self.symbol is None:
+            raise RuntimeError("MT5 symbol is not selected")
+        return self.symbol
+
+
+def _latency_ms(started: float) -> int:
+    return max(0, int(round((perf_counter() - started) * 1000)))
+
+
+def _retcode(result: Any | None) -> int | None:
+    if result is None:
+        return None
+    retcode = getattr(result, "retcode", None)
+    return None if retcode is None else int(retcode)
+
+
+def _comment(result: Any | None) -> str | None:
+    if result is None:
+        return None
+    comment = getattr(result, "comment", None)
+    return None if comment is None else str(comment)
+
+
+def _filled_price(result: Any | None) -> float | None:
+    if result is None:
+        return None
+    price = getattr(result, "price", None)
+    if price is None:
+        return None
+    price = float(price)
+    return price if price > 0 else None
+
+
+def _slippage(action: str, requested_price: float, filled_price: float | None) -> float | None:
+    if filled_price is None:
+        return None
+    if action == "SELL":
+        return requested_price - filled_price
+    return filled_price - requested_price

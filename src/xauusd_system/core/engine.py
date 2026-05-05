@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from xauusd_system.agents import (
+    AIFundamentalAgent,
+    AIMacroPoliticalAgent,
+    AITechnicalAgent,
+    FundamentalAgent,
+    GoldRegimeAgent,
+    PoliticalAgent,
+    StructureFibonacciAgent,
+    TechnicalAgent,
+)
+from xauusd_system.ai.provider import build_llm_provider
+from xauusd_system.config import AppConfig
+from xauusd_system.core.aggregator import SignalAggregator
+from xauusd_system.core.execution import ExecutionEngine
+from xauusd_system.core.horizon import HorizonAssessment, HorizonSelector
+from xauusd_system.core.risk import RiskEngine
+from xauusd_system.core.trader_brain import TraderBrain
+from xauusd_system.knowledge import KnowledgeAssessment, TradingKnowledgeBase
+from xauusd_system.models import (
+    AccountState,
+    CompositeSignal,
+    ExecutionResult,
+    MarketSnapshot,
+    RiskDecision,
+    TradeRequest,
+    TradingHorizon,
+)
+
+
+@dataclass(frozen=True)
+class EngineResult:
+    signal: CompositeSignal
+    risk: RiskDecision
+    trade_request: TradeRequest | None
+    execution: ExecutionResult
+    knowledge: KnowledgeAssessment
+    horizon: HorizonAssessment
+
+
+class TradingEngine:
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.base_agents = [
+            TechnicalAgent(),
+            GoldRegimeAgent(),
+            StructureFibonacciAgent(),
+            FundamentalAgent(),
+            PoliticalAgent(),
+        ]
+        provider = build_llm_provider(use_openai=True)
+        self.ai_agents = {
+            "technical": AITechnicalAgent(provider=provider),
+            "fundamental": AIFundamentalAgent(provider=provider),
+            "macro_political": AIMacroPoliticalAgent(provider=provider),
+        }
+        self.aggregator = SignalAggregator(config.weights)
+        self.risk_engine = RiskEngine(config.symbol, config.risk)
+        self.execution_engine = ExecutionEngine(config.risk)
+        self.knowledge_base = TradingKnowledgeBase(config.symbol)
+        self.horizon_selector = HorizonSelector()
+        self.trader_brain = TraderBrain(
+            self.aggregator,
+            self.risk_engine,
+            self.execution_engine,
+            self.knowledge_base,
+            self.horizon_selector,
+        )
+
+    def evaluate_once(
+        self,
+        snapshot: MarketSnapshot,
+        account: AccountState,
+        *,
+        enable_ai: bool = False,
+        enable_ai_technical: bool = False,
+        enable_ai_fundamental: bool = False,
+        enable_ai_macro_political: bool = False,
+        ai_context: str = "",
+        ai_technical_context: str = "",
+        ai_fundamental_context: str = "",
+        ai_macro_political_context: str = "",
+        trading_horizon: TradingHorizon = TradingHorizon.LONG,
+    ) -> EngineResult:
+        decisions = [agent.analyze(snapshot) for agent in self.base_agents]
+        ai_settings = {
+            "technical": (
+                enable_ai or enable_ai_technical,
+                ai_technical_context or ai_context,
+            ),
+            "fundamental": (
+                enable_ai or enable_ai_fundamental,
+                ai_fundamental_context or ai_context,
+            ),
+            "macro_political": (
+                enable_ai or enable_ai_macro_political,
+                ai_macro_political_context or ai_context,
+            ),
+        }
+        for name, agent in self.ai_agents.items():
+            enabled, context = ai_settings[name]
+            agent.enabled = enabled
+            decisions.append(agent.analyze(snapshot, context=context))
+        horizon_risk_config, horizon_symbol_config = self.config.risk.for_horizon(
+            trading_horizon.value,
+            self.config.symbol,
+        )
+        self.trader_brain.risk_engine = RiskEngine(horizon_symbol_config, horizon_risk_config)
+        self.trader_brain.execution_engine = ExecutionEngine(horizon_risk_config)
+        result = self.trader_brain.decide_and_execute(
+            snapshot,
+            account,
+            decisions,
+            trading_horizon,
+        )
+        return EngineResult(
+            signal=result.signal,
+            risk=result.risk,
+            trade_request=result.trade_request,
+            execution=result.execution,
+            knowledge=result.knowledge,
+            horizon=result.horizon,
+        )

@@ -1,0 +1,25 @@
+{
+  "events": [
+    {
+      "time": "2026-05-08T12:30:00+00:00",
+      "currency": "USD",
+      "impact": "HIGH",
+      "event": "Nonfarm Payrolls",
+      "actual": "",
+      "forecast": "125K",
+      "previous": "228K",
+      "source": "investing.com frontend"
+    },
+    {
+      "time": "2026-05-12T12:30:00+00:00",
+      "currency": "USD",
+      "impact": "HIGH",
+      "event": "CPI",
+      "actual": "",
+      "forecast": "0.3%",
+      "previous": "0.2%",
+      "source": "investing.com frontend"
+    }
+  ]
+}
+
