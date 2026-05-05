@@ -62,11 +62,11 @@ class GoldRegimeAgent(Agent):
             reason = f"{regime}: clean bear structure favors SELL until reclaim"
         elif regime == "gold_mixed_reclaim_strong" and price > resistance_m15 and rsi_m15 < 72:
             bias = Bias.BUY
-            confidence = 72
+            confidence = 78
             reason = "gold_mixed_reclaim_strong: SHORT-horizon BUY after confirmed M15 resistance breakout"
         elif regime == "gold_mixed_reject_strong" and price < support_m15 and rsi_m15 > 28:
             bias = Bias.SELL
-            confidence = 72
+            confidence = 78
             reason = "gold_mixed_reject_strong: SHORT-horizon SELL after confirmed M15 support breakdown"
 
         risk = RiskLevel.MEDIUM if adx_h1 >= 20 else RiskLevel.HIGH
