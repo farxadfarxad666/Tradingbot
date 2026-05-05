@@ -92,6 +92,7 @@ class RiskConfig:
 class AgentWeights:
     technical: float = 50.0
     gold_regime: float = 25.0
+    model_ranked_indicator: float = 10.0
     structure_fibonacci: float = 8.0
     fundamental: float = 35.0
     political: float = 15.0

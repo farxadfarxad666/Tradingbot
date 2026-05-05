@@ -11,6 +11,7 @@ class SignalAggregator:
         self._weights = {
             "technical": weights.technical,
             "gold_regime": weights.gold_regime,
+            "model_ranked_indicator": weights.model_ranked_indicator,
             "structure_fibonacci": weights.structure_fibonacci,
             "fundamental": weights.fundamental,
             "political": weights.political,
@@ -84,6 +85,7 @@ class SignalAggregator:
         horizon = horizon or TradingHorizon.LONG
         technical = _find(decisions, "technical")
         gold_regime = _find(decisions, "gold_regime")
+        model_ranked_indicator = _find(decisions, "model_ranked_indicator")
         structure_fibonacci = _find(decisions, "structure_fibonacci")
         fundamental = _find(decisions, "fundamental")
         political = _find(decisions, "political")
@@ -112,7 +114,11 @@ class SignalAggregator:
             if technical.bias == Bias.BUY and rsi <= 45:
                 confidence += 5.0
                 components.append(f"buy_pullback_rsi={rsi:.1f}")
-            confidence += self._agreement_bonus(technical, [gold_regime, structure_fibonacci, fundamental, political], components)
+            confidence += self._agreement_bonus(
+                technical,
+                [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, political],
+                components,
+            )
         elif horizon == TradingHorizon.LONG and technical and technical.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(technical.bias)
             confidence = float(technical.confidence)
@@ -121,7 +127,11 @@ class SignalAggregator:
             if adx >= 30:
                 confidence += 5.0
                 components.append(f"long_trend_bonus_adx={adx:.1f}")
-            confidence += self._agreement_bonus(technical, [gold_regime, structure_fibonacci, fundamental, political], components)
+            confidence += self._agreement_bonus(
+                technical,
+                [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, political],
+                components,
+            )
             if not fundamental or fundamental.bias != technical.bias or fundamental.confidence < 25:
                 confidence -= 12.0
                 components.append("long_penalty_weak_fundamental_confirmation")
@@ -130,7 +140,7 @@ class SignalAggregator:
             confidence = float(gold_regime.confidence)
             basis = "gold-regime-forecast"
             components.append(f"gold_regime={gold_regime.metadata.get('regime', 'unknown')}")
-            confidence += self._agreement_bonus(gold_regime, [structure_fibonacci, fundamental, political], components)
+            confidence += self._agreement_bonus(gold_regime, [model_ranked_indicator, structure_fibonacci, fundamental, political], components)
 
         confidence = max(0.0, min(confidence, 100.0))
         score = confidence * forecast_direction

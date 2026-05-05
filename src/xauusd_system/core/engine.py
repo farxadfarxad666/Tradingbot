@@ -8,6 +8,7 @@ from xauusd_system.agents import (
     AITechnicalAgent,
     FundamentalAgent,
     GoldRegimeAgent,
+    ModelRankedIndicatorAgent,
     PoliticalAgent,
     StructureFibonacciAgent,
     TechnicalAgent,
@@ -47,6 +48,7 @@ class TradingEngine:
         self.base_agents = [
             TechnicalAgent(),
             GoldRegimeAgent(),
+            ModelRankedIndicatorAgent(),
             StructureFibonacciAgent(),
             FundamentalAgent(),
             PoliticalAgent(),

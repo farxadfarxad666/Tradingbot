@@ -1084,6 +1084,7 @@ def indicator_discovery_ui() -> str:
     <section class="span-4"><h2>Price rows</h2><div id="rows" class="value">...</div><div id="coverage" class="muted"></div></section>
     <section class="span-4"><h2>Best candidates</h2><div id="candidates" class="value">...</div><div class="muted">historical indicator rules</div></section>
     <section class="span-4"><h2>Forward horizon</h2><div id="horizon" class="value">...</div><div class="muted">M15 bars</div></section>
+    <section><h2>Live integrations</h2><div id="integrations"></div></section>
     <section><h2>Model-ranked indicators</h2><div id="table"></div><div id="note" class="muted"></div></section>
   </main>
   <script>
@@ -1091,6 +1092,12 @@ def indicator_discovery_ui() -> str:
     function table(rows) {
       if (!rows || !rows.length) return '<div class="muted">No discovered candidates yet</div>';
       const cols = [['Indicator','indicator'], ['Rule','rule'], ['Direction','direction'], ['N','sample_count'], ['Winrate','winrate_pct'], ['Avg pts','avg_move_points'], ['Score','score'], ['Use','recommendation']];
+      return '<table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => `<td>${text(r[c[1]])}</td>`).join('') + '</tr>').join('') + '</tbody></table>';
+    }
+    function integrations(rows) {
+      if (!rows || !rows.length) return '<div class="muted">No live integrations</div>';
+      const cols = [['Agent','agent'], ['Rule','rule'], ['Direction','direction'], ['Status','status'], ['Notes','notes']];
       return '<table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
         rows.map(r => '<tr>' + cols.map(c => `<td>${text(r[c[1]])}</td>`).join('') + '</tr>').join('') + '</tbody></table>';
     }
@@ -1103,6 +1110,7 @@ def indicator_discovery_ui() -> str:
       document.getElementById('coverage').textContent = `${coverage.price_start || ''} -> ${coverage.price_end || ''}`;
       document.getElementById('candidates').textContent = (data.best_candidates || []).length;
       document.getElementById('horizon').textContent = coverage.forward_horizon_bars ?? 'n/a';
+      document.getElementById('integrations').innerHTML = integrations(data.live_integrations || []);
       document.getElementById('table').innerHTML = table((data.best_candidates || data.rows || []).slice(0, 30));
       document.getElementById('note').textContent = data.implementation_note || '';
     }
