@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from xauusd_system.models import Candle
 from xauusd_system.position_manager import (
+    BOT_MAGIC,
     POSITION_TYPE_BUY,
     POSITION_TYPE_SELL,
     PositionSnapshot,
@@ -406,3 +407,15 @@ def test_partial_close_volume_skips_minimum_lot_position() -> None:
     )
 
     assert volume is None
+
+
+def test_position_without_stop_loss_is_not_bot_managed_even_with_bot_magic() -> None:
+    position = _position(magic=BOT_MAGIC, comment="xauusd-system", sl=0.0, tp=4590.0)
+
+    assert not position.managed_by_bot
+
+
+def test_position_with_stop_loss_and_bot_magic_is_bot_managed() -> None:
+    position = _position(magic=BOT_MAGIC, comment="", sl=4635.0, tp=4590.0)
+
+    assert position.managed_by_bot

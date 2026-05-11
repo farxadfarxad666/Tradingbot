@@ -6,6 +6,7 @@ from .fundamental import FundamentalAgent
 from .gold_regime import GoldRegimeAgent
 from .model_ranked_indicators import ModelRankedIndicatorAgent
 from .political import PoliticalAgent
+from .rectangle_breakout import RectangleBreakoutAgent
 from .structure_fibonacci import StructureFibonacciAgent
 from .technical import TechnicalAgent
 
@@ -16,6 +17,7 @@ __all__ = [
     "StructureFibonacciAgent",
     "FundamentalAgent",
     "PoliticalAgent",
+    "RectangleBreakoutAgent",
     "AITechnicalAgent",
     "AIFundamentalAgent",
     "AIMacroPoliticalAgent",

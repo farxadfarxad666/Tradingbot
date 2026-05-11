@@ -14,6 +14,8 @@ from xauusd_system.models import Candle
 
 POSITION_TYPE_BUY = 0
 POSITION_TYPE_SELL = 1
+BOT_MAGIC = 260427
+BOT_COMMENT_MARKER = "xauusd"
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,7 @@ class PositionSnapshot:
     tp: float
     profit: float
     comment: str
+    magic: int = 0
 
     @property
     def side(self) -> str:
@@ -36,6 +39,12 @@ class PositionSnapshot:
     @property
     def protected(self) -> bool:
         return self.sl > 0 and self.tp > 0
+
+    @property
+    def managed_by_bot(self) -> bool:
+        if self.sl <= 0:
+            return False
+        return self.magic == BOT_MAGIC or BOT_COMMENT_MARKER in self.comment.lower()
 
 
 @dataclass(frozen=True)
@@ -95,10 +104,13 @@ class PositionManager:
         if self.mt5 is not None:
             self.mt5.shutdown()
 
-    def positions(self) -> list[PositionSnapshot]:
+    def positions(self, *, managed_only: bool = True) -> list[PositionSnapshot]:
         mt5 = self._require_mt5()
         rows = list(mt5.positions_get(symbol=self.symbol) or [])
-        return [_position_snapshot(row) for row in rows]
+        positions = [_position_snapshot(row) for row in rows]
+        if not managed_only:
+            return positions
+        return [position for position in positions if position.managed_by_bot]
 
     def protect_missing_sl_tp(
         self,
@@ -761,6 +773,7 @@ def _position_snapshot(row: Any) -> PositionSnapshot:
         tp=float(row.tp or 0.0),
         profit=float(row.profit),
         comment=str(getattr(row, "comment", "") or ""),
+        magic=int(getattr(row, "magic", 0) or 0),
     )
 
 

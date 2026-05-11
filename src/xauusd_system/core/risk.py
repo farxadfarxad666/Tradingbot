@@ -31,21 +31,29 @@ class RiskEngine:
         risk_multiplier = 1.0
         stop_multiplier = 1.0
 
+        news_exception = _critical_rectangle_breakout_allows_news(signal)
+
         if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_now:
-            return RiskDecision(
-                False,
-                TradeAction.NO_TRADE,
-                "high-impact news active: entry blocked",
-                controls=["news gate: high-impact event active"],
-            )
+            if news_exception:
+                controls.append("news gate exception: critical rectangle breakout confirmed")
+            else:
+                return RiskDecision(
+                    False,
+                    TradeAction.NO_TRADE,
+                    "high-impact news active: entry blocked",
+                    controls=["news gate: high-impact event active"],
+                )
 
         if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_soon:
-            return RiskDecision(
-                False,
-                TradeAction.NO_TRADE,
-                "high-impact news soon: entry blocked",
-                controls=["news gate: high-impact event soon"],
-            )
+            if news_exception:
+                controls.append("news gate exception: critical rectangle breakout confirmed")
+            else:
+                return RiskDecision(
+                    False,
+                    TradeAction.NO_TRADE,
+                    "high-impact news soon: entry blocked",
+                    controls=["news gate: high-impact event soon"],
+                )
 
         if (
             self.risk_config.block_high_political_risk
@@ -398,3 +406,18 @@ def _utc_datetime(value: Any) -> datetime:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _critical_rectangle_breakout_allows_news(signal: CompositeSignal) -> bool:
+    if signal.action == TradeAction.NO_TRADE:
+        return False
+    for decision in signal.agent_decisions:
+        if decision.agent != "rectangle_breakout":
+            continue
+        if decision.bias.value != signal.action.value:
+            continue
+        if decision.confidence < 75:
+            continue
+        if bool(decision.metadata.get("news_exception_candidate")):
+            return True
+    return False
