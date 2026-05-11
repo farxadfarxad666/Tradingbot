@@ -60,6 +60,9 @@ class MT5Connector:
     def send_order(self, request: TradeRequest) -> ExecutionResult:
         mt5 = self._require_mt5()
         symbol = self._require_symbol()
+        preflight_error = _trade_preflight_error(mt5)
+        if preflight_error is not None:
+            return ExecutionResult(False, None, preflight_error)
         tick = mt5.symbol_info_tick(symbol)
         if tick is None:
             return ExecutionResult(False, None, f"no tick for {symbol}")
@@ -208,3 +211,24 @@ def _slippage(action: str, requested_price: float, filled_price: float | None) -
     if action == "SELL":
         return requested_price - filled_price
     return filled_price - requested_price
+
+
+def _trade_preflight_error(mt5: Any) -> str | None:
+    terminal_info = _safe_call(getattr(mt5, "terminal_info", None))
+    if terminal_info is not None and getattr(terminal_info, "trade_allowed", True) is False:
+        return "preflight failed: AutoTrading disabled by client"
+
+    account_info = _safe_call(getattr(mt5, "account_info", None))
+    if account_info is not None and getattr(account_info, "trade_allowed", True) is False:
+        return "preflight failed: account trading disabled"
+
+    return None
+
+
+def _safe_call(func: Any) -> Any | None:
+    if not callable(func):
+        return None
+    try:
+        return func()
+    except Exception:
+        return None

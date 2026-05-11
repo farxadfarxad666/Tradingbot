@@ -8,6 +8,9 @@ from typing import Any
 
 from xauusd_system.journal import TradeJournal
 
+BOT_MAGIC = 260427
+BOT_COMMENT_MARKER = "xauusd"
+
 
 @dataclass(frozen=True)
 class DealSyncResult:
@@ -17,6 +20,7 @@ class DealSyncResult:
     scanned: int
     imported: int
     skipped: int
+    bot_only: bool = True
 
 
 class MT5DealSync:
@@ -47,15 +51,20 @@ class MT5DealSync:
         if self.mt5 is not None:
             self.mt5.shutdown()
 
-    def sync(self, *, days: int = 30, to_time: datetime | None = None) -> DealSyncResult:
+    def sync(self, *, days: int = 30, to_time: datetime | None = None, bot_only: bool = True) -> DealSyncResult:
         mt5 = self._require_mt5()
         end = to_time or datetime.now(timezone.utc)
         start = end - timedelta(days=max(1, days))
         deals = list(mt5.history_deals_get(start, end) or [])
+        symbol_deals = [deal for deal in deals if str(getattr(deal, "symbol", "")) == self.symbol]
+        bot_position_ids = _bot_position_ids(symbol_deals)
         imported = 0
         skipped = 0
         for deal in deals:
             if str(getattr(deal, "symbol", "")) != self.symbol:
+                skipped += 1
+                continue
+            if bot_only and not _is_bot_deal(deal, bot_position_ids):
                 skipped += 1
                 continue
             self.journal.record_deal_event(
@@ -84,6 +93,7 @@ class MT5DealSync:
             scanned=len(deals),
             imported=imported,
             skipped=skipped,
+            bot_only=bot_only,
         )
 
     def _require_mt5(self) -> Any:
@@ -92,9 +102,15 @@ class MT5DealSync:
         return self.mt5
 
 
-def sync_mt5_deals(*, symbol: str = "GOLD", days: int = 30, journal: TradeJournal | None = None) -> dict[str, Any]:
+def sync_mt5_deals(
+    *,
+    symbol: str = "GOLD",
+    days: int = 30,
+    journal: TradeJournal | None = None,
+    bot_only: bool = True,
+) -> dict[str, Any]:
     with MT5DealSync(symbol=symbol, journal=journal) as syncer:
-        return asdict(syncer.sync(days=days))
+        return asdict(syncer.sync(days=days, bot_only=bot_only))
 
 
 def _deal_time(deal: Any) -> datetime:
@@ -148,3 +164,32 @@ def _deal_dict(deal: Any) -> dict[str, Any]:
         for key in dir(deal)
         if not key.startswith("_") and not callable(getattr(deal, key))
     }
+
+
+def _bot_position_ids(deals: list[Any]) -> set[str]:
+    ids: set[str] = set()
+    for deal in deals:
+        position_id = getattr(deal, "position_id", None)
+        if position_id in {None, ""}:
+            continue
+        if _has_bot_identity(deal):
+            ids.add(str(position_id))
+    return ids
+
+
+def _is_bot_deal(deal: Any, bot_position_ids: set[str]) -> bool:
+    if _has_bot_identity(deal):
+        return True
+    position_id = getattr(deal, "position_id", None)
+    return position_id not in {None, ""} and str(position_id) in bot_position_ids
+
+
+def _has_bot_identity(deal: Any) -> bool:
+    try:
+        magic = int(getattr(deal, "magic", 0) or 0)
+    except (TypeError, ValueError):
+        magic = 0
+    if magic == BOT_MAGIC:
+        return True
+    comment = str(getattr(deal, "comment", "") or "").lower()
+    return BOT_COMMENT_MARKER in comment
