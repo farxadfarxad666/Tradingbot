@@ -304,6 +304,118 @@ def test_trade_journal_records_mt5_deal_events(tmp_path) -> None:
     assert analytics["items"][0]["ticket"] == "deal-1"
 
 
+def test_deal_analytics_defaults_to_bot_only_and_keeps_sl_exit_by_position(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    now = datetime.now(timezone.utc)
+    journal.record_deal_event(
+        source="test",
+        ticket="bot-entry",
+        order_id="order-bot",
+        position_id="pos-bot",
+        deal_time=now,
+        symbol="GOLD",
+        action="SELL",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        commission=0.0,
+        swap=0.0,
+        magic=260427,
+        comment="xauusd-system",
+    )
+    journal.record_deal_event(
+        source="test",
+        ticket="bot-sl-exit",
+        order_id="order-exit",
+        position_id="pos-bot",
+        deal_time=now + timedelta(minutes=5),
+        symbol="GOLD",
+        action="BUY",
+        entry="OUT",
+        volume=0.01,
+        price=2305.0,
+        profit=-5.0,
+        commission=0.0,
+        swap=0.0,
+        magic=0,
+        comment="[sl 2305.00]",
+    )
+    journal.record_deal_event(
+        source="test",
+        ticket="manual-exit",
+        order_id="order-manual",
+        position_id="pos-manual",
+        deal_time=now + timedelta(minutes=10),
+        symbol="GOLD",
+        action="BUY",
+        entry="OUT",
+        volume=0.01,
+        price=2310.0,
+        profit=-20.0,
+        commission=0.0,
+        swap=0.0,
+        magic=0,
+        comment="",
+    )
+
+    bot = journal.deal_analytics()
+    all_deals = journal.deal_analytics(bot_only=False)
+
+    assert bot["bot_only"] is True
+    assert bot["total"] == 2
+    assert bot["skipped_manual"] == 1
+    assert bot["net_pnl"] == -5.0
+    assert all_deals["total"] == 3
+    assert all_deals["net_pnl"] == -25.0
+
+
+def test_daily_report_keeps_bot_exit_when_entry_was_previous_day(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    entry_time = datetime(2026, 5, 10, 23, 55, tzinfo=timezone.utc)
+    exit_time = datetime(2026, 5, 11, 0, 5, tzinfo=timezone.utc)
+    journal.record_deal_event(
+        source="test",
+        ticket="bot-entry-prev-day",
+        order_id="order-bot",
+        position_id="overnight-bot",
+        deal_time=entry_time,
+        symbol="GOLD",
+        action="SELL",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        commission=0.0,
+        swap=0.0,
+        magic=260427,
+        comment="xauusd-system",
+    )
+    journal.record_deal_event(
+        source="test",
+        ticket="bot-exit-next-day",
+        order_id="order-exit",
+        position_id="overnight-bot",
+        deal_time=exit_time,
+        symbol="GOLD",
+        action="BUY",
+        entry="OUT",
+        volume=0.01,
+        price=2290.0,
+        profit=10.0,
+        commission=0.0,
+        swap=0.0,
+        magic=0,
+        comment="[tp 2290.00]",
+    )
+
+    report = journal.daily_report("2026-05-11")
+
+    assert report["realized_pnl"] == 10.0
+    assert report["closed_deals"] == 1
+    assert report["skipped_manual_deals"] == 0
+
+
 def test_trade_journal_finds_pending_outcomes(tmp_path) -> None:
     journal = TradeJournal(tmp_path / "journal.sqlite3")
     snapshot = MockMarketData().snapshot()

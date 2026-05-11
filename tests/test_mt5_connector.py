@@ -34,6 +34,14 @@ class _RejectedMT5(_FakeMT5):
         return SimpleNamespace(retcode=10021, comment="Price changed", order=0, price=2300.95)
 
 
+class _AutoTradingDisabledMT5(_FakeMT5):
+    def terminal_info(self):
+        return SimpleNamespace(trade_allowed=False)
+
+    def order_check(self, request: dict):
+        raise AssertionError("order_check should not run when preflight fails")
+
+
 def test_mt5_connector_returns_execution_result_when_order_send_raises() -> None:
     connector = MT5Connector(("GOLD",))
     connector.mt5 = _FakeMT5()
@@ -112,3 +120,23 @@ def test_mt5_connector_records_full_telemetry_for_rejected_order() -> None:
     assert result.order_check_retcode == 0
     assert result.order_send_retcode == 10021
     assert result.order_send_comment == "Price changed"
+
+
+def test_mt5_connector_blocks_before_order_check_when_autotrading_disabled() -> None:
+    connector = MT5Connector(("GOLD",))
+    connector.mt5 = _AutoTradingDisabledMT5()
+    connector.symbol = "GOLD"
+
+    result = connector.send_order(
+        TradeRequest(
+            symbol="GOLD",
+            action=TradeAction.BUY,
+            lot_size=0.01,
+            stop_loss=2295.0,
+            take_profit=2310.0,
+            comment="test",
+        )
+    )
+
+    assert result.accepted is False
+    assert result.message == "preflight failed: AutoTrading disabled by client"

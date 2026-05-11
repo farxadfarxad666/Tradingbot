@@ -474,38 +474,39 @@ class TradeJournal:
             "agent_scorecard": analytics["agent_scorecard"][:10],
         }
 
-    def deal_analytics(self, limit: int = 100) -> dict[str, object]:
+    def deal_analytics(self, limit: int = 100, *, bot_only: bool = True) -> dict[str, object]:
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             all_rows = connection.execute(
-                """
-                SELECT profit, commission, swap
-                FROM deal_events
-                """
-            ).fetchall()
-            rows = connection.execute(
                 """
                 SELECT id, ticket, synced_at, source, order_id, position_id, deal_time,
                        symbol, action, entry, volume, price, profit, commission,
                        swap, magic, comment
                 FROM deal_events
                 ORDER BY deal_time DESC, id DESC
-                LIMIT ?
-                """,
-                (max(1, limit),),
+                """
             ).fetchall()
-        items = [dict(row) for row in rows]
+        all_items = [dict(row) for row in all_rows]
+        if bot_only:
+            bot_position_ids = _bot_position_ids(all_items)
+            filtered = [item for item in all_items if _is_bot_deal_row(item, bot_position_ids)]
+        else:
+            filtered = all_items
+        items = filtered[: max(1, limit)]
         realized = [
-            float(row["profit"] or 0.0)
-            + float(row["commission"] or 0.0)
-            + float(row["swap"] or 0.0)
-            for row in all_rows
+            float(item["profit"] or 0.0)
+            + float(item["commission"] or 0.0)
+            + float(item["swap"] or 0.0)
+            for item in filtered
         ]
         wins = [value for value in realized if value > 0]
         losses = [value for value in realized if value < 0]
         return {
             "limit": max(1, limit),
-            "total": len(all_rows),
+            "bot_only": bot_only,
+            "total": len(filtered),
+            "all_deal_events": len(all_items),
+            "skipped_manual": len(all_items) - len(filtered) if bot_only else 0,
             "returned": len(items),
             "net_pnl": round(sum(realized), 2) if realized else 0.0,
             "wins": len(wins),
@@ -616,12 +617,18 @@ class TradeJournal:
             deal_rows = connection.execute(
                 """
                 SELECT ticket, deal_time, symbol, action, entry, volume, price,
-                       profit, commission, swap, position_id, comment
+                       profit, commission, swap, position_id, magic, comment
                 FROM deal_events
                 WHERE substr(deal_time, 1, 10) = ?
                 ORDER BY deal_time DESC, id DESC
                 """,
                 (report_day,),
+            ).fetchall()
+            all_deal_rows = connection.execute(
+                """
+                SELECT position_id, magic, comment
+                FROM deal_events
+                """
             ).fetchall()
             decision_rows = connection.execute(
                 """
@@ -636,7 +643,9 @@ class TradeJournal:
                 (report_day,),
             ).fetchall()
 
-        deals = [dict(row) for row in deal_rows]
+        all_deals = [dict(row) for row in deal_rows]
+        bot_position_ids = _bot_position_ids([dict(row) for row in all_deal_rows])
+        deals = [item for item in all_deals if _is_bot_deal_row(item, bot_position_ids)]
         close_deals = [item for item in deals if str(item.get("entry") or "").upper() in {"OUT", "OUT_BY"}]
         realized_values = [
             float(item.get("profit") or 0.0) + float(item.get("commission") or 0.0) + float(item.get("swap") or 0.0)
@@ -687,6 +696,8 @@ class TradeJournal:
             "winning_closes": len(wins),
             "losing_closes": len(losses),
             "entry_deals": sum(1 for item in deals if str(item.get("entry") or "").upper() == "IN"),
+            "all_deal_events": len(all_deals),
+            "skipped_manual_deals": len(all_deals) - len(deals),
             "decision_count": len(decisions),
             "accepted_trade_count": len(entry_reasons),
             "blocked_count": sum(block_counts.values()),
@@ -881,6 +892,39 @@ def _parse_payload(value: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+BOT_MAGIC = 260427
+BOT_COMMENT_MARKER = "xauusd"
+
+
+def _bot_position_ids(rows: list[dict[str, object]]) -> set[str]:
+    ids: set[str] = set()
+    for row in rows:
+        position_id = row.get("position_id")
+        if not position_id:
+            continue
+        if _has_bot_deal_identity(row):
+            ids.add(str(position_id))
+    return ids
+
+
+def _is_bot_deal_row(row: dict[str, object], bot_position_ids: set[str]) -> bool:
+    if _has_bot_deal_identity(row):
+        return True
+    position_id = row.get("position_id")
+    return bool(position_id) and str(position_id) in bot_position_ids
+
+
+def _has_bot_deal_identity(row: dict[str, object]) -> bool:
+    try:
+        magic = int(row.get("magic") or 0)
+    except (TypeError, ValueError):
+        magic = 0
+    if magic == BOT_MAGIC:
+        return True
+    comment = str(row.get("comment") or "").lower()
+    return BOT_COMMENT_MARKER in comment
 
 
 def _payload_dict(value: object) -> dict[str, Any]:

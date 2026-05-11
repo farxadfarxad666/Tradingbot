@@ -1022,15 +1022,15 @@ def strategy_auto_optimize(response: Response, limit: int = 2000) -> dict[str, A
 
 
 @app.get("/deals/analytics")
-def deal_analytics(response: Response, limit: int = 100) -> dict[str, Any]:
+def deal_analytics(response: Response, limit: int = 100, bot_only: bool = True) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
-    return _to_json(_journal.deal_analytics(limit=max(1, min(limit, 500))))
+    return _to_json(_journal.deal_analytics(limit=max(1, min(limit, 500)), bot_only=bot_only))
 
 
 @app.post("/mt5/deals/sync")
-def mt5_deals_sync(response: Response, symbol: str = "GOLD", days: int = 30) -> dict[str, Any]:
+def mt5_deals_sync(response: Response, symbol: str = "GOLD", days: int = 30, bot_only: bool = True) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
-    result = sync_mt5_deals(symbol=symbol, days=max(1, min(days, 365)), journal=_journal)
+    result = sync_mt5_deals(symbol=symbol, days=max(1, min(days, 365)), journal=_journal, bot_only=bot_only)
     return {"status": "synced", "sync": _to_json(result), "deals": _to_json(_journal.deal_analytics(limit=100))}
 
 

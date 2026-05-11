@@ -246,6 +246,9 @@ class PositionManager:
             return PositionActionResult(plan.ticket, plan.action, False, True, _plan_message(plan))
         mt5 = self._require_mt5()
         self._require_demo_account()
+        preflight_error = _trade_preflight_error(mt5)
+        if preflight_error is not None:
+            return PositionActionResult(plan.ticket, plan.action, True, False, preflight_error, symbol=plan.symbol)
         tick = mt5.symbol_info_tick(plan.symbol)
         spread_at_send = float(tick.ask) - float(tick.bid) if tick is not None else None
         request = {
@@ -306,6 +309,17 @@ class PositionManager:
             )
         mt5 = self._require_mt5()
         self._require_demo_account()
+        preflight_error = _trade_preflight_error(mt5)
+        if preflight_error is not None:
+            return PositionActionResult(
+                position.ticket,
+                action,
+                True,
+                False,
+                preflight_error,
+                symbol=position.symbol,
+                lot_size=close_volume,
+            )
         tick = mt5.symbol_info_tick(position.symbol)
         if tick is None:
             return PositionActionResult(position.ticket, "close", True, False, f"no tick for {position.symbol}")
@@ -825,6 +839,27 @@ def _close_slippage(position: PositionSnapshot, requested_price: float, filled_p
     if position.type == POSITION_TYPE_BUY:
         return requested_price - filled_price
     return filled_price - requested_price
+
+
+def _trade_preflight_error(mt5: Any) -> str | None:
+    terminal_info = _safe_call(getattr(mt5, "terminal_info", None))
+    if terminal_info is not None and getattr(terminal_info, "trade_allowed", True) is False:
+        return "preflight failed: AutoTrading disabled by client"
+
+    account_info = _safe_call(getattr(mt5, "account_info", None))
+    if account_info is not None and getattr(account_info, "trade_allowed", True) is False:
+        return "preflight failed: account trading disabled"
+
+    return None
+
+
+def _safe_call(func: Any) -> Any | None:
+    if not callable(func):
+        return None
+    try:
+        return func()
+    except Exception:
+        return None
 
 
 def main() -> None:
