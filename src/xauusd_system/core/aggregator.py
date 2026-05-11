@@ -13,6 +13,7 @@ class SignalAggregator:
             "gold_regime": weights.gold_regime,
             "model_ranked_indicator": weights.model_ranked_indicator,
             "structure_fibonacci": weights.structure_fibonacci,
+            "rectangle_breakout": weights.rectangle_breakout,
             "fundamental": weights.fundamental,
             "political": weights.political,
             "ai_technical": weights.ai_technical,
@@ -87,6 +88,7 @@ class SignalAggregator:
         gold_regime = _find(decisions, "gold_regime")
         model_ranked_indicator = _find(decisions, "model_ranked_indicator")
         structure_fibonacci = _find(decisions, "structure_fibonacci")
+        rectangle_breakout = _find(decisions, "rectangle_breakout")
         fundamental = _find(decisions, "fundamental")
         political = _find(decisions, "political")
         threshold = {
@@ -119,6 +121,7 @@ class SignalAggregator:
                 [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, political],
                 components,
             )
+            confidence += self._critical_rectangle_bonus(technical, rectangle_breakout, components)
         elif horizon == TradingHorizon.LONG and technical and technical.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(technical.bias)
             confidence = float(technical.confidence)
@@ -181,6 +184,23 @@ class SignalAggregator:
                 bonus -= value
                 components.append(f"{peer.agent}_conflict_penalty={value:.1f}")
         return bonus
+
+    def _critical_rectangle_bonus(
+        self,
+        primary: AgentDecision,
+        rectangle_breakout: AgentDecision | None,
+        components: list[str],
+    ) -> float:
+        if rectangle_breakout is None or rectangle_breakout.bias == Bias.NEUTRAL:
+            return 0.0
+        if not bool(rectangle_breakout.metadata.get("critical_time")):
+            return 0.0
+        if rectangle_breakout.bias != primary.bias:
+            components.append("critical_rectangle_conflict_penalty=10.0")
+            return -10.0
+        value = min(rectangle_breakout.confidence * 0.20, 16.0)
+        components.append(f"critical_rectangle_breakout_bonus={value:.1f}")
+        return value
 
 
 def _find(decisions: list[AgentDecision], agent: str) -> AgentDecision | None:

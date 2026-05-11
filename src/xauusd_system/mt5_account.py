@@ -7,6 +7,10 @@ from typing import Any
 from xauusd_system.models import AccountState
 
 
+BOT_MAGIC = 260427
+BOT_COMMENT_MARKER = "xauusd"
+
+
 class MT5AccountReader:
     def __init__(self, symbol: str = "GOLD", terminal_path: str | None = None, contract_size: float = 100.0) -> None:
         self.symbol = symbol
@@ -41,7 +45,8 @@ class MT5AccountReader:
         if account is None:
             raise RuntimeError("No MT5 account is connected.")
 
-        positions = list(mt5.positions_get(symbol=self.symbol) or [])
+        all_positions = list(mt5.positions_get(symbol=self.symbol) or [])
+        positions = [position for position in all_positions if _is_bot_managed_position(position)]
         now = datetime.now(timezone.utc)
         day_start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
         month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
@@ -73,6 +78,8 @@ def _realized_pnl(deals: list[Any], symbol: str) -> float:
     for deal in deals:
         if getattr(deal, "symbol", "") != symbol:
             continue
+        if not _is_bot_deal(deal):
+            continue
         total += float(getattr(deal, "profit", 0.0) or 0.0)
         total += float(getattr(deal, "commission", 0.0) or 0.0)
         total += float(getattr(deal, "swap", 0.0) or 0.0)
@@ -83,6 +90,8 @@ def _entry_deal_count(deals: list[Any], symbol: str) -> int:
     count = 0
     for deal in deals:
         if getattr(deal, "symbol", "") != symbol:
+            continue
+        if not _is_bot_deal(deal):
             continue
         entry = int(getattr(deal, "entry", -1))
         if entry in {0, 2}:
@@ -107,3 +116,28 @@ def _open_risk_amount(positions: list[Any], contract_size: float) -> float:
             risk_distance = abs(price_open - sl)
         total += risk_distance * volume * contract_size
     return total
+
+
+def _is_bot_managed_position(position: Any) -> bool:
+    """Only bot-owned protected positions count toward autonomous risk state.
+
+    Operator rule: unprotected/no-SL GOLD positions are manual and must not
+    cause the bot to protect, close, pyramid against, or block itself.
+    """
+
+    sl = float(getattr(position, "sl", 0.0) or 0.0)
+    if sl <= 0:
+        return False
+    return _has_bot_identity(position)
+
+
+def _is_bot_deal(deal: Any) -> bool:
+    return _has_bot_identity(deal)
+
+
+def _has_bot_identity(item: Any) -> bool:
+    magic = int(getattr(item, "magic", 0) or 0)
+    if magic == BOT_MAGIC:
+        return True
+    comment = str(getattr(item, "comment", "") or "").lower()
+    return BOT_COMMENT_MARKER in comment

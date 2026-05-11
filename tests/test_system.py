@@ -10,12 +10,16 @@ from xauusd_system.core.risk import RiskEngine
 from xauusd_system.data.mock_market import MockMarketData
 from xauusd_system.agents.gold_regime import GoldRegimeAgent
 from xauusd_system.agents.model_ranked_indicators import ModelRankedIndicatorAgent
+from xauusd_system.agents.rectangle_breakout import RectangleBreakoutAgent
 from xauusd_system.agents.structure_fibonacci import StructureFibonacciAgent
 from xauusd_system.models import (
     AccountState,
     AgentDecision,
     Bias,
+    Candle,
     CompositeSignal,
+    MacroState,
+    MarketSnapshot,
     PoliticalRegime,
     PoliticalState,
     RiskLevel,
@@ -37,6 +41,7 @@ def test_engine_runs_one_mock_cycle() -> None:
     assert any(item.agent == "gold_regime" for item in result.signal.agent_decisions)
     assert any(item.agent == "model_ranked_indicator" for item in result.signal.agent_decisions)
     assert any(item.agent == "structure_fibonacci" for item in result.signal.agent_decisions)
+    assert any(item.agent == "rectangle_breakout" for item in result.signal.agent_decisions)
     assert result.horizon.horizon == TradingHorizon.LONG
     assert result.risk.reason
     assert result.knowledge.notes
@@ -117,6 +122,35 @@ def test_model_ranked_indicator_does_not_approve_sell_breakdown() -> None:
     assert decision.bias == Bias.NEUTRAL
     assert decision.metadata["breakdown_down"] is True
     assert "not an approved" in decision.reason
+
+
+def test_rectangle_breakout_agent_confirms_critical_buy_breakout() -> None:
+    now = datetime.now(timezone.utc)
+    base = 4700.0
+    rectangle = [
+        Candle(
+            time=now - timedelta(minutes=15 * (45 - index)),
+            open=base,
+            high=base + 1.0,
+            low=base - 1.0,
+            close=base,
+        )
+        for index in range(45)
+    ]
+    snapshot = MarketSnapshot(
+        symbol="GOLD",
+        tick=Tick(time=now, bid=base + 1.45, ask=base + 1.55),
+        candles_m5=[],
+        candles_m15=rectangle,
+        candles_h1=rectangle,
+        macro=MacroState(high_impact_event_now=True),
+    )
+
+    decision = RectangleBreakoutAgent().analyze(snapshot)
+
+    assert decision.bias == Bias.BUY
+    assert decision.confidence >= 75
+    assert decision.metadata["news_exception_candidate"] is True
 
 
 def test_model_ranked_indicator_is_only_confirmation() -> None:

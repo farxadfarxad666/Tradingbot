@@ -94,6 +94,7 @@ class AgentWeights:
     gold_regime: float = 25.0
     model_ranked_indicator: float = 10.0
     structure_fibonacci: float = 8.0
+    rectangle_breakout: float = 12.0
     fundamental: float = 35.0
     political: float = 15.0
     ai_technical: float = 15.0

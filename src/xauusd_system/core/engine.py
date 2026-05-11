@@ -10,6 +10,7 @@ from xauusd_system.agents import (
     GoldRegimeAgent,
     ModelRankedIndicatorAgent,
     PoliticalAgent,
+    RectangleBreakoutAgent,
     StructureFibonacciAgent,
     TechnicalAgent,
 )
@@ -50,6 +51,7 @@ class TradingEngine:
             GoldRegimeAgent(),
             ModelRankedIndicatorAgent(),
             StructureFibonacciAgent(),
+            RectangleBreakoutAgent(),
             FundamentalAgent(),
             PoliticalAgent(),
         ]
