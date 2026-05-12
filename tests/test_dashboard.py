@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 from xauusd_system.config import AppConfig
-from xauusd_system.dashboard import _price_data_coverage, _risk_dashboard
+from xauusd_system.dashboard import _entry_conditions, _price_data_coverage, _risk_dashboard
 from xauusd_system.data.mock_market import MockMarketData
 from xauusd_system.models import AccountState, Tick
 
@@ -93,3 +93,69 @@ def test_price_data_coverage_reports_backtest_date_range(tmp_path) -> None:
     assert coverage["price_start"] == "2026-01-01T00:00:00+00:00"
     assert coverage["price_end"] == "2026-01-01T00:15:00+00:00"
     assert coverage["timeframe"] == "M15"
+
+
+def test_entry_conditions_expose_waiting_levels_and_status() -> None:
+    snapshot = replace(
+        MockMarketData().snapshot(),
+        tick=Tick(time=datetime(2026, 5, 11, 12, 0, tzinfo=timezone.utc), bid=4670.0, ask=4670.5),
+    )
+    latest = {
+        "id": 9,
+        "action": "NO_TRADE",
+        "score": -30.0,
+        "risk_reason": "no trade signal: score=-30.0",
+        "forecast": {"direction": "SELL", "threshold": 70.0},
+        "horizon": {"horizon": "SHORT"},
+        "agent_votes": [
+            {
+                "agent": "technical",
+                "bias": "NEUTRAL",
+                "confidence": 25,
+                "reason": "mixed",
+                "metadata": {
+                    "support_m15": 4649.16,
+                    "resistance_m15": 4680.28,
+                    "previous_24_support_m15": 4647.99,
+                    "previous_24_resistance_m15": 4680.28,
+                    "ema50_h1": 4690.81,
+                    "ema200_h1": 4662.46,
+                    "rsi_m15": 50.0,
+                    "atr_m15": 6.98,
+                    "adx_h1": 62.0,
+                },
+            },
+            {"agent": "gold_regime", "bias": "NEUTRAL", "confidence": 0, "reason": "mixed", "metadata": {}},
+            {"agent": "model_ranked_indicator", "bias": "NEUTRAL", "confidence": 0, "reason": "none", "metadata": {}},
+            {
+                "agent": "rectangle_breakout",
+                "bias": "NEUTRAL",
+                "confidence": 0,
+                "reason": "wide",
+                "metadata": {
+                    "compact": False,
+                    "rectangle_high": 4680.28,
+                    "rectangle_low": 4647.99,
+                    "rectangle_width": 32.29,
+                    "max_width": 20.95,
+                },
+            },
+            {"agent": "fundamental", "bias": "SELL", "confidence": 35, "reason": "macro sell", "metadata": {}},
+            {"agent": "political", "bias": "NEUTRAL", "confidence": 0, "reason": "normal", "metadata": {}},
+        ],
+    }
+
+    entry = _entry_conditions(
+        snapshot=snapshot,
+        latest_explanation=latest,
+        risk_dashboard={"available_risk": 100.0, "available_positions": 1, "available_lot_size": 0.02},
+        config=AppConfig(),
+    )
+
+    assert entry["latest_action"] == "NO_TRADE"
+    assert entry["levels"]["support_m15"] == 4649.16
+    assert entry["levels"]["resistance_m15"] == 4680.28
+    assert entry["setups"][0]["name"] == "BUY breakout"
+    assert entry["setups"][0]["remaining_points"] > 0
+    assert any(item["name"] == "score_threshold" and not item["passed"] for item in entry["conditions"])
+    assert any(item["name"] == "risk_capacity" and item["passed"] for item in entry["conditions"])
