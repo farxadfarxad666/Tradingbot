@@ -71,6 +71,12 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
         "latest_decisions": latest_decisions,
         "decision_explanations": decision_explanations,
         "risk_dashboard": risk_dashboard,
+        "entry_conditions": _entry_conditions(
+            snapshot=snapshot,
+            latest_explanation=decision_explanations[0] if decision_explanations else {},
+            risk_dashboard=risk_dashboard,
+            config=config,
+        ),
         "live_summary": _live_summary(
             account=account,
             positions=positions,
@@ -89,6 +95,226 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
             "runtime": _runtime_status(),
         },
         "backtest_summary": _backtest_summary(),
+    }
+
+
+def _entry_conditions(
+    *,
+    snapshot: Any,
+    latest_explanation: dict[str, Any],
+    risk_dashboard: dict[str, Any],
+    config: AppConfig,
+) -> dict[str, Any]:
+    votes = latest_explanation.get("agent_votes") if isinstance(latest_explanation.get("agent_votes"), list) else []
+    technical = _vote(votes, "technical")
+    gold_regime = _vote(votes, "gold_regime")
+    model_ranked = _vote(votes, "model_ranked_indicator")
+    rectangle = _vote(votes, "rectangle_breakout")
+    fundamental = _vote(votes, "fundamental")
+    political = _vote(votes, "political")
+
+    technical_meta = _metadata(technical)
+    rectangle_meta = _metadata(rectangle)
+    forecast = latest_explanation.get("forecast") if isinstance(latest_explanation.get("forecast"), dict) else {}
+    horizon = latest_explanation.get("horizon") if isinstance(latest_explanation.get("horizon"), dict) else {}
+    price = float(snapshot.tick.mid)
+    point = config.symbol.point
+    support = _float_or_none(technical_meta.get("support_m15"))
+    resistance = _float_or_none(technical_meta.get("resistance_m15"))
+    previous_support = _float_or_none(technical_meta.get("previous_24_support_m15")) or support
+    previous_resistance = _float_or_none(technical_meta.get("previous_24_resistance_m15")) or resistance
+    ema50 = _float_or_none(technical_meta.get("ema50_h1"))
+    ema200 = _float_or_none(technical_meta.get("ema200_h1"))
+    rsi = _float_or_none(technical_meta.get("rsi_m15"))
+    atr = _float_or_none(technical_meta.get("atr_m15"))
+    adx = _float_or_none(technical_meta.get("adx_h1"))
+    rectangle_high = _float_or_none(rectangle_meta.get("rectangle_high"))
+    rectangle_low = _float_or_none(rectangle_meta.get("rectangle_low"))
+
+    score = float(latest_explanation.get("score") or 0.0)
+    threshold = float(forecast.get("threshold") or config.risk.min_signal_score)
+    direction = str(forecast.get("direction") or latest_explanation.get("action") or "NEUTRAL")
+    action = str(latest_explanation.get("action") or "NO_TRADE")
+    risk_reason = str(latest_explanation.get("risk_reason") or risk_dashboard.get("block_reason") or "")
+
+    buy_level = previous_resistance or resistance
+    sell_level = previous_support or support
+    conditions = [
+        _condition(
+            "score_threshold",
+            abs(score) >= threshold and action in {"BUY", "SELL"},
+            f"score {score:.2f} / required {threshold:.2f}",
+            "Wait for enough agent agreement before entry.",
+        ),
+        _condition(
+            "technical_bias",
+            str(technical.get("bias") or "NEUTRAL") in {"BUY", "SELL"},
+            f"technical={technical.get('bias', 'n/a')} confidence={technical.get('confidence', 0)}",
+            "Need technical agent to stop being neutral.",
+        ),
+        _condition(
+            "regime_bias",
+            str(gold_regime.get("bias") or "NEUTRAL") in {"BUY", "SELL"},
+            f"gold_regime={gold_regime.get('bias', 'n/a')}",
+            str(gold_regime.get("reason") or "Need a clean gold regime or validated mixed-regime breakout."),
+        ),
+        _condition(
+            "buy_breakout_level",
+            buy_level is not None and price > buy_level,
+            _level_message("BUY above resistance", price, buy_level, point),
+            "BUY trigger waits for price above previous M15 resistance.",
+        ),
+        _condition(
+            "sell_breakdown_level",
+            sell_level is not None and price < sell_level,
+            _level_message("SELL below support", price, sell_level, point),
+            "SELL trigger waits for price below previous M15 support.",
+        ),
+        _condition(
+            "rectangle_compression",
+            bool(rectangle_meta.get("compact")),
+            (
+                f"width={rectangle_meta.get('rectangle_width', 'n/a')} "
+                f"max={rectangle_meta.get('max_width', 'n/a')}"
+            ),
+            "Rectangle must be compact before breakout mode is trusted.",
+        ),
+        _condition(
+            "rectangle_breakout",
+            str(rectangle.get("bias") or "NEUTRAL") in {"BUY", "SELL"},
+            f"rectangle={rectangle.get('bias', 'n/a')}",
+            str(rectangle.get("reason") or "No confirmed rectangle breakout yet."),
+        ),
+        _condition(
+            "news_clear",
+            not snapshot.macro.high_impact_event_now and not snapshot.macro.high_impact_event_soon,
+            f"event_now={snapshot.macro.high_impact_event_now} event_soon={snapshot.macro.high_impact_event_soon}",
+            "High-impact USD news can block entries unless a critical rectangle breakout is confirmed.",
+        ),
+        _condition(
+            "political_clear",
+            str(snapshot.political.regime.value) not in {"HIGH", "EXTREME"},
+            f"political={snapshot.political.regime.value}",
+            "High political risk can block or tighten entries.",
+        ),
+        _condition(
+            "risk_capacity",
+            float(risk_dashboard.get("available_risk") or 0.0) > 0.0
+            and int(risk_dashboard.get("available_positions") or 0) > 0
+            and float(risk_dashboard.get("available_lot_size") or 0.0) >= 0.01,
+            (
+                f"risk={risk_dashboard.get('available_risk')} "
+                f"positions={risk_dashboard.get('available_positions')} "
+                f"lot={risk_dashboard.get('available_lot_size')}"
+            ),
+            "Need free risk, position capacity, and at least 0.01 lot available.",
+        ),
+    ]
+
+    return {
+        "symbol": snapshot.symbol,
+        "price": round(price, 2),
+        "latest_decision_id": latest_explanation.get("id"),
+        "latest_action": action,
+        "direction": direction,
+        "score": round(score, 2),
+        "threshold": threshold,
+        "risk_reason": risk_reason,
+        "levels": {
+            "support_m15": support,
+            "resistance_m15": resistance,
+            "previous_24_support_m15": previous_support,
+            "previous_24_resistance_m15": previous_resistance,
+            "ema50_h1": ema50,
+            "ema200_h1": ema200,
+            "rsi_m15": rsi,
+            "adx_h1": adx,
+            "atr_m15": atr,
+            "rectangle_high": rectangle_high,
+            "rectangle_low": rectangle_low,
+        },
+        "setups": [
+            _setup("BUY breakout", "BUY", price, buy_level, point, "price must trade above M15 resistance"),
+            _setup("SELL breakdown", "SELL", price, sell_level, point, "price must trade below M15 support"),
+            _setup("Rectangle high break", "BUY", price, rectangle_high, point, "requires compact rectangle first"),
+            _setup("Rectangle low break", "SELL", price, rectangle_low, point, "requires compact rectangle first"),
+        ],
+        "agent_summary": [
+            _agent_summary(technical),
+            _agent_summary(gold_regime),
+            _agent_summary(model_ranked),
+            _agent_summary(rectangle),
+            _agent_summary(fundamental),
+            _agent_summary(political),
+        ],
+        "conditions": conditions,
+        "waiting_count": sum(1 for condition in conditions if not condition["passed"]),
+        "horizon": horizon.get("horizon"),
+    }
+
+
+def _vote(votes: list[Any], agent: str) -> dict[str, Any]:
+    for vote in votes:
+        if isinstance(vote, dict) and vote.get("agent") == agent:
+            return vote
+    return {"agent": agent, "bias": "UNKNOWN", "confidence": 0, "reason": "not available", "metadata": {}}
+
+
+def _metadata(vote: dict[str, Any]) -> dict[str, Any]:
+    metadata = vote.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _float_or_none(value: Any) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _condition(name: str, passed: bool, current: str, waiting_for: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "passed": bool(passed),
+        "current": current,
+        "waiting_for": waiting_for,
+    }
+
+
+def _level_message(label: str, price: float, level: float | None, point: float) -> str:
+    if level is None:
+        return f"{label}: level n/a"
+    distance = abs(price - level) / point if point else abs(price - level)
+    side = "above" if price > level else "below"
+    return f"{label}: price {price:.2f} is {side} {level:.2f}, distance {distance:.1f} pts"
+
+
+def _setup(name: str, direction: str, price: float, trigger: float | None, point: float, note: str) -> dict[str, Any]:
+    if trigger is None:
+        remaining = None
+        active = False
+    elif direction == "BUY":
+        remaining = max((trigger - price) / point, 0.0) if point else max(trigger - price, 0.0)
+        active = price > trigger
+    else:
+        remaining = max((price - trigger) / point, 0.0) if point else max(price - trigger, 0.0)
+        active = price < trigger
+    return {
+        "name": name,
+        "direction": direction,
+        "trigger": None if trigger is None else round(trigger, 2),
+        "remaining_points": None if remaining is None else round(remaining, 1),
+        "active": active,
+        "note": note,
+    }
+
+
+def _agent_summary(vote: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "agent": vote.get("agent"),
+        "bias": vote.get("bias"),
+        "confidence": vote.get("confidence"),
+        "reason": vote.get("reason"),
     }
 
 

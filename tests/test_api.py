@@ -455,7 +455,9 @@ def test_dashboard_ui_includes_risk_dashboard() -> None:
     assert "Indicator Discovery" in response.text
     assert "Live PnL / Risk / Next action" in response.text
     assert "Daily report" in response.text
+    assert "Entry Conditions" in response.text
     assert "renderRiskDashboard" in response.text
+    assert "renderEntryConditions" in response.text
 
 
 def test_dashboard_endpoint_exposes_explainability(monkeypatch) -> None:
@@ -479,6 +481,37 @@ def test_dashboard_endpoint_exposes_explainability(monkeypatch) -> None:
     assert body["risk_dashboard"]["block_reason"] == "no trade signal: score=0.0"
     assert body["forward_stats"][0]["label"] == "15m"
     assert body["strategy_status"]["research_only_horizons"] == ["DAY"]
+
+
+def test_entry_conditions_endpoint(monkeypatch) -> None:
+    monkeypatch.setattr(
+        server,
+        "build_dashboard",
+        lambda symbol: {
+            "entry_conditions": {
+                "symbol": symbol,
+                "levels": {"support_m15": 4649.16, "resistance_m15": 4680.28},
+                "conditions": [{"name": "score_threshold", "passed": False}],
+                "setups": [{"name": "BUY breakout", "trigger": 4680.28}],
+            }
+        },
+    )
+
+    response = client.get("/entry-conditions?symbol=GOLD")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["symbol"] == "GOLD"
+    assert body["levels"]["support_m15"] == 4649.16
+    assert body["conditions"][0]["name"] == "score_threshold"
+
+
+def test_entry_conditions_ui() -> None:
+    response = client.get("/ui/entry-conditions")
+
+    assert response.status_code == 200
+    assert "GOLD Entry Conditions" in response.text
+    assert "/entry-conditions" in response.text
 
 
 def test_calendar_upcoming_endpoint() -> None:

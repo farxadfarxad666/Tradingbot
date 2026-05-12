@@ -366,6 +366,12 @@ def dashboard(response: Response, symbol: str = "GOLD", full: bool = False) -> d
     return _to_json(build_dashboard(symbol))
 
 
+@app.get("/entry-conditions")
+def entry_conditions(response: Response, symbol: str = "GOLD") -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_dashboard(symbol).get("entry_conditions", {}))
+
+
 @app.get("/ui", response_class=HTMLResponse)
 def dashboard_ui() -> str:
     return """
@@ -427,7 +433,7 @@ def dashboard_ui() -> str:
 <body>
   <header>
     <div><h1>Панель торговли GOLD</h1><div id="last-refresh" class="muted">загрузка...</div></div>
-    <nav><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
+    <nav><a href="/ui/entry-conditions">Entry Conditions</a><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
   </header>
   <main>
     <section class="span-3"><h2>Цена</h2><div id="price" class="value">...</div><div id="spread" class="muted"></div></section>
@@ -436,6 +442,7 @@ def dashboard_ui() -> str:
     <section class="span-3"><h2>Позиции</h2><div id="positions-count" class="value">...</div><div id="positions-meta" class="muted"></div></section>
     <section class="span-7"><h2>Live PnL / Risk / Next action</h2><div id="live-summary"></div></section>
     <section class="span-5"><h2>Daily report</h2><div id="daily-report"></div></section>
+    <section class="span-12"><h2>Entry Conditions</h2><div id="entry-conditions"></div></section>
     <section class="span-7"><h2>Почему сейчас не торгует / что мешает</h2><div id="why-no-trade"></div></section>
     <section class="span-5"><h2>Риск и лимиты</h2><div id="risk-dashboard"></div></section>
     <section class="span-5"><h2>Risk Control</h2><div id="risk-control"></div></section>
@@ -592,6 +599,25 @@ def dashboard_ui() -> str:
       <div style="margin-top:8px">${blocks || '<span class="muted">No blocks today</span>'}</div>
       <div style="margin-top:8px">${entries || '<span class="muted">No accepted entries today</span>'}</div>`;
     }
+    function renderEntryConditions(data) {
+      if (!data) return '<div class="muted">No entry condition data</div>';
+      const setups = (data.setups || []).map(s => `<tr><td>${text(s.name)}</td><td>${statusPill(s.direction)}</td><td>${text(s.trigger ?? 'n/a')}</td><td>${s.remaining_points == null ? 'n/a' : text(s.remaining_points)}</td><td>${s.active ? '<span class="good">active</span>' : '<span class="warn">waiting</span>'}</td><td>${text(s.note)}</td></tr>`).join('');
+      const conditions = (data.conditions || []).map(c => `<tr><td>${text(c.name)}</td><td>${c.passed ? '<span class="good">passed</span>' : '<span class="warn">waiting</span>'}</td><td>${text(c.current)}</td><td>${text(c.waiting_for)}</td></tr>`).join('');
+      const levels = data.levels || {};
+      return `<div class="grid">
+        ${cell('Price', data.price ?? 'n/a')}
+        ${cell('Action', data.latest_action || 'n/a')}
+        ${cell('Score / threshold', `${text(data.score)} / ${text(data.threshold)}`)}
+        ${cell('Waiting conditions', data.waiting_count ?? 'n/a', Number(data.waiting_count || 0) === 0 ? 'good' : 'warn')}
+        ${cell('M15 support', levels.support_m15 ?? 'n/a')}
+        ${cell('M15 resistance', levels.resistance_m15 ?? 'n/a')}
+        ${cell('H1 EMA50', levels.ema50_h1 ?? 'n/a')}
+        ${cell('H1 EMA200', levels.ema200_h1 ?? 'n/a')}
+      </div>
+      <div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Setup</th><th>Direction</th><th>Trigger</th><th>Pts left</th><th>Status</th><th>Note</th></tr></thead><tbody>${setups}</tbody></table></div>
+      <div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Condition</th><th>Status</th><th>Current</th><th>Waiting for</th></tr></thead><tbody>${conditions}</tbody></table></div>
+      <div class="muted" style="margin-top:8px">${text(data.risk_reason || '')}</div>`;
+    }
     function renderWhy(item) {
       if (!item) return '<div class="muted">Решений пока нет</div>';
       const reasons = (item.signal_reasons || []).slice(0, 8).map(r => `<span class="pill">${text(r)}</span>`).join('');
@@ -662,6 +688,7 @@ def dashboard_ui() -> str:
       document.getElementById('positions-meta').textContent = `${data.risk_dashboard?.open_positions ?? data.positions.length} / ${data.risk_dashboard?.max_positions ?? 'n/a'} максимум`;
       document.getElementById('live-summary').innerHTML = renderLiveSummary(data.live_summary);
       document.getElementById('daily-report').innerHTML = renderDailyReport(data.daily_report);
+      document.getElementById('entry-conditions').innerHTML = renderEntryConditions(data.entry_conditions);
       document.getElementById('risk-dashboard').innerHTML = renderRiskDashboard(data.risk_dashboard);
       document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard);
       document.getElementById('why-no-trade').innerHTML = renderWhy(explain);
@@ -683,6 +710,91 @@ def dashboard_ui() -> str:
       document.getElementById('agent-scorecard').innerHTML = `<div class="table-wrap">${table((journal.agent_scorecard || []).slice(0, 8), [['Agent','agent'], ['Bias','bias', statusPill], ['Total','total'], ['Winrate','winrate_pct'], ['Avg pts','avg_signed_points'], ['Agree %','final_action_agreement_pct'], ['Blocked supported','blocked_supported']])}</div>`;
       document.getElementById('mixed-regime').innerHTML = `<div class="table-wrap">${table((mixed.best_candidates || []).slice(0, 8), [['Setup','setup'], ['H','horizon_bars'], ['N','sample_count'], ['Direction','preferred_direction', statusPill], ['Avg pts','avg_move_points'], ['Up %','up_rate_pct'], ['Down %','down_rate_pct']])}</div><div class="muted">${text(mixed.implementation_note || '')}</div>`;
       document.getElementById('indicator-discovery').innerHTML = `<div class="table-wrap">${table((indicators.best_candidates || indicators.rows || []).slice(0, 10), [['Indicator','indicator'], ['Rule','rule'], ['Direction','direction', statusPill], ['N','sample_count'], ['Winrate','winrate_pct'], ['Avg pts','avg_move_points'], ['Score','score'], ['Use','recommendation']])}</div><div class="muted">${text(indicators.implementation_note || '')}</div>`;
+    }
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ui/entry-conditions", response_class=HTMLResponse)
+def entry_conditions_ui() -> str:
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GOLD Entry Conditions</title>
+  <style>
+    :root { font-family: Arial, sans-serif; --bg:#f3f5f7; --panel:#fff; --line:#d9e0e8; --text:#18212f; --muted:#667085; --good:#067647; --bad:#b42318; --warn:#9a5b00; --brand:#0f766e; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); }
+    header { padding:14px 18px; background:#172033; color:white; display:flex; justify-content:space-between; align-items:center; gap:12px; }
+    header a { color:white; margin-right:10px; text-decoration:none; font-size:13px; }
+    main { padding:16px; display:grid; gap:12px; grid-template-columns:repeat(12, 1fr); }
+    section { grid-column:span 12; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; }
+    h1 { margin:0; font-size:18px; } h2 { margin:0 0 10px; font-size:15px; }
+    button { border:0; background:var(--brand); color:white; padding:8px 10px; border-radius:6px; cursor:pointer; }
+    .grid { display:grid; grid-template-columns:repeat(4, minmax(130px,1fr)); gap:10px; }
+    .cell { border:1px solid #e6ebf1; border-radius:6px; padding:10px; background:#fbfcfe; min-width:0; }
+    .label { color:var(--muted); font-size:11px; text-transform:uppercase; }
+    .number { margin-top:4px; font-size:18px; font-weight:700; overflow-wrap:anywhere; }
+    .muted { color:var(--muted); font-size:12px; }
+    .good { color:var(--good); font-weight:700; } .bad { color:var(--bad); font-weight:700; } .warn { color:var(--warn); font-weight:700; }
+    .pill { display:inline-block; padding:3px 8px; border-radius:999px; background:#eef2f6; margin:2px 4px 2px 0; font-size:12px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:8px 7px; border-bottom:1px solid #e8edf3; vertical-align:top; }
+    th { color:var(--muted); font-size:11px; text-transform:uppercase; }
+    .table-wrap { overflow-x:auto; }
+    @media (max-width:800px) { .grid { grid-template-columns:1fr; } header { align-items:flex-start; flex-direction:column; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><h1>GOLD Entry Conditions</h1><div id="last-refresh" class="muted">loading...</div></div>
+    <nav><a href="/ui">Main dashboard</a><a href="/ui/validation">Validation</a><button onclick="load()">Refresh</button></nav>
+  </header>
+  <main>
+    <section><h2>Current State</h2><div id="summary"></div></section>
+    <section><h2>Trigger Levels</h2><div id="setups"></div></section>
+    <section><h2>Conditions Bot Is Waiting For</h2><div id="conditions"></div></section>
+    <section><h2>Agent Summary</h2><div id="agents"></div></section>
+  </main>
+  <script>
+    function text(value) { return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+    function cell(label, value, cls = '') { return `<div class="cell"><div class="label">${text(label)}</div><div class="number ${cls}">${text(value)}</div></div>`; }
+    function status(value) { return value ? '<span class="good">passed</span>' : '<span class="warn">waiting</span>'; }
+    function table(rows, cols) {
+      if (!rows || !rows.length) return '<div class="muted">No data</div>';
+      return '<div class="table-wrap"><table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => `<td>${c[2] ? c[2](r[c[1]], r) : text(r[c[1]])}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table></div>';
+    }
+    async function load() {
+      const data = await fetch('/entry-conditions?symbol=GOLD&_=' + Date.now(), {cache:'no-store'}).then(r => r.json());
+      const levels = data.levels || {};
+      document.getElementById('last-refresh').textContent = `updated ${new Date().toLocaleTimeString()}`;
+      document.getElementById('summary').innerHTML = `<div class="grid">
+        ${cell('Price', data.price ?? 'n/a')}
+        ${cell('Latest action', data.latest_action || 'n/a')}
+        ${cell('Direction', data.direction || 'n/a')}
+        ${cell('Score / threshold', `${text(data.score)} / ${text(data.threshold)}`)}
+        ${cell('Waiting count', data.waiting_count ?? 'n/a', Number(data.waiting_count || 0) === 0 ? 'good' : 'warn')}
+        ${cell('Support M15', levels.support_m15 ?? 'n/a')}
+        ${cell('Resistance M15', levels.resistance_m15 ?? 'n/a')}
+        ${cell('ATR M15', levels.atr_m15 ?? 'n/a')}
+      </div><div class="muted" style="margin-top:8px">${text(data.risk_reason || '')}</div>`;
+      document.getElementById('setups').innerHTML = table(data.setups || [], [
+        ['Setup','name'], ['Direction','direction'], ['Trigger','trigger'], ['Points left','remaining_points'], ['Status','active', v => v ? '<span class="good">active</span>' : '<span class="warn">waiting</span>'], ['Note','note']
+      ]);
+      document.getElementById('conditions').innerHTML = table(data.conditions || [], [
+        ['Condition','name'], ['Status','passed', status], ['Current','current'], ['Waiting for','waiting_for']
+      ]);
+      document.getElementById('agents').innerHTML = table(data.agent_summary || [], [
+        ['Agent','agent'], ['Bias','bias'], ['Confidence','confidence'], ['Reason','reason']
+      ]);
     }
     load();
     setInterval(load, 30000);
