@@ -50,6 +50,10 @@ class RiskConfig:
     require_protected_positions: bool = True
     require_demo_account: bool = True
     live_trading_enabled: bool = False
+    session_gate_enabled: bool = False
+    session_blocked_hours_utc: tuple[int, ...] = ()         # blocks BOTH directions at these UTC hours
+    session_blocked_sell_hours_utc: tuple[int, ...] = ()    # blocks SELL only — bear overnight risk
+    session_blocked_buy_hours_utc: tuple[int, ...] = ()     # blocks BUY only — future use for bull risk
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -78,6 +82,10 @@ class RiskConfig:
             require_protected_positions=self.require_protected_positions,
             require_demo_account=self.require_demo_account,
             live_trading_enabled=self.live_trading_enabled,
+            session_gate_enabled=self.session_gate_enabled,
+            session_blocked_hours_utc=self.session_blocked_hours_utc,
+            session_blocked_sell_hours_utc=self.session_blocked_sell_hours_utc,
+            session_blocked_buy_hours_utc=self.session_blocked_buy_hours_utc,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
@@ -206,6 +214,9 @@ def load_runtime_app_config(base: AppConfig | None = None, path: Path = RUNTIME_
     patch = {key: value for key, value in risk_payload.items() if key in RUNTIME_RISK_FIELDS}
     if "position_risk_budget_pcts" in patch:
         patch["position_risk_budget_pcts"] = tuple(float(value) for value in patch["position_risk_budget_pcts"])
+    for key in ("session_blocked_hours_utc", "session_blocked_sell_hours_utc", "session_blocked_buy_hours_utc"):
+        if key in patch:
+            patch[key] = tuple(int(value) for value in patch[key])
     try:
         return replace(config, risk=replace(config.risk, **patch))
     except (TypeError, ValueError):

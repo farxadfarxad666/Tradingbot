@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -200,3 +201,27 @@ def _has_bot_entry_identity(deal: Any) -> bool:
         magic = 0
     comment = str(getattr(deal, "comment", "") or "").lower()
     return magic == BOT_MAGIC and BOT_COMMENT_MARKER in comment
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sync MT5 history deals into the trading journal.")
+    parser.add_argument("--symbol", default="GOLD")
+    parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--journal", default="data/journal/trades.sqlite3")
+    parser.add_argument(
+        "--include-manual",
+        action="store_true",
+        help="Import manual/non-bot deals too. Default imports strict bot deals only.",
+    )
+    args = parser.parse_args()
+    result = sync_mt5_deals(
+        symbol=args.symbol,
+        days=args.days,
+        journal=TradeJournal(args.journal),
+        bot_only=not args.include_manual,
+    )
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

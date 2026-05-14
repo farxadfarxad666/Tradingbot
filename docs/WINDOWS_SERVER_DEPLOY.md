@@ -132,6 +132,25 @@ cd C:\Trading\xauusd-trading-system
 
 The update script stops the scheduled task if it exists, pulls the latest code, reinstalls Python dependencies, runs core tests, rewrites the same server runtime risk policy, and starts the task again.
 
+## Export Server Trading Data For Analysis
+
+The server journal and MT5 history are the source of truth for live trading analysis. Do not commit live SQLite journals, runtime files, logs, or raw CSV exports to git.
+
+On the server, sync recent MT5 bot deals into the journal and create a snapshot zip:
+
+```powershell
+cd C:\Trading\xauusd-trading-system
+.\deploy\windows\export_server_data_snapshot.ps1 -ProjectDir "C:\Trading\xauusd-trading-system" -Symbol GOLD -Days 120 -IncludeRaw
+```
+
+The snapshot is written under:
+
+```text
+data/server_snapshots/
+```
+
+Copy that zip to the development machine when local analysis needs to use the same trading data as the server. Keep the server as the owner of live data; git is only for code, docs, and non-live examples.
+
 ## Logs
 
 Supervisor and child logs are under:
