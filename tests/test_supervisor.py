@@ -66,6 +66,7 @@ def test_supervisor_starts_expected_services_and_writes_status(monkeypatch) -> N
     ]
     assert len(CREATED) == 4
     assert CREATED[0].env["DEMO_LIVE_TRADING"] == "false"
+    assert CREATED[0].env["LIVE_TRADING"] == "false"
     assert CREATED[0].env["PYTHONUNBUFFERED"] == "1"
     payload = json.loads((tmp_path / "supervisor_status.json").read_text(encoding="utf-8"))
     assert payload["services"]["api"]["running"] is True
@@ -92,8 +93,9 @@ def test_supervisor_can_start_demo_live_ai_trader_loops(monkeypatch) -> None:
     supervisor.start_all()
 
     assert CREATED[0].env["DEMO_LIVE_TRADING"] == "true"
+    assert CREATED[0].env["LIVE_TRADING"] == "true"
     trader_args = CREATED[2].args
-    assert "--demo-live" in trader_args
+    assert "--live-execution" in trader_args
     assert "--enable-ai" in trader_args
     assert "--live-order-cooldown-seconds" in trader_args
     assert "600" in trader_args

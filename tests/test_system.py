@@ -83,7 +83,7 @@ def test_risk_modes_apply_capped_profiles() -> None:
     assert infer_risk_mode(safe.risk) == "safe"
     assert safe.risk.max_daily_loss_pct == 3.0
     assert safe.risk.min_signal_score == 95.0
-    assert safe.risk.require_demo_account is True
+    assert safe.risk.require_demo_account is False
 
     assert infer_risk_mode(normal.risk) == "normal"
     assert normal.risk.risk_per_trade_pct == 1.0

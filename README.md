@@ -15,7 +15,7 @@ Current scope:
 - Risk engine.
 - Execution engine with a safe mock connector.
 - FastAPI agent server.
-- Optional MT5 connector wrapper for later real demo trading.
+- Optional MT5 connector wrapper for guarded real MT5 trading.
 
 The first version is designed to run in mock mode. It does not place real orders unless you explicitly wire it to MT5 and enable live execution in code.
 
@@ -201,15 +201,15 @@ python -m xauusd_system.trader_loop --symbol GOLD --horizon LONG --interval-seco
 python -m xauusd_system.trader_loop --symbol GOLD --horizon SHORT --interval-seconds 300
 ```
 
-The autonomous loop is survival-first and demo-first. Current GOLD limits are max `5` trades per day and max `20` trades per month. Approved autonomous horizons are `LONG` and `SHORT`; `DAY` stays research-only until it has separate approval. Horizon daily caps are `SHORT=5`, `DAY=1`, `LONG=1`, still sharing the same total GOLD cap. It blocks trading when signal quality is low, high-impact news is active/soon, political risk is high, spread is high, max daily/monthly trade limits are reached, floating loss is too large, or any open position has no SL/TP. Default mode records decisions only; it does not send an MT5 order.
+The autonomous loop is survival-first and real-account oriented. Current GOLD limits are max `5` trades per day and max `20` trades per month. Approved autonomous horizons are `LONG` and `SHORT`; `DAY` stays research-only until it has separate approval. Horizon daily caps are `SHORT=5`, `DAY=1`, `LONG=1`, still sharing the same total GOLD cap. It blocks trading when signal quality is low, high-impact news is active/soon, political risk is high, max daily/monthly trade limits are reached, floating loss is too large, or any open position has no SL/TP. Default mode records decisions only; it does not send an MT5 order.
 
-Demo-live switch:
+Live execution switch:
 
 ```text
-DEMO_LIVE_TRADING=true
+LIVE_TRADING=true
 ```
 
-This switch is still guarded: only demo account, only approved `LONG`/`SHORT`, max lot `0.01`, and all risk vetoes stay active. Keep it `false` while collecting dry-run forward evidence.
+This switch is still guarded: only approved `LONG`/`SHORT`, configured lot/risk caps, and all risk vetoes stay active. Keep it `false` while collecting dry-run forward evidence.
 
 Evaluate decision outcomes:
 
@@ -256,7 +256,7 @@ python -m xauusd_system.position_manager trail --symbol GOLD --min-profit-distan
 python -m xauusd_system.position_manager close-all --symbol GOLD
 ```
 
-These commands are dry-run by default. Add `--execute` only when you intentionally want to modify or close demo MT5 positions. The manager blocks non-demo accounts.
+These commands are dry-run by default. Add `--execute` only when you intentionally want to modify or close MT5 positions. Account type is not a gate; risk and bot ownership checks are the safeguards.
 
 One-shot monitor check:
 

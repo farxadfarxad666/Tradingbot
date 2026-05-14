@@ -268,7 +268,7 @@ def business_agent_backlog(response: Response, symbol: str = "GOLD") -> dict[str
 def status() -> dict[str, Any]:
     supervisor = _read_supervisor_status()
     supervisor_config = supervisor.get("config", {}) if supervisor else {}
-    supervisor_demo_live = bool(supervisor_config.get("demo_live", False))
+    supervisor_live_execution = bool(supervisor_config.get("demo_live", False))
     supervisor_fresh = _status_is_fresh(supervisor, SUPERVISOR_STALE_SECONDS) if supervisor else False
     services = _services_with_runtime_state(supervisor.get("services", {}) if supervisor else {})
     trader_services = {
@@ -277,17 +277,11 @@ def status() -> dict[str, Any]:
         if name.startswith("trader_")
     }
     traders_running = bool(trader_services) and all(service.get("running") for service in trader_services.values())
-    effective_live_order_enabled = supervisor_demo_live and supervisor_fresh and traders_running
-    real_account_allowed = not _config.risk.require_demo_account
+    effective_live_order_enabled = supervisor_live_execution and supervisor_fresh and traders_running
+    real_account_allowed = True
     api_mode = "paper"
-    supervisor_mode = "real_live" if supervisor_demo_live and real_account_allowed else "demo_live" if supervisor_demo_live else "supervised_paper"
-    effective_order_mode = (
-        "real_mt5"
-        if effective_live_order_enabled and real_account_allowed
-        else "demo_mt5"
-        if effective_live_order_enabled
-        else "paper"
-    )
+    supervisor_mode = "real_live" if supervisor_live_execution else "supervised_paper"
+    effective_order_mode = "real_mt5" if effective_live_order_enabled else "paper"
     return {
         "api_mode": api_mode,
         "supervisor_mode": supervisor_mode,
@@ -295,7 +289,8 @@ def status() -> dict[str, Any]:
         "mode": effective_order_mode,
         "live_trading_enabled": _config.risk.live_trading_enabled,
         "api_live_trading_enabled": _config.risk.live_trading_enabled,
-        "supervisor_demo_live": supervisor_demo_live,
+        "supervisor_demo_live": supervisor_live_execution,
+        "supervisor_live_execution": supervisor_live_execution,
         "supervisor_status_fresh": supervisor_fresh,
         "effective_live_order_enabled": effective_live_order_enabled,
         "live_orders_enabled": effective_live_order_enabled,
@@ -573,7 +568,6 @@ def dashboard_ui() -> str:
           <label>Block high news<input id="block-news" type="checkbox" ${risk?.block_high_impact_news === false ? '' : 'checked'}></label>
           <label>Block political risk<input id="block-political" type="checkbox" ${risk?.block_high_political_risk === false ? '' : 'checked'}></label>
           <label>Require SL/TP<input id="require-protected" type="checkbox" ${risk?.require_protected_positions === false ? '' : 'checked'}></label>
-          <label>Demo only<input id="demo-only" type="checkbox" ${risk?.require_demo_account === false ? '' : 'checked'}></label>
         </div>
         <div class="control-actions"><button type="submit">Apply risk</button><span id="risk-control-status" class="control-status">live trader uses saved values on next cycle</span></div>
       </form>`;
@@ -601,7 +595,7 @@ def dashboard_ui() -> str:
         block_high_impact_news: document.getElementById('block-news').checked,
         block_high_political_risk: document.getElementById('block-political').checked,
         require_protected_positions: document.getElementById('require-protected').checked,
-        require_demo_account: document.getElementById('demo-only').checked
+        require_demo_account: false
       };
       status.textContent = 'saving...';
       const response = await fetch('/risk-config', {
@@ -687,7 +681,7 @@ def dashboard_ui() -> str:
     function renderStrategyStatus(status) {
       if (!status) return '<div class="muted">Нет статуса</div>';
       const runtime = status.runtime || {};
-      const cls = runtime.effective_order_mode === 'real_mt5' || runtime.effective_order_mode === 'demo_mt5' ? 'good' : 'warn';
+      const cls = runtime.effective_order_mode === 'real_mt5' ? 'good' : 'warn';
       return `<span class="${cls}">${text(runtime.effective_order_mode || 'paper')}</span>`;
     }
     function renderMarketContext(data) {

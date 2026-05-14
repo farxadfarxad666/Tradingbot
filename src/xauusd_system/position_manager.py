@@ -77,7 +77,7 @@ class PositionActionResult:
 
 
 class PositionManager:
-    def __init__(self, symbol: str = "GOLD", terminal_path: str | None = None, *, require_demo_account: bool = True) -> None:
+    def __init__(self, symbol: str = "GOLD", terminal_path: str | None = None, *, require_demo_account: bool = False) -> None:
         self.symbol = symbol
         self.terminal_path = terminal_path or os.getenv("MT5_PATH")
         self.require_demo_account = require_demo_account
@@ -382,14 +382,7 @@ class PositionManager:
         return info
 
     def _require_demo_account(self) -> None:
-        if not self.require_demo_account:
-            return
-        mt5 = self._require_mt5()
-        account = mt5.account_info()
-        if account is None:
-            raise RuntimeError("No MT5 account is connected.")
-        if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
-            raise RuntimeError(f"Blocked: account is not demo. trade_mode={account.trade_mode}")
+        return
 
     def _require_mt5(self) -> Any:
         if self.mt5 is None:

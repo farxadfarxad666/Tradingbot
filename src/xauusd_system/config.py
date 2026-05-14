@@ -48,7 +48,9 @@ class RiskConfig:
     block_high_impact_news: bool = True
     block_high_political_risk: bool = True
     require_protected_positions: bool = True
-    require_demo_account: bool = True
+    # Deprecated compatibility field. Account type is no longer a trade gate;
+    # live safeguards are risk-based and apply to every account.
+    require_demo_account: bool = False
     live_trading_enabled: bool = False
     session_gate_enabled: bool = False
     session_blocked_hours_utc: tuple[int, ...] = ()         # blocks BOTH directions at these UTC hours
@@ -127,7 +129,7 @@ RISK_MODE_FIELDS = RUNTIME_RISK_FIELDS - {"micro_balance_mode", "micro_balance_s
 RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
     "safe": {
         "label": "Safe",
-        "description": "Small real risk, demo-first default for proving the system.",
+        "description": "Small real risk profile for proving the system.",
         "risk": {
             "risk_per_trade_pct": 0.5,
             "position_risk_budget_pcts": (0.5,),
@@ -146,12 +148,12 @@ RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
             "block_high_impact_news": True,
             "block_high_political_risk": True,
             "require_protected_positions": True,
-            "require_demo_account": True,
+            "require_demo_account": False,
         },
     },
     "normal": {
         "label": "Normal",
-        "description": "Controlled live-forward mode after stable demo evidence.",
+        "description": "Controlled live-forward mode after stable evidence.",
         "risk": {
             "risk_per_trade_pct": 1.0,
             "position_risk_budget_pcts": (1.0, 1.0, 0.5),
@@ -170,7 +172,7 @@ RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
             "block_high_impact_news": True,
             "block_high_political_risk": True,
             "require_protected_positions": True,
-            "require_demo_account": True,
+            "require_demo_account": False,
         },
     },
     "aggressive": {

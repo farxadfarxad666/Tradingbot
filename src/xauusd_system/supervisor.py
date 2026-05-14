@@ -152,8 +152,8 @@ class ProcessSupervisor:
             str(self.config.basket_lock_profit_r),
         ]
         if self.config.demo_live:
-            trader_long.append("--demo-live")
-            trader_short.append("--demo-live")
+            trader_long.append("--live-execution")
+            trader_short.append("--live-execution")
         if self.config.enable_ai:
             trader_long.append("--enable-ai")
             trader_short.append("--enable-ai")
@@ -360,7 +360,8 @@ def main() -> None:
     parser.add_argument("--status-path", default="data/runtime/supervisor_status.json")
     parser.add_argument("--lock-path", default="data/runtime/supervisor.lock")
     parser.add_argument("--log-dir", default="data/runtime/logs")
-    parser.add_argument("--demo-live", action="store_true", help="Allow child trader loops to send guarded demo MT5 orders.")
+    parser.add_argument("--demo-live", action="store_true", help="Compatibility flag: allow child trader loops to send guarded live MT5 orders.")
+    parser.add_argument("--live-execution", action="store_true", help="Allow child trader loops to send guarded live MT5 orders.")
     parser.add_argument("--enable-ai", action="store_true", help="Enable AI agents in child trader loops.")
     parser.add_argument("--live-order-cooldown-seconds", type=int, default=300)
     parser.add_argument("--live-order-reentry-points", type=float, default=100.0)
@@ -390,7 +391,7 @@ def main() -> None:
             status_path=args.status_path,
             lock_path=args.lock_path,
             log_dir=args.log_dir,
-            demo_live=args.demo_live,
+            demo_live=args.demo_live or args.live_execution,
             enable_ai=args.enable_ai,
             live_order_cooldown_seconds=args.live_order_cooldown_seconds,
             live_order_reentry_points=args.live_order_reentry_points,
@@ -417,6 +418,7 @@ def main() -> None:
 def _child_env(*, demo_live: bool) -> dict[str, str]:
     env = os.environ.copy()
     env["DEMO_LIVE_TRADING"] = "true" if demo_live else "false"
+    env["LIVE_TRADING"] = "true" if demo_live else "false"
     env["PYTHONUNBUFFERED"] = "1"
     src = str(Path.cwd() / "src")
     existing = env.get("PYTHONPATH")

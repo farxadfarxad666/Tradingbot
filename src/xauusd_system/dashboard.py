@@ -646,6 +646,7 @@ def _runtime_status(path: str | Path = "data/runtime/supervisor_status.json") ->
         return {
             "supervisor_running": False,
             "demo_live": False,
+            "live_execution": False,
             "effective_live_order_enabled": False,
             "trader_services": {},
         }
@@ -655,30 +656,26 @@ def _runtime_status(path: str | Path = "data/runtime/supervisor_status.json") ->
         return {
             "supervisor_running": False,
             "demo_live": False,
+            "live_execution": False,
             "effective_live_order_enabled": False,
             "trader_services": {},
         }
     services = payload.get("services", {})
     trader_services = {name: service for name, service in services.items() if name.startswith("trader_")}
-    demo_live = bool(payload.get("config", {}).get("demo_live", False))
-    real_account_allowed = not load_runtime_app_config().risk.require_demo_account
+    live_execution = bool(payload.get("config", {}).get("demo_live", False))
+    real_account_allowed = True
     supervisor_running = bool(services) and all(service.get("running") for service in services.values())
     traders_running = bool(trader_services) and all(service.get("running") for service in trader_services.values())
-    effective_live_order_enabled = demo_live and supervisor_running and traders_running
-    supervisor_mode = "real_live" if demo_live and real_account_allowed else "demo_live" if demo_live else "supervised_paper"
-    effective_order_mode = (
-        "real_mt5"
-        if effective_live_order_enabled and real_account_allowed
-        else "demo_mt5"
-        if effective_live_order_enabled
-        else "paper"
-    )
+    effective_live_order_enabled = live_execution and supervisor_running and traders_running
+    supervisor_mode = "real_live" if live_execution else "supervised_paper"
+    effective_order_mode = "real_mt5" if effective_live_order_enabled else "paper"
     return {
         "api_mode": "paper",
         "supervisor_mode": supervisor_mode,
         "effective_order_mode": effective_order_mode,
         "supervisor_running": supervisor_running,
-        "demo_live": demo_live,
+        "demo_live": live_execution,
+        "live_execution": live_execution,
         "real_account_allowed": real_account_allowed,
         "effective_live_order_enabled": effective_live_order_enabled,
         "trader_services": trader_services,

@@ -24,9 +24,6 @@ class RiskEngine:
         if signal.action == TradeAction.NO_TRADE:
             return RiskDecision(False, TradeAction.NO_TRADE, f"no trade signal: score={signal.score}")
 
-        if self.risk_config.require_demo_account and not account.is_demo:
-            return RiskDecision(False, TradeAction.NO_TRADE, "blocked: account is not demo")
-
         controls: list[str] = []
         risk_multiplier = 1.0
         stop_multiplier = 1.0

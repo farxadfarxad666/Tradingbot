@@ -352,7 +352,7 @@ def test_risk_check_uses_request_account_risk_state() -> None:
     assert "portfolio risk budget reached" in body["risk"]["reason"]
 
 
-def test_risk_check_uses_request_protection_and_demo_state(monkeypatch) -> None:
+def test_risk_check_uses_request_protection_and_account_type_is_not_a_gate(monkeypatch) -> None:
     monkeypatch.setattr(server, "_config", AppConfig())
 
     unprotected = client.post(
@@ -372,7 +372,7 @@ def test_risk_check_uses_request_protection_and_demo_state(monkeypatch) -> None:
     assert unprotected.status_code == 200
     assert unprotected.json()["risk"]["reason"] == "open position without SL/TP protection"
     assert non_demo.status_code == 200
-    assert non_demo.json()["risk"]["reason"] == "blocked: account is not demo"
+    assert non_demo.json()["risk"]["allowed"] is True
 
 
 def test_live_data_analysis_keeps_live_political_state(monkeypatch) -> None:
@@ -594,7 +594,7 @@ def test_data_monitor_status_endpoint_reads_status_file(monkeypatch) -> None:
     assert body["jobs"]["db_import"]["ok"] is True
 
 
-def test_status_endpoint_exposes_supervisor_demo_live(monkeypatch) -> None:
+def test_status_endpoint_exposes_supervisor_live_execution(monkeypatch) -> None:
     tmp_path = _workspace_tmp("status-demo-live")
     status_path = tmp_path / "supervisor_status.json"
     status_path.write_text(
@@ -620,14 +620,15 @@ def test_status_endpoint_exposes_supervisor_demo_live(monkeypatch) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["api_mode"] == "paper"
-    assert body["supervisor_mode"] == "demo_live"
-    assert body["effective_order_mode"] == "demo_mt5"
-    assert body["mode"] == "demo_mt5"
+    assert body["supervisor_mode"] == "real_live"
+    assert body["effective_order_mode"] == "real_mt5"
+    assert body["mode"] == "real_mt5"
     assert body["api_live_trading_enabled"] is False
     assert body["supervisor_demo_live"] is True
+    assert body["supervisor_live_execution"] is True
     assert body["effective_live_order_enabled"] is True
     assert body["live_orders_enabled"] is True
-    assert body["real_account_allowed"] is False
+    assert body["real_account_allowed"] is True
     assert set(body["trader_services"]) == {"trader_long", "trader_short"}
 
 

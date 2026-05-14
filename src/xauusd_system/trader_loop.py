@@ -27,7 +27,7 @@ class TraderLoopConfig:
     symbol: str = "GOLD"
     horizon: TradingHorizon = TradingHorizon.LONG
     interval_seconds: int = 300
-    demo_live: bool = False
+    demo_live: bool = False  # Compatibility name: this now means guarded live MT5 execution.
     enable_ai: bool = False
     manage_positions: bool = True
     track_outcomes: bool = True
@@ -121,7 +121,7 @@ class AutonomousTraderLoop:
         try:
             with PositionManager(
                 self.loop_config.symbol,
-                require_demo_account=self.app_config.risk.require_demo_account,
+                require_demo_account=False,
             ) as manager:
                 protect_results = manager.protect_missing_sl_tp(execute=self.loop_config.demo_live)
                 # Existing trades are not closed by portfolio risk or profit state here.
@@ -171,7 +171,7 @@ class AutonomousTraderLoop:
     def run_forever(self) -> None:
         print(
             f"trader_loop=started symbol={self.loop_config.symbol} horizon={self.loop_config.horizon.value} "
-            f"interval_seconds={self.loop_config.interval_seconds} demo_live={self.loop_config.demo_live}",
+            f"interval_seconds={self.loop_config.interval_seconds} live_execution={self.loop_config.demo_live}",
             flush=True,
         )
         while True:
@@ -246,8 +246,6 @@ class AutonomousTraderLoop:
 
     def _hard_risk_cap_guard(self, account: AccountState) -> ExecutionResult | None:
         risk = self.app_config.risk
-        if account.is_demo or risk.require_demo_account:
-            return None
         checks = [
             ("risk_per_trade_pct", risk.risk_per_trade_pct, 3.0),
             ("max_total_open_risk_pct", risk.max_total_open_risk_pct, 10.0),
@@ -350,11 +348,11 @@ class AutonomousTraderLoop:
             return ExecutionResult(
                 False,
                 None,
-                f"{self.loop_config.horizon.value} is research-only; approved demo-live horizons: "
+                f"{self.loop_config.horizon.value} is research-only; approved live horizons: "
                 f"{sorted(item.value for item in self.loop_config.approved_live_horizons)}",
             )
         if not self.app_config.risk.live_trading_enabled:
-            return ExecutionResult(False, None, "demo_live requested but live_trading_enabled is false")
+            return ExecutionResult(False, None, "live execution requested but live_trading_enabled is false")
         lock = _OrderSendLock(Path(self.loop_config.order_lock_path), self.loop_config.order_lock_stale_seconds)
         if not lock.acquire():
             message = "live order lock active: another trader loop is sending an order"
@@ -381,13 +379,14 @@ def _replace_execution(result, execution: ExecutionResult):
 
 def main() -> None:
     load_env_file()
-    parser = argparse.ArgumentParser(description="Autonomous demo-first trader loop for XAUUSD/GOLD.")
+    parser = argparse.ArgumentParser(description="Autonomous guarded live trader loop for XAUUSD/GOLD.")
     parser.add_argument("--symbol", default="GOLD")
     parser.add_argument("--horizon", choices=[item.value for item in TradingHorizon], default=TradingHorizon.LONG.value)
     parser.add_argument("--interval-seconds", type=int, default=300)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--enable-ai", action="store_true")
-    parser.add_argument("--demo-live", action="store_true", help="Send approved orders to demo MT5 if live_trading_enabled is true.")
+    parser.add_argument("--demo-live", action="store_true", help="Compatibility flag: send approved guarded live MT5 orders if live_trading_enabled is true.")
+    parser.add_argument("--live-execution", action="store_true", help="Send approved guarded live MT5 orders if live_trading_enabled is true.")
     parser.add_argument("--live-order-cooldown-seconds", type=int, default=300)
     parser.add_argument("--live-order-reentry-points", type=float, default=100.0)
     parser.add_argument("--breakeven-at-r", type=float, default=0.50)
@@ -411,7 +410,7 @@ def main() -> None:
     parser.add_argument("--no-track-outcomes", action="store_true")
     args = parser.parse_args()
     risk_config = AppConfig().risk
-    demo_live_enabled = _env_flag("DEMO_LIVE_TRADING")
+    demo_live_enabled = _env_flag("LIVE_TRADING") or _env_flag("DEMO_LIVE_TRADING")
     app_config = AppConfig(risk=replace(risk_config, live_trading_enabled=demo_live_enabled))
 
     loop = AutonomousTraderLoop(
@@ -420,7 +419,7 @@ def main() -> None:
             symbol=args.symbol,
             horizon=TradingHorizon(args.horizon),
             interval_seconds=args.interval_seconds,
-            demo_live=args.demo_live or demo_live_enabled,
+            demo_live=args.demo_live or args.live_execution or demo_live_enabled,
             enable_ai=args.enable_ai,
             manage_positions=not args.no_manage_positions,
             track_outcomes=not args.no_track_outcomes,

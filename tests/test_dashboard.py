@@ -46,7 +46,7 @@ def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
     assert risk["position_risk_budget_pcts"] == [4.0] * 10
     assert risk["next_position_risk_budget_pct"] == 4.0
     assert risk["micro_balance_mode"] is False
-    assert risk["require_demo_account"] is True
+    assert risk["require_demo_account"] is False
     assert risk["require_protected_positions"] is True
     assert risk["block_high_impact_news"] is True
     assert risk["block_high_political_risk"] is True
