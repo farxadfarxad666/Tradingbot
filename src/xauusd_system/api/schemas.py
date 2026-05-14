@@ -73,6 +73,10 @@ class RiskConfigPatchRequest(BaseModel):
     live_trading_enabled: bool | None = None
 
 
+class RiskModeRequest(BaseModel):
+    mode: Literal["safe", "normal", "aggressive"]
+
+
 class DataRefreshRequest(BaseModel):
     from_date: str = "2021-04-27"
     to_date: str = "2026-04-27"

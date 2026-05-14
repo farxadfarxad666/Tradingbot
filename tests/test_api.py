@@ -240,7 +240,7 @@ def test_api_cannot_enable_live_trading() -> None:
 def test_risk_config_endpoint_updates_live_runtime_risk(monkeypatch) -> None:
     saved = []
     monkeypatch.setattr(server, "_config", AppConfig())
-    monkeypatch.setattr(server, "save_runtime_app_config", lambda config: saved.append(config))
+    monkeypatch.setattr(server, "save_runtime_app_config", lambda config, **kwargs: saved.append((config, kwargs)))
 
     response = client.post(
         "/risk-config",
@@ -288,6 +288,37 @@ def test_risk_config_endpoint_updates_live_runtime_risk(monkeypatch) -> None:
     assert risk["require_protected_positions"] is True
     assert risk["require_demo_account"] is False
     assert saved
+    assert saved[0][1]["risk_mode"] == "custom"
+
+
+def test_risk_mode_endpoint_applies_named_profile(monkeypatch) -> None:
+    saved = []
+    alerts = []
+    monkeypatch.setattr(server, "_config", AppConfig())
+    monkeypatch.setattr(server, "save_runtime_app_config", lambda config, **kwargs: saved.append((config, kwargs)))
+    monkeypatch.setattr(server, "append_runtime_alert", lambda *args, **kwargs: alerts.append((args, kwargs)))
+
+    response = client.post("/risk-mode", json={"mode": "normal"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["risk_mode"] == "normal"
+    assert body["risk"]["risk_per_trade_pct"] == 1.0
+    assert body["risk"]["max_daily_loss_pct"] == 5.0
+    assert body["risk"]["min_signal_score"] == 90.0
+    assert saved[0][1]["risk_mode"] == "normal"
+    assert alerts
+
+
+def test_risk_modes_endpoint_lists_active_profile(monkeypatch) -> None:
+    monkeypatch.setattr(server, "_config", AppConfig())
+
+    response = client.get("/risk-modes")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["active"] == "custom"
+    assert {item["name"] for item in body["modes"]} == {"safe", "normal", "aggressive"}
 
 
 def test_runtime_risk_config_does_not_override_live_trading_flag(tmp_path) -> None:
@@ -456,6 +487,8 @@ def test_dashboard_ui_includes_risk_dashboard() -> None:
     assert "Live PnL / Risk / Next action" in response.text
     assert "Daily report" in response.text
     assert "Entry Conditions" in response.text
+    assert "Runtime Alerts" in response.text
+    assert "applyRiskMode" in response.text
     assert "renderRiskDashboard" in response.text
     assert "renderEntryConditions" in response.text
 

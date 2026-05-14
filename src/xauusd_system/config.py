@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,83 @@ class AppConfig:
 
 RUNTIME_RISK_CONFIG_PATH = Path("data/runtime/risk_config.json")
 RUNTIME_RISK_FIELDS = frozenset(RiskConfig.__dataclass_fields__) - {"live_trading_enabled"}
+RISK_MODE_FIELDS = RUNTIME_RISK_FIELDS - {"micro_balance_mode", "micro_balance_stop_distance"}
+
+
+RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
+    "safe": {
+        "label": "Safe",
+        "description": "Small real risk, demo-first default for proving the system.",
+        "risk": {
+            "risk_per_trade_pct": 0.5,
+            "position_risk_budget_pcts": (0.5,),
+            "max_total_open_risk_pct": 2.0,
+            "max_daily_loss_pct": 3.0,
+            "max_floating_loss_pct": 3.0,
+            "max_open_positions": 1,
+            "max_trades_per_day": 2,
+            "max_trades_per_month": 20,
+            "max_total_open_lot_size": 0.01,
+            "max_lot_size": 0.01,
+            "min_signal_score": 95.0,
+            "atr_stop_multiplier": 1.5,
+            "take_profit_r_multiple": 1.8,
+            "reduce_lot_on_high_political_risk": 0.5,
+            "block_high_impact_news": True,
+            "block_high_political_risk": True,
+            "require_protected_positions": True,
+            "require_demo_account": True,
+        },
+    },
+    "normal": {
+        "label": "Normal",
+        "description": "Controlled live-forward mode after stable demo evidence.",
+        "risk": {
+            "risk_per_trade_pct": 1.0,
+            "position_risk_budget_pcts": (1.0, 1.0, 0.5),
+            "max_total_open_risk_pct": 5.0,
+            "max_daily_loss_pct": 5.0,
+            "max_floating_loss_pct": 5.0,
+            "max_open_positions": 3,
+            "max_trades_per_day": 3,
+            "max_trades_per_month": 40,
+            "max_total_open_lot_size": 0.03,
+            "max_lot_size": 0.01,
+            "min_signal_score": 90.0,
+            "atr_stop_multiplier": 1.5,
+            "take_profit_r_multiple": 1.8,
+            "reduce_lot_on_high_political_risk": 0.75,
+            "block_high_impact_news": True,
+            "block_high_political_risk": True,
+            "require_protected_positions": True,
+            "require_demo_account": True,
+        },
+    },
+    "aggressive": {
+        "label": "Aggressive",
+        "description": "Still capped: higher frequency/size, but hard live safety remains active.",
+        "risk": {
+            "risk_per_trade_pct": 2.0,
+            "position_risk_budget_pcts": (2.0, 2.0, 1.5, 1.0, 1.0),
+            "max_total_open_risk_pct": 10.0,
+            "max_daily_loss_pct": 8.0,
+            "max_floating_loss_pct": 8.0,
+            "max_open_positions": 5,
+            "max_trades_per_day": 5,
+            "max_trades_per_month": 60,
+            "max_total_open_lot_size": 0.05,
+            "max_lot_size": 0.02,
+            "min_signal_score": 90.0,
+            "atr_stop_multiplier": 1.5,
+            "take_profit_r_multiple": 1.8,
+            "reduce_lot_on_high_political_risk": 0.75,
+            "block_high_impact_news": True,
+            "block_high_political_risk": True,
+            "require_protected_positions": True,
+            "require_demo_account": False,
+        },
+    },
+}
 
 
 def load_runtime_app_config(base: AppConfig | None = None, path: Path = RUNTIME_RISK_CONFIG_PATH) -> AppConfig:
@@ -134,10 +212,76 @@ def load_runtime_app_config(base: AppConfig | None = None, path: Path = RUNTIME_
         return config
 
 
-def save_runtime_app_config(config: AppConfig, path: Path = RUNTIME_RISK_CONFIG_PATH) -> None:
+def save_runtime_app_config(
+    config: AppConfig,
+    path: Path = RUNTIME_RISK_CONFIG_PATH,
+    *,
+    risk_mode: str | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     risk_payload = {key: value for key, value in asdict(config.risk).items() if key in RUNTIME_RISK_FIELDS}
-    path.write_text(json.dumps({"risk": risk_payload}, indent=2), encoding="utf-8")
+    payload: dict[str, Any] = {"risk": risk_payload}
+    if risk_mode is not None:
+        payload["risk_mode"] = risk_mode
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def load_runtime_risk_mode(
+    config: AppConfig | None = None,
+    path: Path = RUNTIME_RISK_CONFIG_PATH,
+) -> str:
+    saved_mode: str | None = None
+    if path.exists():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        if isinstance(payload, dict) and isinstance(payload.get("risk_mode"), str):
+            saved_mode = str(payload["risk_mode"])
+    current = config or load_runtime_app_config(path=path)
+    inferred = infer_risk_mode(current.risk)
+    if saved_mode in RISK_MODE_PROFILES and inferred == saved_mode:
+        return saved_mode
+    return inferred
+
+
+def risk_mode_catalog() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": name,
+            "label": str(profile["label"]),
+            "description": str(profile["description"]),
+            "risk": _jsonable_risk_patch(profile["risk"]),
+        }
+        for name, profile in RISK_MODE_PROFILES.items()
+    ]
+
+
+def apply_risk_mode(config: AppConfig, mode: str) -> AppConfig:
+    if mode not in RISK_MODE_PROFILES:
+        raise ValueError(f"unknown risk mode: {mode}")
+    patch = dict(RISK_MODE_PROFILES[mode]["risk"])
+    return replace(config, risk=replace(config.risk, **patch))
+
+
+def infer_risk_mode(risk: RiskConfig) -> str:
+    for name, profile in RISK_MODE_PROFILES.items():
+        patch = profile["risk"]
+        if all(_risk_value_equal(getattr(risk, key), value) for key, value in patch.items() if key in RISK_MODE_FIELDS):
+            return name
+    return "custom"
+
+
+def _risk_value_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, tuple) or isinstance(right, tuple):
+        return tuple(left) == tuple(right)
+    if isinstance(left, float) or isinstance(right, float):
+        return abs(float(left) - float(right)) < 0.000001
+    return left == right
+
+
+def _jsonable_risk_patch(patch: dict[str, Any]) -> dict[str, Any]:
+    return {key: list(value) if isinstance(value, tuple) else value for key, value in patch.items()}
 
 
 HORIZON_PROFILES: dict[str, HorizonConfig] = {

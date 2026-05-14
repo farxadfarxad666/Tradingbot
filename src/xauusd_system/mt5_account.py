@@ -137,7 +137,5 @@ def _is_bot_deal(deal: Any) -> bool:
 
 def _has_bot_identity(item: Any) -> bool:
     magic = int(getattr(item, "magic", 0) or 0)
-    if magic == BOT_MAGIC:
-        return True
     comment = str(getattr(item, "comment", "") or "").lower()
-    return BOT_COMMENT_MARKER in comment
+    return magic == BOT_MAGIC and BOT_COMMENT_MARKER in comment

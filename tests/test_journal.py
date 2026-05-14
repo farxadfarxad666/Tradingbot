@@ -277,12 +277,30 @@ def test_trade_journal_analytics_groups_blocks_outcomes_spread_horizon_and_score
 
 def test_trade_journal_records_mt5_deal_events(tmp_path) -> None:
     journal = TradeJournal(tmp_path / "journal.sqlite3")
+    now = datetime.now(timezone.utc)
+    journal.record_deal_event(
+        source="test",
+        ticket="deal-entry",
+        order_id="order-entry",
+        position_id="pos-1",
+        deal_time=now,
+        symbol="GOLD",
+        action="BUY",
+        entry="IN",
+        volume=0.01,
+        price=2295.0,
+        profit=0.0,
+        commission=0.0,
+        swap=0.0,
+        magic=260427,
+        comment="xauusd-system",
+    )
     event_id = journal.record_deal_event(
         source="test",
         ticket="deal-1",
         order_id="order-1",
         position_id="pos-1",
-        deal_time=datetime.now(timezone.utc),
+        deal_time=now + timedelta(minutes=5),
         symbol="GOLD",
         action="SELL",
         entry="OUT",
@@ -298,7 +316,7 @@ def test_trade_journal_records_mt5_deal_events(tmp_path) -> None:
     analytics = journal.deal_analytics()
 
     assert event_id >= 1
-    assert analytics["total"] == 1
+    assert analytics["total"] == 2
     assert analytics["net_pnl"] == 3.5
     assert analytics["wins"] == 1
     assert analytics["items"][0]["ticket"] == "deal-1"
@@ -368,6 +386,114 @@ def test_deal_analytics_defaults_to_bot_only_and_keeps_sl_exit_by_position(tmp_p
     assert bot["net_pnl"] == -5.0
     assert all_deals["total"] == 3
     assert all_deals["net_pnl"] == -25.0
+
+
+def test_deal_analytics_requires_strict_bot_entry_identity(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    now = datetime.now(timezone.utc)
+    journal.record_deal_event(
+        source="test",
+        ticket="same-magic-manual-entry",
+        order_id="order-manual-magic",
+        position_id="pos-manual-magic",
+        deal_time=now,
+        symbol="GOLD",
+        action="BUY",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        magic=260427,
+        comment="manual same magic",
+    )
+    journal.record_deal_event(
+        source="test",
+        ticket="comment-only-entry",
+        order_id="order-comment-only",
+        position_id="pos-comment-only",
+        deal_time=now,
+        symbol="GOLD",
+        action="BUY",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        magic=0,
+        comment="xauusd copied",
+    )
+    journal.record_deal_event(
+        source="test",
+        ticket="strict-entry",
+        order_id="order-strict",
+        position_id="pos-strict",
+        deal_time=now,
+        symbol="GOLD",
+        action="BUY",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        magic=260427,
+        comment="xauusd-system",
+    )
+
+    analytics = journal.deal_analytics()
+
+    assert analytics["total"] == 1
+    assert analytics["items"][0]["ticket"] == "strict-entry"
+
+
+def test_broker_reconciliation_separates_matched_and_orphan_bot_entries(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    base = TradingEngine(AppConfig()).evaluate_once(snapshot, AccountState(balance=10_000.0, equity=10_000.0))
+    accepted = replace(
+        base,
+        signal=replace(base.signal, action=TradeAction.BUY, score=90.0),
+        risk=RiskDecision(
+            allowed=True,
+            action=TradeAction.BUY,
+            reason="risk checks passed",
+            lot_size=0.01,
+            stop_loss=snapshot.tick.ask - 5.0,
+            take_profit=snapshot.tick.ask + 5.0,
+            risk_amount=5.0,
+        ),
+        execution=ExecutionResult(True, "order-linked", "order accepted"),
+    )
+    journal.record_decision(snapshot, accepted, "test")
+    now = datetime.now(timezone.utc)
+    for ticket, order_id, position_id, profit in (
+        ("linked-entry", "order-linked", "pos-linked", 0.0),
+        ("linked-exit", "exit-linked", "pos-linked", 12.0),
+        ("orphan-entry", "order-orphan", "pos-orphan", 0.0),
+        ("orphan-exit", "exit-orphan", "pos-orphan", -20.0),
+    ):
+        journal.record_deal_event(
+            source="test",
+            ticket=ticket,
+            order_id=order_id,
+            position_id=position_id,
+            deal_time=now,
+            symbol="GOLD",
+            action="BUY" if "entry" in ticket else "SELL",
+            entry="IN" if "entry" in ticket else "OUT",
+            volume=0.01,
+            price=2300.0,
+            profit=profit,
+            magic=260427 if "entry" in ticket else 0,
+            comment="xauusd-system" if "entry" in ticket else "[tp/sl]",
+        )
+
+    report = journal.broker_reconciliation()
+
+    assert report["accepted_decisions"] == 1
+    assert report["strict_bot_entries"] == 2
+    assert report["matched_decision_positions"] == 1
+    assert report["orphan_entry_count"] == 1
+    assert report["matched_decision_pnl"] == 12.0
+    assert report["orphan_pnl"] == -20.0
+    assert report["net_pnl"] == -8.0
 
 
 def test_daily_report_keeps_bot_exit_when_entry_was_previous_day(tmp_path) -> None:

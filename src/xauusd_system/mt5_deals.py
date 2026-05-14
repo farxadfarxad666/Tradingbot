@@ -172,24 +172,31 @@ def _bot_position_ids(deals: list[Any]) -> set[str]:
         position_id = getattr(deal, "position_id", None)
         if position_id in {None, ""}:
             continue
-        if _has_bot_identity(deal):
+        if _is_entry_deal(deal) and _has_bot_entry_identity(deal):
             ids.add(str(position_id))
     return ids
 
 
 def _is_bot_deal(deal: Any, bot_position_ids: set[str]) -> bool:
-    if _has_bot_identity(deal):
+    if _is_entry_deal(deal):
+        return _has_bot_entry_identity(deal)
+    if _has_bot_entry_identity(deal):
         return True
     position_id = getattr(deal, "position_id", None)
     return position_id not in {None, ""} and str(position_id) in bot_position_ids
 
 
-def _has_bot_identity(deal: Any) -> bool:
+def _is_entry_deal(deal: Any) -> bool:
+    try:
+        return int(getattr(deal, "entry", -1)) in {0, 2}
+    except (TypeError, ValueError):
+        return False
+
+
+def _has_bot_entry_identity(deal: Any) -> bool:
     try:
         magic = int(getattr(deal, "magic", 0) or 0)
     except (TypeError, ValueError):
         magic = 0
-    if magic == BOT_MAGIC:
-        return True
     comment = str(getattr(deal, "comment", "") or "").lower()
-    return BOT_COMMENT_MARKER in comment
+    return magic == BOT_MAGIC and BOT_COMMENT_MARKER in comment
