@@ -55,7 +55,7 @@ Edit `.env`:
 MT5_PATH=C:\Path\To\terminal64.exe
 OPENAI_API_KEY=your_key_if_ai_is_enabled
 OPENAI_MODEL=gpt-5.4-mini
-DEMO_LIVE_TRADING=true
+LIVE_TRADING=true
 ```
 
 Check MT5 and tests:
@@ -69,7 +69,7 @@ $env:PYTHONPATH="src"
 ## Start trading supervisor
 
 ```powershell
-.\deploy\windows\start_supervisor.ps1 -ProjectDir "C:\Trading\xauusd-trading-system" -DemoLive -EnableAi
+.\deploy\windows\start_supervisor.ps1 -ProjectDir "C:\Trading\xauusd-trading-system" -LiveExecution -EnableAi
 ```
 
 To rewrite the server runtime risk policy without changing code:
@@ -96,7 +96,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/supervisor/status"
 Register a startup task:
 
 ```powershell
-.\deploy\windows\register_startup_task.ps1 -ProjectDir "C:\Trading\xauusd-trading-system" -DemoLive -EnableAi
+.\deploy\windows\register_startup_task.ps1 -ProjectDir "C:\Trading\xauusd-trading-system" -LiveExecution -EnableAi
 ```
 
 After reboot, log into the Windows session, confirm MT5 is open and AutoTrading is on, then check:
@@ -108,7 +108,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/status"
 Expected:
 
 ```text
-effective_order_mode = demo_mt5
+effective_order_mode = real_mt5
 effective_live_order_enabled = True
 trader_long/trader_short running = True
 ```

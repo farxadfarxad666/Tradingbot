@@ -5,6 +5,7 @@ param(
     [int]$TraderIntervalSeconds = 60,
     [int]$MonitorTickSeconds = 30,
     [switch]$DemoLive,
+    [switch]$LiveExecution,
     [switch]$EnableAi
 )
 
@@ -34,8 +35,8 @@ $argsList = @(
     "--basket-lock-profit-r", "0.05"
 )
 
-if ($DemoLive) {
-    $argsList += "--demo-live"
+if ($DemoLive -or $LiveExecution) {
+    $argsList += "--live-execution"
 }
 if ($EnableAi) {
     $argsList += "--enable-ai"

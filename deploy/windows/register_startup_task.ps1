@@ -2,6 +2,7 @@ param(
     [string]$ProjectDir = "C:\Trading\xauusd-trading-system",
     [string]$TaskName = "XAUUSD Trading Supervisor",
     [switch]$DemoLive,
+    [switch]$LiveExecution,
     [switch]$EnableAi
 )
 
@@ -15,8 +16,8 @@ $arguments = @(
     "-ProjectDir", "`"$ProjectDir`""
 )
 
-if ($DemoLive) {
-    $arguments += "-DemoLive"
+if ($DemoLive -or $LiveExecution) {
+    $arguments += "-LiveExecution"
 }
 if ($EnableAi) {
     $arguments += "-EnableAi"

@@ -12,7 +12,7 @@ from xauusd_system.journal import TradeJournal
 
 def main() -> None:
     load_env_file()
-    parser = argparse.ArgumentParser(description="Place a guarded demo-only MT5 test order.")
+    parser = argparse.ArgumentParser(description="Place a guarded MT5 test order.")
     parser.add_argument("--symbol", default="GOLD")
     parser.add_argument("--action", choices=["BUY", "SELL"], required=True)
     parser.add_argument("--volume", type=float, default=0.01)
@@ -29,8 +29,6 @@ def main() -> None:
         account = mt5.account_info()
         if account is None:
             raise RuntimeError("No MT5 account is connected.")
-        if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
-            raise RuntimeError(f"Blocked: account is not demo. trade_mode={account.trade_mode}")
 
         if not mt5.symbol_select(args.symbol, True):
             raise RuntimeError(f"symbol_select failed: {args.symbol}")
