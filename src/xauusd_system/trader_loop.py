@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from pathlib import Path
 
 from xauusd_system.config import AppConfig, load_runtime_app_config
 from xauusd_system.ai.context import build_ai_memory_context
@@ -17,6 +19,7 @@ from xauusd_system.mt5_account import MT5AccountReader
 from xauusd_system.mt5_connector import MT5Connector
 from xauusd_system.outcome_tracker import OutcomeTracker
 from xauusd_system.position_manager import PositionManager
+from xauusd_system.runtime_alerts import append_runtime_alert
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,14 @@ class TraderLoopConfig:
     basket_breakeven_at_r: float = 0.20
     basket_lock_at_r: float = 0.50
     basket_lock_profit_r: float = 0.05
+    live_min_signal_score: float = 90.0
+    min_live_quality_sample: int = 30
+    min_live_quality_winrate_pct: float = 45.0
+    min_live_quality_avg_pnl: float = 0.0
+    monitor_status_path: str = "data/runtime/data_monitor_status.json"
+    monitor_stale_seconds: int = 180
+    order_lock_path: str = "data/runtime/order_send.lock"
+    order_lock_stale_seconds: int = 30
     approved_live_horizons: set[TradingHorizon] = field(default_factory=lambda: {TradingHorizon.LONG, TradingHorizon.SHORT})
 
 
@@ -91,7 +102,11 @@ class AutonomousTraderLoop:
         execution = result.execution
         if self.loop_config.demo_live and result.trade_request is not None:
             current_price = snapshot.tick.ask if result.signal.action.value == "BUY" else snapshot.tick.bid
-            execution = self._live_guard(result.signal.action.value, current_price) or self._send_demo_order(result.trade_request)
+            execution = (
+                self._live_safety_guard(result, account)
+                or self._live_guard(result.signal.action.value, current_price)
+                or self._send_demo_order(result.trade_request)
+            )
             result = _replace_execution(result, execution)
         decision_id = self.journal.record_decision(snapshot, result, source="autonomous-trader-loop")
         print(
@@ -207,6 +222,120 @@ class AutonomousTraderLoop:
             return None
         return None
 
+    def _live_safety_guard(self, result, account: AccountState) -> ExecutionResult | None:
+        hard_cap = self._hard_risk_cap_guard(account)
+        if hard_cap is not None:
+            return hard_cap
+        stale = self._monitor_fresh_guard()
+        if stale is not None:
+            return stale
+        score = abs(float(result.signal.score or 0.0))
+        if score < self.loop_config.live_min_signal_score:
+            return self._blocked_live_order(
+                "live_min_score",
+                (
+                    "live safety guard: score below live minimum "
+                    f"score={score:.2f} min={self.loop_config.live_min_signal_score:.2f}"
+                ),
+                score=score,
+            )
+        quality = self._live_quality_guard()
+        if quality is not None:
+            return quality
+        return None
+
+    def _hard_risk_cap_guard(self, account: AccountState) -> ExecutionResult | None:
+        risk = self.app_config.risk
+        if account.is_demo or risk.require_demo_account:
+            return None
+        checks = [
+            ("risk_per_trade_pct", risk.risk_per_trade_pct, 3.0),
+            ("max_total_open_risk_pct", risk.max_total_open_risk_pct, 10.0),
+            ("max_daily_loss_pct", risk.max_daily_loss_pct, 10.0),
+            ("max_floating_loss_pct", risk.max_floating_loss_pct, 10.0),
+            ("max_lot_size", risk.max_lot_size, 0.05),
+            ("max_total_open_lot_size", risk.max_total_open_lot_size, 0.10),
+        ]
+        for name, value, limit in checks:
+            if float(value) > float(limit):
+                return self._blocked_live_order(
+                    "hard_risk_cap",
+                    f"live safety guard: {name}={value} exceeds hard real-live cap {limit}",
+                    field=name,
+                    value=value,
+                    limit=limit,
+                )
+        return None
+
+    def _monitor_fresh_guard(self) -> ExecutionResult | None:
+        path = Path(self.loop_config.monitor_status_path)
+        if not path.exists():
+            return self._blocked_live_order("monitor_stale", f"live safety guard: monitor status missing {path}")
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return self._blocked_live_order("monitor_stale", f"live safety guard: monitor status unreadable: {exc}")
+        updated_at = _parse_utc(payload.get("updated_at"))
+        if updated_at is None:
+            return self._blocked_live_order("monitor_stale", "live safety guard: monitor status has no updated_at")
+        age_seconds = (datetime.now(timezone.utc) - updated_at).total_seconds()
+        if age_seconds > self.loop_config.monitor_stale_seconds:
+            return self._blocked_live_order(
+                "monitor_stale",
+                (
+                    "live safety guard: monitor status stale "
+                    f"age={int(age_seconds)}s limit={self.loop_config.monitor_stale_seconds}s"
+                ),
+                age_seconds=age_seconds,
+            )
+        jobs = payload.get("jobs")
+        if isinstance(jobs, dict):
+            failed = [name for name, job in jobs.items() if isinstance(job, dict) and job.get("ok") is False]
+            if failed:
+                return self._blocked_live_order(
+                    "monitor_job_failed",
+                    f"live safety guard: monitor jobs failed: {', '.join(sorted(failed))}",
+                    failed_jobs=sorted(failed),
+                )
+        return None
+
+    def _live_quality_guard(self) -> ExecutionResult | None:
+        quality = self.journal.broker_reconciliation()
+        if not isinstance(quality, dict):
+            return None
+        orphan_entries = int(quality.get("orphan_entry_count") or 0)
+        if orphan_entries > 0:
+            return self._blocked_live_order(
+                "broker_reconciliation_orphans",
+                (
+                    "broker reconciliation blocked live order: "
+                    f"{orphan_entries} strict bot entries have no journal decision"
+                ),
+                orphan_entry_count=orphan_entries,
+                orphan_pnl=quality.get("orphan_pnl"),
+            )
+        closed_positions = int(quality.get("closed_positions") or 0)
+        if closed_positions < self.loop_config.min_live_quality_sample:
+            return None
+        winrate = float(quality.get("winrate_closed_pct") or 0.0)
+        avg_pnl = float(quality.get("avg_closed_pnl") or 0.0)
+        if winrate < self.loop_config.min_live_quality_winrate_pct or avg_pnl < self.loop_config.min_live_quality_avg_pnl:
+            return self._blocked_live_order(
+                "broker_live_quality_gate",
+                (
+                    "broker live quality gate blocked order: "
+                    f"closed_positions={closed_positions} winrate={winrate:.2f}% avg_pnl={avg_pnl:.2f}"
+                ),
+                closed_positions=closed_positions,
+                winrate_pct=winrate,
+                avg_closed_pnl=avg_pnl,
+            )
+        return None
+
+    def _blocked_live_order(self, category: str, message: str, **details) -> ExecutionResult:
+        append_runtime_alert(category, message, severity="warning", symbol=self.loop_config.symbol, **details)
+        return ExecutionResult(False, None, message)
+
     def _reentry_price_moved(self, decision: dict[str, object], current_price: float | None) -> bool:
         if current_price is None:
             return False
@@ -226,14 +355,22 @@ class AutonomousTraderLoop:
             )
         if not self.app_config.risk.live_trading_enabled:
             return ExecutionResult(False, None, "demo_live requested but live_trading_enabled is false")
+        lock = _OrderSendLock(Path(self.loop_config.order_lock_path), self.loop_config.order_lock_stale_seconds)
+        if not lock.acquire():
+            message = "live order lock active: another trader loop is sending an order"
+            append_runtime_alert("order_lock_active", message, severity="warning", symbol=self.loop_config.symbol)
+            return ExecutionResult(False, None, message)
         connector = MT5Connector(self.app_config.symbol.symbol_candidates)
         try:
             connector.connect()
             return connector.send_order(trade_request)
         except Exception as exc:
-            return ExecutionResult(False, None, f"mt5 execution exception: {type(exc).__name__}: {exc}")
+            message = f"mt5 execution exception: {type(exc).__name__}: {exc}"
+            append_runtime_alert("mt5_execution_exception", message, severity="error", symbol=self.loop_config.symbol)
+            return ExecutionResult(False, None, message)
         finally:
             connector.shutdown()
+            lock.release()
 
 
 def _replace_execution(result, execution: ExecutionResult):
@@ -264,6 +401,12 @@ def main() -> None:
     parser.add_argument("--basket-breakeven-at-r", type=float, default=0.20)
     parser.add_argument("--basket-lock-at-r", type=float, default=0.50)
     parser.add_argument("--basket-lock-profit-r", type=float, default=0.05)
+    parser.add_argument("--live-min-signal-score", type=float, default=90.0)
+    parser.add_argument("--min-live-quality-sample", type=int, default=30)
+    parser.add_argument("--min-live-quality-winrate-pct", type=float, default=45.0)
+    parser.add_argument("--min-live-quality-avg-pnl", type=float, default=0.0)
+    parser.add_argument("--monitor-stale-seconds", type=int, default=180)
+    parser.add_argument("--order-lock-stale-seconds", type=int, default=30)
     parser.add_argument("--no-manage-positions", action="store_true")
     parser.add_argument("--no-track-outcomes", action="store_true")
     args = parser.parse_args()
@@ -294,6 +437,12 @@ def main() -> None:
             basket_breakeven_at_r=args.basket_breakeven_at_r,
             basket_lock_at_r=args.basket_lock_at_r,
             basket_lock_profit_r=args.basket_lock_profit_r,
+            live_min_signal_score=args.live_min_signal_score,
+            min_live_quality_sample=args.min_live_quality_sample,
+            min_live_quality_winrate_pct=args.min_live_quality_winrate_pct,
+            min_live_quality_avg_pnl=args.min_live_quality_avg_pnl,
+            monitor_stale_seconds=args.monitor_stale_seconds,
+            order_lock_stale_seconds=args.order_lock_stale_seconds,
         )
     )
     if args.once:
@@ -304,6 +453,63 @@ def main() -> None:
 
 def _env_flag(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_utc(value: object) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+class _OrderSendLock:
+    def __init__(self, path: Path, stale_seconds: int) -> None:
+        self.path = path
+        self.stale_seconds = stale_seconds
+        self.acquired = False
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"pid": os.getpid(), "created_at": datetime.now(timezone.utc).isoformat()}
+        while True:
+            try:
+                descriptor = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if self._is_stale():
+                    try:
+                        self.path.unlink()
+                    except OSError:
+                        return False
+                    continue
+                return False
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, indent=2))
+            self.acquired = True
+            return True
+
+    def release(self) -> None:
+        if not self.acquired:
+            return
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.acquired = False
+
+    def _is_stale(self) -> bool:
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        created_at = _parse_utc(payload.get("created_at") if isinstance(payload, dict) else None)
+        if created_at is None:
+            return False
+        return (datetime.now(timezone.utc) - created_at).total_seconds() > self.stale_seconds
 
 
 if __name__ == "__main__":

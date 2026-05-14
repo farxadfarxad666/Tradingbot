@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
-from xauusd_system.config import AppConfig
+from xauusd_system.config import AppConfig, apply_risk_mode, infer_risk_mode
 from xauusd_system.core.aggregator import SignalAggregator
 from xauusd_system.core.engine import TradingEngine
 from xauusd_system.core.risk import RiskEngine
@@ -73,6 +73,26 @@ def test_horizon_risk_uses_dashboard_runtime_controls() -> None:
         assert risk.min_signal_score == 55.0
         assert risk.atr_stop_multiplier == 1.7
         assert risk.take_profit_r_multiple == 2.1
+
+
+def test_risk_modes_apply_capped_profiles() -> None:
+    safe = apply_risk_mode(AppConfig(), "safe")
+    normal = apply_risk_mode(AppConfig(), "normal")
+    aggressive = apply_risk_mode(AppConfig(), "aggressive")
+
+    assert infer_risk_mode(safe.risk) == "safe"
+    assert safe.risk.max_daily_loss_pct == 3.0
+    assert safe.risk.min_signal_score == 95.0
+    assert safe.risk.require_demo_account is True
+
+    assert infer_risk_mode(normal.risk) == "normal"
+    assert normal.risk.risk_per_trade_pct == 1.0
+    assert normal.risk.max_total_open_risk_pct == 5.0
+
+    assert infer_risk_mode(aggressive.risk) == "aggressive"
+    assert aggressive.risk.risk_per_trade_pct == 2.0
+    assert aggressive.risk.max_daily_loss_pct == 8.0
+    assert aggressive.risk.require_demo_account is False
 
 
 def test_gold_regime_agent_classifies_clean_bull_trend() -> None:

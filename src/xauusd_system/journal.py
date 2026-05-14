@@ -449,6 +449,7 @@ class TradeJournal:
             "recent_blocked": blocked[:100],
             "recent_accepted": accepted[:100],
             "deal_analytics": self.deal_analytics(limit=100),
+            "broker_reconciliation": self.broker_reconciliation(),
         }
 
     def signal_quality_report(self, limit: int = 2000) -> dict[str, object]:
@@ -515,6 +516,91 @@ class TradeJournal:
             "avg_win": _avg(wins),
             "avg_loss": _avg(losses),
             "items": items,
+        }
+
+    def broker_reconciliation(self) -> dict[str, object]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            deal_rows = connection.execute(
+                """
+                SELECT id, ticket, synced_at, source, order_id, position_id, deal_time,
+                       symbol, action, entry, volume, price, profit, commission,
+                       swap, magic, comment
+                FROM deal_events
+                ORDER BY deal_time ASC, id ASC
+                """
+            ).fetchall()
+            accepted_rows = connection.execute(
+                """
+                SELECT id, created_at, source, symbol, action, score, execution_order_id
+                FROM decisions
+                WHERE execution_accepted = 1
+                  AND action != 'NO_TRADE'
+                  AND execution_order_id IS NOT NULL
+                """
+            ).fetchall()
+
+        deals = [dict(row) for row in deal_rows]
+        accepted = [dict(row) for row in accepted_rows]
+        accepted_order_ids = {str(row["execution_order_id"]) for row in accepted if row.get("execution_order_id")}
+        bot_entries = [
+            row
+            for row in deals
+            if _is_entry_row(row) and _has_strict_bot_identity(row) and row.get("position_id")
+        ]
+        bot_position_ids = {str(row["position_id"]) for row in bot_entries}
+        deals_by_position: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for row in deals:
+            position_id = row.get("position_id")
+            if position_id and str(position_id) in bot_position_ids:
+                deals_by_position[str(position_id)].append(row)
+
+        positions: list[dict[str, object]] = []
+        for entry in bot_entries:
+            position_id = str(entry["position_id"])
+            position_deals = deals_by_position.get(position_id, [])
+            pnl = sum(_deal_cashflow(row) for row in position_deals)
+            closed = any(not _is_entry_row(row) for row in position_deals)
+            linked = bool(entry.get("order_id") and str(entry["order_id"]) in accepted_order_ids)
+            positions.append(
+                {
+                    "position_id": position_id,
+                    "order_id": entry.get("order_id"),
+                    "opened_at": entry.get("deal_time"),
+                    "linked_decision": linked,
+                    "closed": closed,
+                    "pnl": round(pnl, 2),
+                }
+            )
+
+        closed_positions = [row for row in positions if row["closed"]]
+        linked_positions = [row for row in positions if row["linked_decision"]]
+        orphan_positions = [row for row in positions if not row["linked_decision"]]
+        unmatched_decision_count = sum(
+            1
+            for row in accepted
+            if row.get("execution_order_id")
+            and str(row["execution_order_id"]) not in {str(entry.get("order_id")) for entry in bot_entries if entry.get("order_id")}
+        )
+        wins = [row for row in closed_positions if float(row["pnl"]) > 0.0]
+        losses = [row for row in closed_positions if float(row["pnl"]) < 0.0]
+        return {
+            "accepted_decisions": len(accepted),
+            "strict_bot_entries": len(bot_entries),
+            "strict_bot_positions": len(positions),
+            "closed_positions": len(closed_positions),
+            "open_positions_by_history": len(positions) - len(closed_positions),
+            "matched_decision_positions": len(linked_positions),
+            "orphan_entry_count": len(orphan_positions),
+            "unmatched_accepted_decisions": unmatched_decision_count,
+            "net_pnl": round(sum(float(row["pnl"]) for row in positions), 2),
+            "matched_decision_pnl": round(sum(float(row["pnl"]) for row in linked_positions), 2),
+            "orphan_pnl": round(sum(float(row["pnl"]) for row in orphan_positions), 2),
+            "wins_closed": len(wins),
+            "losses_closed": len(losses),
+            "winrate_closed_pct": round(len(wins) / len(closed_positions) * 100.0, 2) if closed_positions else None,
+            "avg_closed_pnl": _avg([float(row["pnl"]) for row in closed_positions]),
+            "recent_orphan_entries": orphan_positions[-10:],
         }
 
     def _analytics_decision(self, row: dict[str, object]) -> dict[str, object]:
@@ -626,7 +712,7 @@ class TradeJournal:
             ).fetchall()
             all_deal_rows = connection.execute(
                 """
-                SELECT position_id, magic, comment
+                SELECT position_id, entry, magic, comment
                 FROM deal_events
                 """
             ).fetchall()
@@ -904,27 +990,39 @@ def _bot_position_ids(rows: list[dict[str, object]]) -> set[str]:
         position_id = row.get("position_id")
         if not position_id:
             continue
-        if _has_bot_deal_identity(row):
+        if _is_entry_row(row) and _has_strict_bot_identity(row):
             ids.add(str(position_id))
     return ids
 
 
 def _is_bot_deal_row(row: dict[str, object], bot_position_ids: set[str]) -> bool:
-    if _has_bot_deal_identity(row):
+    if _is_entry_row(row):
+        return _has_strict_bot_identity(row)
+    if _has_strict_bot_identity(row):
         return True
     position_id = row.get("position_id")
     return bool(position_id) and str(position_id) in bot_position_ids
 
 
-def _has_bot_deal_identity(row: dict[str, object]) -> bool:
+def _is_entry_row(row: dict[str, object]) -> bool:
+    return str(row.get("entry") or "").upper() == "IN"
+
+
+def _has_strict_bot_identity(row: dict[str, object]) -> bool:
     try:
         magic = int(row.get("magic") or 0)
     except (TypeError, ValueError):
         magic = 0
-    if magic == BOT_MAGIC:
-        return True
     comment = str(row.get("comment") or "").lower()
-    return BOT_COMMENT_MARKER in comment
+    return magic == BOT_MAGIC and BOT_COMMENT_MARKER in comment
+
+
+def _deal_cashflow(row: dict[str, object]) -> float:
+    return (
+        float(row.get("profit") or 0.0)
+        + float(row.get("commission") or 0.0)
+        + float(row.get("swap") or 0.0)
+    )
 
 
 def _payload_dict(value: object) -> dict[str, Any]:

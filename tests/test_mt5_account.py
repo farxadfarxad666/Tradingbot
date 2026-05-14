@@ -36,8 +36,10 @@ def test_no_stop_position_is_treated_as_manual_not_bot_managed() -> None:
 
 
 def test_bot_managed_position_requires_bot_identity_and_stop_loss() -> None:
-    bot_position = SimpleNamespace(magic=BOT_MAGIC, comment="", sl=105.0)
+    bot_position = SimpleNamespace(magic=BOT_MAGIC, comment="xauusd-system", sl=105.0)
+    same_magic_manual = SimpleNamespace(magic=BOT_MAGIC, comment="manual same magic", sl=105.0)
     manual_position = SimpleNamespace(magic=0, comment="manual", sl=105.0)
 
     assert _is_bot_managed_position(bot_position)
+    assert not _is_bot_managed_position(same_magic_manual)
     assert not _is_bot_managed_position(manual_position)

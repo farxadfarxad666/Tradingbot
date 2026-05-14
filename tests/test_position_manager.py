@@ -415,7 +415,9 @@ def test_position_without_stop_loss_is_not_bot_managed_even_with_bot_magic() -> 
     assert not position.managed_by_bot
 
 
-def test_position_with_stop_loss_and_bot_magic_is_bot_managed() -> None:
-    position = _position(magic=BOT_MAGIC, comment="", sl=4635.0, tp=4590.0)
+def test_position_with_stop_loss_magic_and_xauusd_comment_is_bot_managed() -> None:
+    position = _position(magic=BOT_MAGIC, comment="xauusd-system", sl=4635.0, tp=4590.0)
+    same_magic_manual = _position(magic=BOT_MAGIC, comment="manual same magic", sl=4635.0, tp=4590.0)
 
     assert position.managed_by_bot
+    assert not same_magic_manual.managed_by_bot

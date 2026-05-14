@@ -64,3 +64,25 @@ def test_mt5_deal_sync_imports_only_bot_position_deals_by_default(tmp_path) -> N
     assert analytics["total"] == 2
     assert analytics["net_pnl"] == -4.0
 
+
+def test_mt5_deal_sync_requires_magic_and_xauusd_comment_for_entries(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    syncer = MT5DealSync(journal=journal)
+    syncer.mt5 = _FakeMT5(
+        [
+            _deal(ticket=1, order=10, position_id=100, type=1, entry=0, magic=260427, comment="manual same magic"),
+            _deal(ticket=2, order=11, position_id=100, type=0, entry=1, profit=10.0, comment="[tp 2290.00]"),
+            _deal(ticket=3, order=20, position_id=200, type=1, entry=0, magic=0, comment="xauusd copied comment"),
+            _deal(ticket=4, order=21, position_id=200, type=0, entry=1, profit=8.0, comment="[tp 2290.00]"),
+            _deal(ticket=5, order=30, position_id=300, type=1, entry=0, magic=260427, comment="xauusd-system"),
+            _deal(ticket=6, order=31, position_id=300, type=0, entry=1, profit=3.0, comment="[tp 2290.00]"),
+        ]
+    )
+
+    result = syncer.sync()
+    analytics = journal.deal_analytics()
+
+    assert result.imported == 2
+    assert result.skipped == 4
+    assert analytics["total"] == 2
+    assert analytics["net_pnl"] == 3.0

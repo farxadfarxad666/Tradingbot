@@ -6,7 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from xauusd_system.config import AppConfig, HORIZON_PROFILES, load_runtime_app_config
+from xauusd_system.config import (
+    AppConfig,
+    HORIZON_PROFILES,
+    load_runtime_app_config,
+    load_runtime_risk_mode,
+    risk_mode_catalog,
+)
 from xauusd_system.core.risk import dynamic_spread_limit_points
 from xauusd_system.data.economic_calendar import EconomicCalendar
 from xauusd_system.data.live_source import LiveDataSource
@@ -15,6 +21,7 @@ from xauusd_system.journal import TradeJournal
 from xauusd_system.models import AccountState
 from xauusd_system.mt5_account import MT5AccountReader, _open_risk_amount
 from xauusd_system.position_manager import PositionManager
+from xauusd_system.runtime_alerts import latest_runtime_alerts
 
 
 def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dict[str, Any]:
@@ -38,6 +45,10 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
     )
     return {
         "symbol": snapshot.symbol,
+        "risk_mode": {
+            "active": load_runtime_risk_mode(config),
+            "modes": risk_mode_catalog(),
+        },
         "price": {
             "bid": snapshot.tick.bid,
             "ask": snapshot.tick.ask,
@@ -85,6 +96,8 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
             config=config,
         ),
         "daily_report": daily_report,
+        "broker_reconciliation": journal.broker_reconciliation(),
+        "runtime_alerts": latest_runtime_alerts(limit=10),
         "execution_analytics": journal.execution_analytics(limit=25) if include_heavy else {},
         "latest_outcomes": journal.latest_outcomes(limit=10) if include_heavy else [],
         "forward_stats": journal.forward_stats() if include_heavy else [],

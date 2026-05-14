@@ -19,13 +19,21 @@ from xauusd_system.api.schemas import (
     GoldStrategyLabRequest,
     PoliticalOverrideRequest,
     RiskConfigPatchRequest,
+    RiskModeRequest,
 )
 from xauusd_system.agents.business import business_agent_manifest
 from xauusd_system.agents.business.backlog import build_supervisor_backlog
 from xauusd_system.agents.business.corrections import build_business_corrections
 from xauusd_system.agents.business.dev_prompts import build_business_dev_prompts
 from xauusd_system.ai.context import build_ai_memory_context
-from xauusd_system.config import AppConfig, load_runtime_app_config, save_runtime_app_config
+from xauusd_system.config import (
+    AppConfig,
+    apply_risk_mode,
+    load_runtime_app_config,
+    load_runtime_risk_mode,
+    risk_mode_catalog,
+    save_runtime_app_config,
+)
 from xauusd_system.core.engine import TradingEngine
 from xauusd_system.data.fundamental_collector import FundamentalDataCollector
 from xauusd_system.data.collector import MT5DataCollector
@@ -43,6 +51,7 @@ from xauusd_system.research.gold_strategy_lab import build_gold_strategy_bluepri
 from xauusd_system.research.indicator_discovery import build_indicator_discovery_report
 from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
 from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
+from xauusd_system.runtime_alerts import append_runtime_alert
 from xauusd_system.validation_report import build_live_vs_backtest_report
 
 load_env_file()
@@ -293,6 +302,8 @@ def status() -> dict[str, Any]:
         "real_account_allowed": real_account_allowed,
         "trader_services": _to_json(trader_services),
         "symbol_candidates": list(_config.symbol.symbol_candidates),
+        "risk_mode": load_runtime_risk_mode(_config),
+        "risk_modes": risk_mode_catalog(),
         "risk": _to_json(asdict(_config.risk)),
         "political_override": _to_json(asdict(_political_state)) if _political_state is not None else None,
         "journal_path": str(_journal.path),
@@ -446,6 +457,7 @@ def dashboard_ui() -> str:
     <section class="span-7"><h2>Почему сейчас не торгует / что мешает</h2><div id="why-no-trade"></div></section>
     <section class="span-5"><h2>Риск и лимиты</h2><div id="risk-dashboard"></div></section>
     <section class="span-5"><h2>Risk Control</h2><div id="risk-control"></div></section>
+    <section class="span-7"><h2>Runtime Alerts</h2><div id="runtime-alerts"></div></section>
     <section class="span-6"><h2>Голоса агентов</h2><div id="agent-votes"></div></section>
     <section class="span-6"><h2>Макро и новости</h2><div id="market-context"></div></section>
     <section class="span-6"><h2>Agent Scorecard</h2><div id="agent-scorecard"></div></section>
@@ -505,9 +517,42 @@ def dashboard_ui() -> str:
       </div>
       <div class="muted">Источник счета: ${text(risk.account_source || 'unknown')} | floating P/L: ${fmt(risk.floating_pnl)} | сделки сегодня: ${text(risk.trades_today ?? 'n/a')}</div>${account}`;
     }
-    function renderRiskControl(risk) {
+    function renderRiskModeControl(riskMode) {
+      const active = riskMode?.active || 'custom';
+      const modes = riskMode?.modes || [];
+      const buttons = modes.map(mode => {
+        const selected = mode.name === active ? 'good' : '';
+        return `<button type="button" class="${selected}" onclick="applyRiskMode('${text(mode.name)}')">${text(mode.label || mode.name)}</button>`;
+      }).join(' ');
+      const selected = modes.find(mode => mode.name === active);
+      const description = selected ? selected.description : 'Manual custom risk config is active.';
+      return `<div class="control-actions">${buttons}<span id="risk-mode-status" class="control-status">active: ${text(active)}</span></div>
+        <div class="muted" style="margin:8px 0 10px">${text(description)}</div>`;
+    }
+    function renderRuntimeAlerts(alerts) {
+      if (!alerts || !alerts.length) return '<div class="muted">No runtime alerts yet</div>';
+      return `<div class="table-wrap">${table(alerts.slice(0, 10), [
+        ['Time','created_at', time], ['Severity','severity'], ['Category','category'], ['Message','message']
+      ])}</div>`;
+    }
+    async function applyRiskMode(mode) {
+      const status = document.getElementById('risk-mode-status');
+      if (status) status.textContent = 'saving mode...';
+      const response = await fetch('/risk-mode', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mode})
+      });
+      if (!response.ok) {
+        if (status) status.textContent = 'mode save failed';
+        return;
+      }
+      if (status) status.textContent = 'mode saved';
+      await load();
+    }
+    function renderRiskControl(risk, riskMode) {
       const slot = Array.isArray(risk?.position_risk_budget_pcts) && risk.position_risk_budget_pcts.length ? risk.position_risk_budget_pcts[0] : risk?.risk_per_trade_pct;
-      return `<form onsubmit="applyRiskConfig(event)">
+      return `${renderRiskModeControl(riskMode)}<form onsubmit="applyRiskConfig(event)">
         <div class="control-grid">
           <label>Risk per trade %<input id="risk-per-trade" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.risk_per_trade_pct ?? 4)}"></label>
           <label>Slot risk %<input id="slot-risk" type="number" step="0.1" min="0.1" max="10" value="${text(slot ?? 4)}"></label>
@@ -690,7 +735,8 @@ def dashboard_ui() -> str:
       document.getElementById('daily-report').innerHTML = renderDailyReport(data.daily_report);
       document.getElementById('entry-conditions').innerHTML = renderEntryConditions(data.entry_conditions);
       document.getElementById('risk-dashboard').innerHTML = renderRiskDashboard(data.risk_dashboard);
-      document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard);
+      document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard, data.risk_mode);
+      document.getElementById('runtime-alerts').innerHTML = renderRuntimeAlerts(data.runtime_alerts || []);
       document.getElementById('why-no-trade').innerHTML = renderWhy(explain);
       document.getElementById('agent-votes').innerHTML = renderAgents(explain);
       document.getElementById('market-context').innerHTML = renderMarketContext(data);
@@ -1764,8 +1810,43 @@ def patch_risk_config(request: RiskConfigPatchRequest) -> dict[str, Any]:
         patch["position_risk_budget_pcts"] = tuple(float(slot_risk_pct) for _ in range(slot_count))
     if patch:
         _config = replace(_config, risk=replace(_config.risk, **patch))
-        save_runtime_app_config(_config)
-    return {"risk": _to_json(asdict(_config.risk))}
+        save_runtime_app_config(_config, risk_mode="custom")
+        append_runtime_alert(
+            "risk_config_changed",
+            "Runtime risk config changed manually",
+            severity="info",
+            fields=sorted(patch),
+        )
+    return {
+        "risk_mode": load_runtime_risk_mode(_config),
+        "risk": _to_json(asdict(_config.risk)),
+    }
+
+
+@app.get("/risk-modes")
+def risk_modes() -> dict[str, Any]:
+    return {
+        "active": load_runtime_risk_mode(_config),
+        "modes": risk_mode_catalog(),
+    }
+
+
+@app.post("/risk-mode")
+def set_risk_mode(request: RiskModeRequest) -> dict[str, Any]:
+    global _config
+    _config = apply_risk_mode(_config, request.mode)
+    save_runtime_app_config(_config, risk_mode=request.mode)
+    append_runtime_alert(
+        "risk_mode_changed",
+        f"Risk mode changed to {request.mode}",
+        severity="info",
+        mode=request.mode,
+    )
+    return {
+        "risk_mode": request.mode,
+        "risk": _to_json(asdict(_config.risk)),
+        "modes": risk_mode_catalog(),
+    }
 
 
 @app.post("/analyze")

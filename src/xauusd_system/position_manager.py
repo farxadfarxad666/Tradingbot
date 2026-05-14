@@ -44,7 +44,7 @@ class PositionSnapshot:
     def managed_by_bot(self) -> bool:
         if self.sl <= 0:
             return False
-        return self.magic == BOT_MAGIC or BOT_COMMENT_MARKER in self.comment.lower()
+        return self.magic == BOT_MAGIC and BOT_COMMENT_MARKER in self.comment.lower()
 
 
 @dataclass(frozen=True)
