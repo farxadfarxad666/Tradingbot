@@ -499,6 +499,9 @@ def dashboard_ui() -> str:
       const lotCls = risk.open_lot_size < risk.max_total_open_lot_size ? 'good' : 'bad';
       const spreadText = risk.spread_status === 'observed_only' ? 'только учет' : 'нормальный';
       const account = risk.account_error ? `<div class="muted">MT5 account fallback: ${text(risk.account_error)}</div>` : '';
+      const session = risk.session_gate || {};
+      const sessionCounts = session.counts || {};
+      const sessionText = `${text(sessionCounts['1d'] ?? 0)} / ${text(sessionCounts['7d'] ?? 0)} / ${text(sessionCounts['30d'] ?? 0)}`;
       return `<div class="grid">
         ${cell('Баланс', fmt(risk.balance))}
         ${cell('Equity', fmt(risk.equity))}
@@ -511,6 +514,14 @@ def dashboard_ui() -> str:
         ${cell('Спред', `${fmt(risk.spread)} (${spreadText})`)}
       </div>
       <div class="muted">Источник счета: ${text(risk.account_source || 'unknown')} | floating P/L: ${fmt(risk.floating_pnl)} | сделки сегодня: ${text(risk.trades_today ?? 'n/a')}</div>${account}`;
+    }
+    function renderSessionGate(session) {
+      if (!session) return '';
+      const counts = session.counts || {};
+      const latest = session.latest ? ` | latest: ${time(session.latest.created_at)} ${text(session.latest.action || '')}` : '';
+      const reasons = Object.entries(session.blocked_by_reason || {}).map(([key, value]) => `${text(key)}=${text(value)}`).join(', ');
+      const sellHours = Array.isArray(session.blocked_sell_hours_utc) ? session.blocked_sell_hours_utc.join(', ') : '';
+      return `<div class="muted">Session gate: ${session.enabled ? 'enabled' : 'disabled'} | blocks 1/7/30d: ${text(counts['1d'] ?? 0)} / ${text(counts['7d'] ?? 0)} / ${text(counts['30d'] ?? 0)} | blocked SELL UTC: ${text(sellHours || 'none')} | reasons: ${text(reasons || 'none')}${latest}</div>`;
     }
     function renderRiskModeControl(riskMode) {
       const active = riskMode?.active || 'custom';
@@ -547,29 +558,33 @@ def dashboard_ui() -> str:
     }
     function renderRiskControl(risk, riskMode) {
       const slot = Array.isArray(risk?.position_risk_budget_pcts) && risk.position_risk_budget_pcts.length ? risk.position_risk_budget_pcts[0] : risk?.risk_per_trade_pct;
+      const activeMode = riskMode?.active || 'custom';
+      const editable = activeMode === 'berserk' || activeMode === 'custom';
+      const disabled = editable ? '' : 'disabled';
+      const statusText = editable ? 'live trader uses saved values on next cycle' : 'switch to Berserk to edit risk values';
       return `${renderRiskModeControl(riskMode)}<form onsubmit="applyRiskConfig(event)">
-        <div class="control-grid">
-          <label>Risk per trade %<input id="risk-per-trade" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.risk_per_trade_pct ?? 4)}"></label>
-          <label>Slot risk %<input id="slot-risk" type="number" step="0.1" min="0.1" max="10" value="${text(slot ?? 4)}"></label>
-          <label>Total open risk %<input id="total-risk" type="number" step="0.5" min="1" max="50" value="${text(risk?.risk_budget_pct ?? 35)}"></label>
-          <label>Max positions<input id="max-positions" type="number" step="1" min="1" max="10" value="${text(risk?.max_positions ?? 10)}"></label>
-          <label>Max trades/day<input id="max-trades-day" type="number" step="1" min="0" max="200" value="${text(risk?.max_trades_per_day ?? 0)}"></label>
-          <label>Max trades/month<input id="max-trades-month" type="number" step="1" min="0" max="5000" value="${text(risk?.max_trades_per_month ?? 0)}"></label>
-          <label>Max total lot<input id="max-total-lot" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_total_open_lot_size ?? 0.5)}"></label>
-          <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_lot_size ?? 0.05)}"></label>
-          <label>Min signal score<input id="min-score" type="number" step="1" min="1" max="100" value="${text(risk?.min_signal_score ?? 60)}"></label>
-          <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_daily_loss_pct ?? 10)}"></label>
-          <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_floating_loss_pct ?? 10)}"></label>
+        <fieldset class="control-grid" style="border:0;padding:0;margin:0" ${disabled}>
+          <label>Risk per trade %<input id="risk-per-trade" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.risk_per_trade_pct ?? 2)}"></label>
+          <label>Slot risk %<input id="slot-risk" type="number" step="0.1" min="0.1" max="10" value="${text(slot ?? 2)}"></label>
+          <label>Total open risk %<input id="total-risk" type="number" step="0.5" min="1" max="50" value="${text(risk?.risk_budget_pct ?? 10)}"></label>
+          <label>Max positions<input id="max-positions" type="number" step="1" min="1" max="10" value="${text(risk?.max_positions ?? 5)}"></label>
+          <label>Max trades/day<input id="max-trades-day" type="number" step="1" min="0" max="200" value="${text(risk?.max_trades_per_day ?? 5)}"></label>
+          <label>Max trades/month<input id="max-trades-month" type="number" step="1" min="0" max="5000" value="${text(risk?.max_trades_per_month ?? 60)}"></label>
+          <label>Max total lot<input id="max-total-lot" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_total_open_lot_size ?? 0.05)}"></label>
+          <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_lot_size ?? 0.02)}"></label>
+          <label>Min signal score<input id="min-score" type="number" step="1" min="1" max="100" value="${text(risk?.min_signal_score ?? 90)}"></label>
+          <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_daily_loss_pct ?? 8)}"></label>
+          <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_floating_loss_pct ?? 8)}"></label>
           <label>ATR SL x<input id="atr-stop-mult" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.atr_stop_multiplier ?? 1.5)}"></label>
           <label>TP R multiple<input id="tp-r-multiple" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.take_profit_r_multiple ?? 1.8)}"></label>
-          <label>High risk lot x<input id="high-risk-lot-x" type="number" step="0.05" min="0" max="2" value="${text(risk?.reduce_lot_on_high_political_risk ?? 1)}"></label>
+          <label>High risk lot x<input id="high-risk-lot-x" type="number" step="0.05" min="0" max="2" value="${text(risk?.reduce_lot_on_high_political_risk ?? 0.75)}"></label>
           <label>Micro balance<input id="micro-balance" type="checkbox" ${risk?.micro_balance_mode ? 'checked' : ''}></label>
           <label>Micro SL distance<input id="micro-stop" type="number" step="0.1" min="0.1" max="20" value="${text(risk?.micro_balance_stop_distance ?? 3)}"></label>
           <label>Block high news<input id="block-news" type="checkbox" ${risk?.block_high_impact_news === false ? '' : 'checked'}></label>
           <label>Block political risk<input id="block-political" type="checkbox" ${risk?.block_high_political_risk === false ? '' : 'checked'}></label>
           <label>Require SL/TP<input id="require-protected" type="checkbox" ${risk?.require_protected_positions === false ? '' : 'checked'}></label>
-        </div>
-        <div class="control-actions"><button type="submit">Apply risk</button><span id="risk-control-status" class="control-status">live trader uses saved values on next cycle</span></div>
+        </fieldset>
+        <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>`;
     }
     async function applyRiskConfig(event) {
@@ -728,7 +743,7 @@ def dashboard_ui() -> str:
       document.getElementById('live-summary').innerHTML = renderLiveSummary(data.live_summary);
       document.getElementById('daily-report').innerHTML = renderDailyReport(data.daily_report);
       document.getElementById('entry-conditions').innerHTML = renderEntryConditions(data.entry_conditions);
-      document.getElementById('risk-dashboard').innerHTML = renderRiskDashboard(data.risk_dashboard);
+      document.getElementById('risk-dashboard').innerHTML = renderRiskDashboard(data.risk_dashboard) + renderSessionGate(data.session_gate);
       document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard, data.risk_mode);
       document.getElementById('runtime-alerts').innerHTML = renderRuntimeAlerts(data.runtime_alerts || []);
       document.getElementById('why-no-trade').innerHTML = renderWhy(explain);

@@ -78,12 +78,12 @@ def test_backtest_config_uses_live_risk_profile() -> None:
     short_cfg = BacktestConfig.for_horizon(TradingHorizon.SHORT)
     long_cfg = BacktestConfig.for_horizon(TradingHorizon.LONG)
 
-    assert short_cfg.risk_per_trade_pct == live_short_risk.risk_per_trade_pct == 4.0
+    assert short_cfg.risk_per_trade_pct == live_short_risk.risk_per_trade_pct == 2.0
     assert short_cfg.position_risk_budget_pcts == live_short_risk.position_risk_budget_pcts
     assert short_cfg.max_total_open_risk_pct == live_short_risk.max_total_open_risk_pct
     assert short_cfg.max_lot_size == live_short_risk.max_lot_size
     assert short_cfg.max_trades_per_day == live_short_risk.max_trades_per_day
-    assert long_cfg.risk_per_trade_pct == live_long_risk.risk_per_trade_pct == 4.0
+    assert long_cfg.risk_per_trade_pct == live_long_risk.risk_per_trade_pct == 2.0
 
 
 def test_backtest_sizing_matches_live_slot_budget_and_lot_cap() -> None:
@@ -93,9 +93,9 @@ def test_backtest_sizing_matches_live_slot_budget_and_lot_cap() -> None:
     uncapped_lot, uncapped_risk = _size_trade(replace(cfg, max_lot_size=100.0), 10_000.0, 10.0, open_positions=0)
 
     assert capped_lot == cfg.max_lot_size
-    assert capped_risk == 50.0
-    assert uncapped_lot == 0.4
-    assert uncapped_risk == 400.0
+    assert capped_risk == 20.0
+    assert uncapped_lot == 0.2
+    assert uncapped_risk == 200.0
 
 
 def test_backtest_news_blackout_blocks_entries(tmp_path) -> None:

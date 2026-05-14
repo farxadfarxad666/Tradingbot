@@ -27,6 +27,34 @@ def test_trade_journal_records_decision(tmp_path) -> None:
     assert explain[0]["id"] == journal_id
     assert "agent_votes" in explain[0]
     assert "risk_reason" in explain[0]
+    assert explain[0]["forecast"]["contract_version"] == "signal-contract.v1"
+    assert explain[0]["provenance"]["schema_version"] == "decision-payload.v2"
+    assert explain[0]["provenance"]["source"] == "test"
+
+
+def test_trade_journal_summarizes_session_blocks(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    base = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+    result = replace(
+        base,
+        risk=RiskDecision(
+            allowed=False,
+            action=TradeAction.SELL,
+            reason="session gate blocked SELL at UTC hour 18",
+            controls=["session_blocked: sell_hour_18_utc"],
+        ),
+        execution=ExecutionResult(False, None, "no approved trade request"),
+    )
+
+    decision_id = journal.record_decision(snapshot, result, "test")
+    summary = journal.session_block_summary(now=datetime.now(timezone.utc))
+
+    assert summary["counts"] == {"1d": 1, "7d": 1, "30d": 1}
+    assert summary["blocked_by_reason"] == {"sell_hour_18_utc": 1}
+    assert summary["latest"]["id"] == decision_id
+    assert summary["latest"]["controls"] == ["session_blocked: sell_hour_18_utc"]
 
 
 def test_trade_journal_records_execution_telemetry(tmp_path) -> None:

@@ -29,22 +29,22 @@ class SymbolConfig:
 
 @dataclass(frozen=True)
 class RiskConfig:
-    risk_per_trade_pct: float = 4.0
-    position_risk_budget_pcts: tuple[float, ...] = (4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0)
-    max_total_open_risk_pct: float = 35.0
-    max_total_open_lot_size: float = 0.50
-    max_daily_loss_pct: float = 10.0
-    max_floating_loss_pct: float = 10.0
-    max_open_positions: int = 10
-    max_trades_per_day: int = 0
-    max_trades_per_month: int = 0
-    min_signal_score: float = 60.0
+    risk_per_trade_pct: float = 2.0
+    position_risk_budget_pcts: tuple[float, ...] = (2.0, 2.0, 1.5, 1.0, 1.0)
+    max_total_open_risk_pct: float = 10.0
+    max_total_open_lot_size: float = 0.05
+    max_daily_loss_pct: float = 8.0
+    max_floating_loss_pct: float = 8.0
+    max_open_positions: int = 5
+    max_trades_per_day: int = 5
+    max_trades_per_month: int = 60
+    min_signal_score: float = 90.0
     atr_stop_multiplier: float = 1.5
     take_profit_r_multiple: float = 1.8
     micro_balance_mode: bool = False
     micro_balance_stop_distance: float = 3.0
-    reduce_lot_on_high_political_risk: float = 1.0
-    max_lot_size: float = 0.05
+    reduce_lot_on_high_political_risk: float = 0.75
+    max_lot_size: float = 0.02
     block_high_impact_news: bool = True
     block_high_political_risk: bool = True
     require_protected_positions: bool = True
@@ -52,10 +52,10 @@ class RiskConfig:
     # live safeguards are risk-based and apply to every account.
     require_demo_account: bool = False
     live_trading_enabled: bool = False
-    session_gate_enabled: bool = False
+    session_gate_enabled: bool = True
     session_blocked_hours_utc: tuple[int, ...] = ()         # blocks BOTH directions at these UTC hours
-    session_blocked_sell_hours_utc: tuple[int, ...] = ()    # blocks SELL only — bear overnight risk
-    session_blocked_buy_hours_utc: tuple[int, ...] = ()     # blocks BUY only — future use for bull risk
+    session_blocked_sell_hours_utc: tuple[int, ...] = (18, 21)  # blocks SELL only: bear overnight risk
+    session_blocked_buy_hours_utc: tuple[int, ...] = ()     # blocks BUY only: future use for bull risk
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -129,7 +129,7 @@ RISK_MODE_FIELDS = RUNTIME_RISK_FIELDS - {"micro_balance_mode", "micro_balance_s
 RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
     "safe": {
         "label": "Safe",
-        "description": "Small real risk profile for proving the system.",
+        "description": "Preset: smallest risk profile for proving the system.",
         "risk": {
             "risk_per_trade_pct": 0.5,
             "position_risk_budget_pcts": (0.5,),
@@ -149,11 +149,15 @@ RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
             "block_high_political_risk": True,
             "require_protected_positions": True,
             "require_demo_account": False,
+            "session_gate_enabled": True,
+            "session_blocked_hours_utc": (),
+            "session_blocked_sell_hours_utc": (18, 21),
+            "session_blocked_buy_hours_utc": (),
         },
     },
     "normal": {
         "label": "Normal",
-        "description": "Controlled live-forward mode after stable evidence.",
+        "description": "Preset: controlled live-forward mode after stable evidence.",
         "risk": {
             "risk_per_trade_pct": 1.0,
             "position_risk_budget_pcts": (1.0, 1.0, 0.5),
@@ -173,11 +177,15 @@ RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
             "block_high_political_risk": True,
             "require_protected_positions": True,
             "require_demo_account": False,
+            "session_gate_enabled": True,
+            "session_blocked_hours_utc": (),
+            "session_blocked_sell_hours_utc": (18, 21),
+            "session_blocked_buy_hours_utc": (),
         },
     },
-    "aggressive": {
-        "label": "Aggressive",
-        "description": "Still capped: higher frequency/size, but hard live safety remains active.",
+    "berserk": {
+        "label": "Berserk",
+        "description": "Editable profile: higher frequency/size with hard safety gates.",
         "risk": {
             "risk_per_trade_pct": 2.0,
             "position_risk_budget_pcts": (2.0, 2.0, 1.5, 1.0, 1.0),
@@ -197,6 +205,10 @@ RISK_MODE_PROFILES: dict[str, dict[str, Any]] = {
             "block_high_political_risk": True,
             "require_protected_positions": True,
             "require_demo_account": False,
+            "session_gate_enabled": True,
+            "session_blocked_hours_utc": (),
+            "session_blocked_sell_hours_utc": (18, 21),
+            "session_blocked_buy_hours_utc": (),
         },
     },
 }

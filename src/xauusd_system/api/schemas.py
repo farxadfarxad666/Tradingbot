@@ -74,7 +74,7 @@ class RiskConfigPatchRequest(BaseModel):
 
 
 class RiskModeRequest(BaseModel):
-    mode: Literal["safe", "normal", "aggressive"]
+    mode: Literal["safe", "normal", "berserk"]
 
 
 class DataRefreshRequest(BaseModel):

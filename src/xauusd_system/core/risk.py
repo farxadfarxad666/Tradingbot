@@ -28,29 +28,25 @@ class RiskEngine:
         risk_multiplier = 1.0
         stop_multiplier = 1.0
 
-        news_exception = _critical_rectangle_breakout_allows_news(signal)
-
+        # News gate — hard block for new entries during high-impact macro events.
+        # Removed rectangle-breakout exception: a single advisor agent must NOT be able to
+        # bypass FOMC/NFP/CPI safety. Rectangle setups can still inform position management
+        # of already-open trades via separate logic, but never override entry-level news block.
         if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_now:
-            if news_exception:
-                controls.append("news gate exception: critical rectangle breakout confirmed")
-            else:
-                return RiskDecision(
-                    False,
-                    TradeAction.NO_TRADE,
-                    "high-impact news active: entry blocked",
-                    controls=["news gate: high-impact event active"],
-                )
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                "high-impact news active: entry blocked",
+                controls=["news gate: high-impact event active"],
+            )
 
         if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_soon:
-            if news_exception:
-                controls.append("news gate exception: critical rectangle breakout confirmed")
-            else:
-                return RiskDecision(
-                    False,
-                    TradeAction.NO_TRADE,
-                    "high-impact news soon: entry blocked",
-                    controls=["news gate: high-impact event soon"],
-                )
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                "high-impact news soon: entry blocked",
+                controls=["news gate: high-impact event soon"],
+            )
 
         if (
             self.risk_config.block_high_political_risk

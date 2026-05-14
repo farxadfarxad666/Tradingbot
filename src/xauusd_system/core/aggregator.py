@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from xauusd_system.config import AgentWeights
 from xauusd_system.models import AgentDecision, Bias, CompositeSignal, RiskLevel, TradeAction, TradingHorizon
+
+
+SIGNAL_CONTRACT_VERSION = "signal-contract.v1"
 
 
 class SignalAggregator:
@@ -39,9 +43,10 @@ class SignalAggregator:
                 continue
             valid_decisions.append(decision)
 
-            weight = self._weights.get(decision.agent, 0.0)
+            base_weight = self._weights.get(decision.agent, 0.0)
+            effective_weight = self._effective_weight(decision, base_weight)
             direction = self._direction(decision.bias)
-            score += direction * weight * (decision.confidence / 100.0)
+            score += direction * effective_weight * (decision.confidence / 100.0)
             reasons.append(f"{decision.agent}: {decision.bias.value} {decision.confidence}% - {decision.reason}")
             risk = self._max_risk(risk, decision.risk_level)
 
@@ -58,6 +63,20 @@ class SignalAggregator:
             agent_decisions=decisions,
             forecast=forecast,
         )
+
+    @staticmethod
+    def _effective_weight(decision: AgentDecision, base_weight: float) -> float:
+        """AI agents contribute to score ONLY when provider is the real LLM ('openai').
+
+        mock / error / disabled / missing → weight = 0 (kept in journal as advisory).
+        See bridge.md 14:50 — AI silent fallback may give fake confidence; tag-gating prevents that.
+        """
+        if not decision.agent.startswith("ai_"):
+            return base_weight
+        provider = (decision.metadata or {}).get("provider")
+        if provider == "openai":
+            return base_weight
+        return 0.0
 
     @staticmethod
     def _direction(bias: Bias) -> int:
@@ -101,52 +120,102 @@ class SignalAggregator:
         confidence = min(abs(weighted_score), 100.0)
         components: list[str] = [f"weighted_score={weighted_score}"]
 
+        # Machine-readable math breakdown for post-mortem reconstruction.
+        # Mirrors the human-readable `components` list but as structured numeric fields.
+        math: dict[str, Any] = {
+            "raw_confidence_source": "weighted_vote",
+            "raw_confidence": round(confidence, 2),
+            "trend_bonus_total": 0.0,
+            "agreement_bonus_total": 0.0,
+            "conflict_penalty_total": 0.0,
+            "rectangle_bonus": 0.0,
+            "long_fundamental_penalty": 0.0,
+            "weighted_score": weighted_score,
+        }
+
         if horizon == TradingHorizon.SHORT and technical and technical.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(technical.bias)
             confidence = float(technical.confidence)
             basis = "short-technical-forecast"
+            math["raw_confidence_source"] = "technical"
+            math["raw_confidence"] = round(confidence, 2)
             adx = _metadata_float(technical, "adx_h1")
             rsi = _metadata_float(technical, "rsi_m15")
             if adx >= 25:
                 confidence += 10.0
                 components.append(f"trend_bonus_adx={adx:.1f}")
+                math["trend_bonus_total"] += 10.0
             if technical.bias == Bias.SELL and rsi >= 55:
                 confidence += 5.0
                 components.append(f"sell_momentum_rsi={rsi:.1f}")
+                math["trend_bonus_total"] += 5.0
             if technical.bias == Bias.BUY and rsi <= 45:
                 confidence += 5.0
                 components.append(f"buy_pullback_rsi={rsi:.1f}")
-            confidence += self._agreement_bonus(
+                math["trend_bonus_total"] += 5.0
+            agreement, conflict = self._agreement_bonus(
                 technical,
                 [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, political],
                 components,
             )
-            confidence += self._critical_rectangle_bonus(technical, rectangle_breakout, components)
+            confidence += agreement - conflict
+            math["agreement_bonus_total"] += round(agreement, 2)
+            math["conflict_penalty_total"] += round(conflict, 2)
+            rect_bonus = self._critical_rectangle_bonus(technical, rectangle_breakout, components)
+            confidence += rect_bonus
+            math["rectangle_bonus"] = round(rect_bonus, 2)
         elif horizon == TradingHorizon.LONG and technical and technical.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(technical.bias)
             confidence = float(technical.confidence)
             basis = "long-alignment-forecast"
+            math["raw_confidence_source"] = "technical"
+            math["raw_confidence"] = round(confidence, 2)
             adx = _metadata_float(technical, "adx_h1")
             if adx >= 30:
                 confidence += 5.0
                 components.append(f"long_trend_bonus_adx={adx:.1f}")
-            confidence += self._agreement_bonus(
+                math["trend_bonus_total"] += 5.0
+            agreement, conflict = self._agreement_bonus(
                 technical,
                 [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, political],
                 components,
             )
-            if not fundamental or fundamental.bias != technical.bias or fundamental.confidence < 25:
+            confidence += agreement - conflict
+            math["agreement_bonus_total"] += round(agreement, 2)
+            math["conflict_penalty_total"] += round(conflict, 2)
+            # LONG fundamental penalty — apply ONLY when fundamental actively disagrees with technical.
+            # Silence (confidence < 25) and missing fundamental are NOT treated as conflict;
+            # otherwise quiet markets kill every valid LONG signal (root cause of SELL bias 70/6).
+            if fundamental and fundamental.bias != Bias.NEUTRAL and fundamental.bias != technical.bias:
                 confidence -= 12.0
-                components.append("long_penalty_weak_fundamental_confirmation")
+                components.append("long_penalty_active_fundamental_conflict")
+                math["long_fundamental_penalty"] = -12.0
         elif technical and technical.bias == Bias.NEUTRAL and gold_regime and gold_regime.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(gold_regime.bias)
             confidence = float(gold_regime.confidence)
             basis = "gold-regime-forecast"
+            math["raw_confidence_source"] = "gold_regime"
+            math["raw_confidence"] = round(confidence, 2)
             components.append(f"gold_regime={gold_regime.metadata.get('regime', 'unknown')}")
-            confidence += self._agreement_bonus(gold_regime, [model_ranked_indicator, structure_fibonacci, fundamental, political], components)
+            agreement, conflict = self._agreement_bonus(
+                gold_regime,
+                [model_ranked_indicator, structure_fibonacci, fundamental, political],
+                components,
+            )
+            confidence += agreement - conflict
+            math["agreement_bonus_total"] += round(agreement, 2)
+            math["conflict_penalty_total"] += round(conflict, 2)
 
+        confidence_pre_cap = confidence
         confidence = max(0.0, min(confidence, 100.0))
+        math["confidence_pre_cap"] = round(confidence_pre_cap, 2)
+        math["confidence_capped"] = confidence_pre_cap != confidence
+        math["final_confidence"] = round(confidence, 2)
         score = confidence * forecast_direction
+        math["final_score"] = round(score, 2)
+        math["direction"] = "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL"
+        math["threshold"] = threshold
+        math["passes_threshold"] = confidence >= threshold and forecast_direction != 0
         if confidence < threshold or forecast_direction == 0:
             action = TradeAction.NO_TRADE
         elif forecast_direction > 0:
@@ -154,6 +223,7 @@ class SignalAggregator:
         else:
             action = TradeAction.SELL
         return {
+            "contract_version": SIGNAL_CONTRACT_VERSION,
             "basis": basis,
             "horizon": horizon.value,
             "direction": "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL",
@@ -163,6 +233,7 @@ class SignalAggregator:
             "action": action.value,
             "weighted_score": weighted_score,
             "components": components,
+            "math_breakdown": math,
         }
 
     def _agreement_bonus(
@@ -170,20 +241,26 @@ class SignalAggregator:
         primary: AgentDecision,
         peers: list[AgentDecision | None],
         components: list[str],
-    ) -> float:
-        bonus = 0.0
+    ) -> tuple[float, float]:
+        """Returns (agreement_bonus_total, conflict_penalty_total) — both positive.
+
+        Caller subtracts conflict_penalty from confidence: `confidence += agreement - conflict`.
+        Separate totals enable post-mortem `math_breakdown` in journal.
+        """
+        agreement = 0.0
+        conflict = 0.0
         for peer in peers:
             if peer is None or peer.bias == Bias.NEUTRAL:
                 continue
             if peer.bias == primary.bias:
                 value = min(peer.confidence * 0.15, 8.0)
-                bonus += value
+                agreement += value
                 components.append(f"{peer.agent}_agreement_bonus={value:.1f}")
             else:
                 value = min(peer.confidence * 0.20, 12.0)
-                bonus -= value
+                conflict += value
                 components.append(f"{peer.agent}_conflict_penalty={value:.1f}")
-        return bonus
+        return agreement, conflict
 
     def _critical_rectangle_bonus(
         self,
