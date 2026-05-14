@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 from time import perf_counter
 from typing import Any
@@ -37,7 +37,7 @@ class MT5Connector:
         tick = mt5.symbol_info_tick(symbol)
         if tick is None:
             raise RuntimeError(f"no tick for {symbol}")
-        return Tick(time=datetime.fromtimestamp(tick.time), bid=float(tick.bid), ask=float(tick.ask))
+        return Tick(time=datetime.fromtimestamp(tick.time, tz=timezone.utc), bid=float(tick.bid), ask=float(tick.ask))
 
     def rates(self, timeframe: int, count: int) -> list[Candle]:
         mt5 = self._require_mt5()
@@ -47,7 +47,7 @@ class MT5Connector:
             raise RuntimeError(f"no rates for {symbol}: {mt5.last_error()}")
         return [
             Candle(
-                time=datetime.fromtimestamp(int(row["time"])),
+                time=datetime.fromtimestamp(int(row["time"]), tz=timezone.utc),
                 open=float(row["open"]),
                 high=float(row["high"]),
                 low=float(row["low"]),

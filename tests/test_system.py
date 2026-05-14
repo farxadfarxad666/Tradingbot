@@ -352,6 +352,104 @@ def test_risk_engine_controls_extreme_political_risk_without_vetoing_forecast() 
     assert risk.lot_size <= config.risk.max_lot_size
 
 
+def test_risk_engine_session_gate_blocks_configured_utc_hours() -> None:
+    """When session_gate_enabled=True, entries at blocked UTC hours return NO_TRADE.
+
+    Motivated by hour-18/21 UTC overnight-SL drain found in matched-trade analysis
+    (see session_gate_simulator.py and 14:05 bridge entry).
+    """
+    from datetime import datetime, timezone
+    config = AppConfig()
+    risk_config = replace(
+        config.risk,
+        session_gate_enabled=True,
+        session_blocked_hours_utc=(21,),
+    )
+    snapshot = MockMarketData().snapshot()
+    # Force tick time into the blocked hour
+    blocked_tick = Tick(time=datetime(2026, 5, 14, 21, 30, tzinfo=timezone.utc), bid=4500.0, ask=4500.5)
+    snapshot_blocked = replace(snapshot, tick=blocked_tick)
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=80.0,
+        confidence=80,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["test"],
+        agent_decisions=[],
+    )
+
+    blocked = RiskEngine(config.symbol, risk_config).evaluate(signal, snapshot_blocked, account)
+    assert not blocked.allowed
+    assert "session gate" in (blocked.reason or "").lower()
+    assert any("session_blocked" in control for control in blocked.controls)
+
+    # Same configuration, but tick time at hour 14 — should NOT trigger session gate.
+    allowed_tick = Tick(time=datetime(2026, 5, 14, 14, 30, tzinfo=timezone.utc), bid=4500.0, ask=4500.5)
+    snapshot_allowed = replace(snapshot, tick=allowed_tick)
+    allowed = RiskEngine(config.symbol, risk_config).evaluate(signal, snapshot_allowed, account)
+    assert "session gate" not in (allowed.reason or "").lower()
+
+    # Gate disabled — even at hour 21, session gate must not fire.
+    rc_disabled = replace(risk_config, session_gate_enabled=False)
+    not_gated = RiskEngine(config.symbol, rc_disabled).evaluate(signal, snapshot_blocked, account)
+    assert "session gate" not in (not_gated.reason or "").lower()
+
+
+def test_risk_engine_session_gate_blocks_sell_only_when_configured() -> None:
+    """Direction-aware session gate: SELL at hour 18 UTC blocked, BUY at same hour allowed.
+
+    Motivated by asymmetry of bear killer pattern (gold gap-up overnight traps shorts;
+    longs may benefit). See bridge.md 15:35 — direction-aware Variant B.
+    """
+    from datetime import datetime, timezone
+    config = AppConfig()
+    risk_config = replace(
+        config.risk,
+        session_gate_enabled=True,
+        session_blocked_hours_utc=(),
+        session_blocked_sell_hours_utc=(18, 21),
+        session_blocked_buy_hours_utc=(),
+    )
+    snapshot = MockMarketData().snapshot()
+    blocked_tick = Tick(time=datetime(2026, 5, 14, 18, 30, tzinfo=timezone.utc), bid=4500.0, ask=4500.5)
+    snapshot_at_18 = replace(snapshot, tick=blocked_tick)
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+
+    sell_signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-80.0, confidence=80,
+        risk_level=RiskLevel.MEDIUM, reasons=["test"], agent_decisions=[],
+    )
+    buy_signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.BUY, score=80.0, confidence=80,
+        risk_level=RiskLevel.MEDIUM, reasons=["test"], agent_decisions=[],
+    )
+
+    # SELL at hour 18 — blocked
+    sell_result = RiskEngine(config.symbol, risk_config).evaluate(sell_signal, snapshot_at_18, account)
+    assert not sell_result.allowed
+    assert "sell" in (sell_result.reason or "").lower()
+    assert any("session_blocked: sell_hour_18" in c for c in sell_result.controls)
+
+    # BUY at hour 18 — should pass session gate (may fail other checks but NOT session)
+    buy_result = RiskEngine(config.symbol, risk_config).evaluate(buy_signal, snapshot_at_18, account)
+    assert "session gate" not in (buy_result.reason or "").lower()
+    assert not any("session_blocked" in c for c in (buy_result.controls or []))
+
+    # SELL at hour 21 — also blocked (in the sell list)
+    snapshot_at_21 = replace(snapshot, tick=Tick(
+        time=datetime(2026, 5, 14, 21, 30, tzinfo=timezone.utc), bid=4500.0, ask=4500.5,
+    ))
+    sell_at_21 = RiskEngine(config.symbol, risk_config).evaluate(sell_signal, snapshot_at_21, account)
+    assert not sell_at_21.allowed
+    assert "sell" in (sell_at_21.reason or "").lower()
+
+    # BUY at hour 21 — should pass
+    buy_at_21 = RiskEngine(config.symbol, risk_config).evaluate(buy_signal, snapshot_at_21, account)
+    assert "session gate" not in (buy_at_21.reason or "").lower()
+
+
 def test_risk_engine_ignores_high_spread_as_trade_gate() -> None:
     config = AppConfig()
     snapshot = MockMarketData().snapshot()

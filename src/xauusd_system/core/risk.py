@@ -66,6 +66,28 @@ class RiskEngine:
                 controls.append(f"high political risk: risk unchanged, stop x1.25 ({snapshot.political.manual_note})")
                 stop_multiplier *= 1.25
 
+        # Session gate — direction-aware (motivated by hour-18/21 UTC bear-overnight-SL pattern).
+        # Three independent block lists:
+        #   - session_blocked_hours_utc: blocks BOTH directions (conservative all-direction gate)
+        #   - session_blocked_sell_hours_utc: blocks SELL only (bear killer — gold gap-up traps shorts)
+        #   - session_blocked_buy_hours_utc: blocks BUY only (symmetric future use)
+        # Disabled by default; enabled via runtime risk_config.json.
+        if self.risk_config.session_gate_enabled:
+            entry_hour = snapshot.tick.time.astimezone(timezone.utc).hour
+            block_reason: str | None = None
+            block_tag: str | None = None
+            if entry_hour in set(self.risk_config.session_blocked_hours_utc):
+                block_reason = f"session gate: hour {entry_hour:02d} UTC blocked (all directions)"
+                block_tag = f"session_blocked: hour_{entry_hour:02d}_utc"
+            elif signal.action == TradeAction.SELL and entry_hour in set(self.risk_config.session_blocked_sell_hours_utc):
+                block_reason = f"session gate: SELL blocked at hour {entry_hour:02d} UTC (bear overnight risk)"
+                block_tag = f"session_blocked: sell_hour_{entry_hour:02d}_utc"
+            elif signal.action == TradeAction.BUY and entry_hour in set(self.risk_config.session_blocked_buy_hours_utc):
+                block_reason = f"session gate: BUY blocked at hour {entry_hour:02d} UTC"
+                block_tag = f"session_blocked: buy_hour_{entry_hour:02d}_utc"
+            if block_reason is not None:
+                return RiskDecision(False, TradeAction.NO_TRADE, block_reason, controls=[block_tag])
+
         if abs(signal.score) < self.risk_config.min_signal_score:
             return RiskDecision(False, TradeAction.NO_TRADE, "signal score below threshold")
 

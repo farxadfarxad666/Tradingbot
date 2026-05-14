@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timezone
 from types import SimpleNamespace
 
 from xauusd_system.models import TradeAction, TradeRequest
@@ -16,6 +17,18 @@ class _FakeMT5:
 
     def symbol_info_tick(self, symbol: str):
         return SimpleNamespace(time=1_700_000_000, bid=2300.10, ask=2300.60)
+
+    def copy_rates_from_pos(self, symbol: str, timeframe: int, start_pos: int, count: int):
+        return [
+            {
+                "time": 1_700_000_000,
+                "open": 2300.0,
+                "high": 2302.0,
+                "low": 2298.0,
+                "close": 2301.0,
+                "tick_volume": 1234,
+            }
+        ]
 
     def order_check(self, request: dict):
         return SimpleNamespace(retcode=0, comment="Done")
@@ -40,6 +53,20 @@ class _AutoTradingDisabledMT5(_FakeMT5):
 
     def order_check(self, request: dict):
         raise AssertionError("order_check should not run when preflight fails")
+
+
+def test_mt5_connector_returns_utc_aware_tick_and_rates() -> None:
+    connector = MT5Connector(("GOLD",))
+    connector.mt5 = _FakeMT5()
+    connector.symbol = "GOLD"
+
+    tick = connector.current_tick()
+    rates = connector.rates(timeframe=15, count=1)
+
+    assert tick.time.tzinfo is timezone.utc
+    assert tick.time.isoformat() == "2023-11-14T22:13:20+00:00"
+    assert rates[0].time.tzinfo is timezone.utc
+    assert rates[0].time.isoformat() == "2023-11-14T22:13:20+00:00"
 
 
 def test_mt5_connector_returns_execution_result_when_order_send_raises() -> None:
