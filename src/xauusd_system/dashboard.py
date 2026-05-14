@@ -43,6 +43,7 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
         account=account,
         account_error=account_error,
     )
+    risk_dashboard["session_gate"] = _session_gate_dashboard(config=config, journal=journal)
     return {
         "symbol": snapshot.symbol,
         "risk_mode": {
@@ -82,6 +83,7 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
         "latest_decisions": latest_decisions,
         "decision_explanations": decision_explanations,
         "risk_dashboard": risk_dashboard,
+        "session_gate": risk_dashboard["session_gate"],
         "entry_conditions": _entry_conditions(
             snapshot=snapshot,
             latest_explanation=decision_explanations[0] if decision_explanations else {},
@@ -542,6 +544,19 @@ def _risk_dashboard(
         "latest_action": latest.get("action"),
         "latest_risk_allowed": latest.get("risk_allowed"),
         "block_reason": block_reason,
+    }
+
+
+def _session_gate_dashboard(*, config: AppConfig, journal: TradeJournal) -> dict[str, Any]:
+    summary = journal.session_block_summary()
+    return {
+        "enabled": config.risk.session_gate_enabled,
+        "blocked_hours_utc": list(config.risk.session_blocked_hours_utc),
+        "blocked_sell_hours_utc": list(config.risk.session_blocked_sell_hours_utc),
+        "blocked_buy_hours_utc": list(config.risk.session_blocked_buy_hours_utc),
+        "counts": summary.get("counts", {}),
+        "blocked_by_reason": summary.get("blocked_by_reason", {}),
+        "latest": summary.get("latest"),
     }
 
 

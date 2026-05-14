@@ -105,7 +105,7 @@ def _profiles() -> list[dict[str, object]]:
             "partial_close_fraction": 0.50,
         },
         {
-            "name": "aggressive",
+            "name": "berserk",
             "min_score": 90.0,
             "live_order_cooldown_seconds": 180,
             "live_order_reentry_points": 75.0,

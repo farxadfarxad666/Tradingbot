@@ -41,10 +41,10 @@ def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
     assert risk["balance"] == 1_000.0
     assert risk["equity"] == 1_000.0
     assert risk["open_risk"] == 80.0
-    assert risk["risk_budget"] == 350.0
-    assert risk["available_risk"] == 270.0
-    assert risk["position_risk_budget_pcts"] == [4.0] * 10
-    assert risk["next_position_risk_budget_pct"] == 4.0
+    assert risk["risk_budget"] == 100.0
+    assert risk["available_risk"] == 20.0
+    assert risk["position_risk_budget_pcts"] == [2.0, 2.0, 1.5, 1.0, 1.0]
+    assert risk["next_position_risk_budget_pct"] == 1.5
     assert risk["micro_balance_mode"] is False
     assert risk["require_demo_account"] is False
     assert risk["require_protected_positions"] is True
@@ -52,12 +52,12 @@ def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
     assert risk["block_high_political_risk"] is True
     assert risk["atr_stop_multiplier"] == 1.5
     assert risk["take_profit_r_multiple"] == 1.8
-    assert risk["max_lot_size"] == 0.05
+    assert risk["max_lot_size"] == 0.02
     assert risk["open_positions"] == 2
-    assert risk["max_positions"] == 10
+    assert risk["max_positions"] == 5
     assert risk["open_lot_size"] == 0.1
-    assert risk["max_total_open_lot_size"] == 0.5
-    assert risk["available_lot_size"] == 0.4
+    assert risk["max_total_open_lot_size"] == 0.05
+    assert risk["available_lot_size"] == 0.0
     assert risk["spread_status"] == "observed_only"
     assert {item["horizon"]: item["ok"] for item in risk["spread_by_horizon"]} == {
         "SHORT": True,

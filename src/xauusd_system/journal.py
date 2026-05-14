@@ -4,12 +4,15 @@ import json
 import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from xauusd_system.core.engine import EngineResult
 from xauusd_system.models import MarketSnapshot
+
+
+DECISION_PAYLOAD_SCHEMA_VERSION = "decision-payload.v2"
 
 
 class TradeJournal:
@@ -91,6 +94,13 @@ class TradeJournal:
                             "execution": asdict(result.execution),
                             "knowledge": asdict(result.knowledge),
                             "horizon": asdict(result.horizon),
+                            "provenance": {
+                                "schema_version": DECISION_PAYLOAD_SCHEMA_VERSION,
+                                "source": source,
+                                "symbol": snapshot.symbol,
+                                "signal_contract_version": result.signal.forecast.get("contract_version"),
+                                "horizon": result.horizon.horizon.value,
+                            },
                         },
                         default=str,
                     ),
@@ -267,6 +277,7 @@ class TradeJournal:
             risk = _payload_dict(payload.get("risk"))
             horizon = _payload_dict(payload.get("horizon"))
             knowledge = _payload_dict(payload.get("knowledge"))
+            provenance = _payload_dict(payload.get("provenance"))
             agent_votes = _agent_votes(signal.get("agent_decisions"))
             risk_reason = str(risk.get("reason") or "")
             risk_allowed = bool(decision["risk_allowed"])
@@ -319,9 +330,83 @@ class TradeJournal:
                         "warnings": knowledge.get("warnings", []),
                         "notes": knowledge.get("notes", []),
                     },
+                    "provenance": provenance,
                 }
             )
         return explanations
+
+    def session_block_summary(
+        self,
+        *,
+        now: datetime | None = None,
+        windows_days: tuple[int, ...] = (1, 7, 30),
+    ) -> dict[str, object]:
+        now = now or datetime.now(timezone.utc)
+        max_days = max(windows_days) if windows_days else 30
+        oldest = now - timedelta(days=max_days)
+        window_counts: dict[str, int] = {}
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            for days in windows_days:
+                cutoff = (now - timedelta(days=days)).isoformat()
+                count = connection.execute(
+                    """
+                    SELECT COUNT(*) AS total
+                    FROM decisions
+                    WHERE created_at >= ?
+                      AND payload_json LIKE '%session_blocked%'
+                    """,
+                    (cutoff,),
+                ).fetchone()
+                window_counts[f"{days}d"] = int(count["total"] or 0)
+            rows = connection.execute(
+                """
+                SELECT id, created_at, source, symbol, action, score, risk_allowed,
+                       execution_accepted, payload_json
+                FROM decisions
+                WHERE created_at >= ?
+                  AND payload_json LIKE '%session_blocked%'
+                ORDER BY id DESC
+                LIMIT 5000
+                """,
+                (oldest.isoformat(),),
+            ).fetchall()
+
+        reasons: Counter[str] = Counter()
+        latest: dict[str, object] | None = None
+        latest_ts = ""
+        for row in rows:
+            payload = _parse_payload(str(row["payload_json"] or "{}"))
+            risk = _payload_dict(payload.get("risk"))
+            controls = [
+                str(control)
+                for control in risk.get("controls", [])
+                if str(control).startswith("session_blocked:")
+            ]
+            if not controls:
+                continue
+            for control in controls:
+                reasons[control.removeprefix("session_blocked:").strip()] += 1
+            row_ts = str(row["created_at"] or "")
+            if latest is None or row_ts > latest_ts:
+                latest_ts = row_ts
+                latest = {
+                    "id": row["id"],
+                    "created_at": row["created_at"],
+                    "source": row["source"],
+                    "symbol": row["symbol"],
+                    "action": row["action"],
+                    "score": row["score"],
+                    "risk_allowed": bool(row["risk_allowed"]),
+                    "execution_accepted": bool(row["execution_accepted"]),
+                    "controls": controls,
+                }
+
+        return {
+            "counts": window_counts,
+            "blocked_by_reason": dict(reasons),
+            "latest": latest,
+        }
 
     def execution_analytics(self, limit: int = 100) -> dict[str, object]:
         with self._connect() as connection:

@@ -75,24 +75,37 @@ def test_horizon_risk_uses_dashboard_runtime_controls() -> None:
         assert risk.take_profit_r_multiple == 2.1
 
 
-def test_risk_modes_apply_capped_profiles() -> None:
+def test_risk_modes_apply_three_profiles_with_berserk_default() -> None:
+    """Risk modes are safe/normal/berserk; only berserk matches code defaults."""
     safe = apply_risk_mode(AppConfig(), "safe")
     normal = apply_risk_mode(AppConfig(), "normal")
-    aggressive = apply_risk_mode(AppConfig(), "aggressive")
+    berserk = apply_risk_mode(AppConfig(), "berserk")
 
+    assert infer_risk_mode(AppConfig().risk) == "berserk"
     assert infer_risk_mode(safe.risk) == "safe"
-    assert safe.risk.max_daily_loss_pct == 3.0
+    assert safe.risk.risk_per_trade_pct == 0.5
+    assert safe.risk.max_open_positions == 1
     assert safe.risk.min_signal_score == 95.0
-    assert safe.risk.require_demo_account is False
-
     assert infer_risk_mode(normal.risk) == "normal"
     assert normal.risk.risk_per_trade_pct == 1.0
-    assert normal.risk.max_total_open_risk_pct == 5.0
+    assert normal.risk.max_open_positions == 3
+    assert normal.risk.min_signal_score == 90.0
+    assert infer_risk_mode(berserk.risk) == "berserk"
+    assert berserk.risk.risk_per_trade_pct == 2.0
+    assert berserk.risk.position_risk_budget_pcts == (2.0, 2.0, 1.5, 1.0, 1.0)
+    assert berserk.risk.max_total_open_risk_pct == 10.0
+    assert berserk.risk.max_total_open_lot_size == 0.05
+    assert berserk.risk.max_daily_loss_pct == 8.0
+    assert berserk.risk.max_trades_per_day == 5
+    assert berserk.risk.max_trades_per_month == 60
+    assert berserk.risk.min_signal_score == 90.0
+    assert berserk.risk.block_high_impact_news is True
+    assert berserk.risk.session_gate_enabled is True
+    assert berserk.risk.session_blocked_sell_hours_utc == (18, 21)
 
-    assert infer_risk_mode(aggressive.risk) == "aggressive"
-    assert aggressive.risk.risk_per_trade_pct == 2.0
-    assert aggressive.risk.max_daily_loss_pct == 8.0
-    assert aggressive.risk.require_demo_account is False
+    import pytest as _pytest
+    with _pytest.raises(ValueError):
+        apply_risk_mode(AppConfig(), "aggressive")  # renamed to berserk
 
 
 def test_gold_regime_agent_classifies_clean_bull_trend() -> None:
@@ -337,8 +350,8 @@ def test_risk_engine_controls_extreme_political_risk_without_vetoing_forecast() 
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.EXTREME,
         reasons=["test"],
         agent_decisions=[],
@@ -373,8 +386,8 @@ def test_risk_engine_session_gate_blocks_configured_utc_hours() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.SELL,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.MEDIUM,
         reasons=["test"],
         agent_decisions=[],
@@ -395,6 +408,103 @@ def test_risk_engine_session_gate_blocks_configured_utc_hours() -> None:
     rc_disabled = replace(risk_config, session_gate_enabled=False)
     not_gated = RiskEngine(config.symbol, rc_disabled).evaluate(signal, snapshot_blocked, account)
     assert "session gate" not in (not_gated.reason or "").lower()
+
+
+def test_aggregator_emits_math_breakdown_for_post_mortem() -> None:
+    """forecast.math_breakdown содержит structured numeric поля для journal post-mortem.
+
+    Позволяет восстановить: raw confidence source, trend bonuses, agreement vs conflict
+    totals, fundamental penalty, final cap/threshold check.
+    """
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    base_kwargs = dict(
+        symbol=snapshot.symbol,
+        risk_level=RiskLevel.MEDIUM,
+        valid_until=snapshot.tick.time + timedelta(minutes=15),
+    )
+
+    technical = AgentDecision(
+        agent="technical", bias=Bias.SELL, confidence=75,
+        reason="bear trend", metadata={"adx_h1": 40.0, "rsi_m15": 60.0}, **base_kwargs,
+    )
+    gold_regime = AgentDecision(
+        agent="gold_regime", bias=Bias.SELL, confidence=70,
+        reason="bear regime", metadata={"regime": "bear_trend_strong"}, **base_kwargs,
+    )
+    fundamental = AgentDecision(
+        agent="fundamental", bias=Bias.SELL, confidence=35,
+        reason="bearish macro", metadata={}, **base_kwargs,
+    )
+
+    agg = SignalAggregator(config.weights)
+    signal = agg.combine(
+        snapshot.symbol, [technical, gold_regime, fundamental], snapshot.tick.time, TradingHorizon.SHORT,
+    )
+
+    math = signal.forecast["math_breakdown"]
+    assert math["raw_confidence_source"] == "technical"
+    assert math["raw_confidence"] == 75.0
+    assert math["trend_bonus_total"] >= 10.0  # ADX>=25 gives +10, RSI>=55 on SELL gives +5
+    assert math["agreement_bonus_total"] > 0
+    assert math["conflict_penalty_total"] == 0  # all agents agree
+    assert math["rectangle_bonus"] == 0.0  # no rectangle
+    assert math["long_fundamental_penalty"] == 0.0  # SHORT horizon
+    assert math["direction"] == "SELL"
+    assert "passes_threshold" in math
+    assert "final_confidence" in math
+    assert "final_score" in math
+
+
+def test_aggregator_excludes_non_openai_ai_from_score() -> None:
+    """AI agents contribute to score ONLY when metadata.provider == 'openai'.
+
+    mock / error / disabled / missing → weight 0 (advisory only).
+    Real OpenAI response → full configured weight.
+    """
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    base_kwargs = dict(
+        symbol=snapshot.symbol,
+        risk_level=RiskLevel.MEDIUM,
+        valid_until=snapshot.tick.time + timedelta(minutes=15),
+    )
+
+    technical_neutral = AgentDecision(
+        agent="technical", bias=Bias.NEUTRAL, confidence=0,
+        reason="neutral", metadata={}, **base_kwargs,
+    )
+    ai_mock = AgentDecision(
+        agent="ai_technical", bias=Bias.BUY, confidence=80,
+        reason="mock keyword match", metadata={"provider": "mock"}, **base_kwargs,
+    )
+    ai_real = AgentDecision(
+        agent="ai_technical", bias=Bias.BUY, confidence=80,
+        reason="real LLM analysis", metadata={"provider": "openai", "model": "gpt-5.4-mini"}, **base_kwargs,
+    )
+    ai_disabled = AgentDecision(
+        agent="ai_macro_political", bias=Bias.BUY, confidence=80,
+        reason="disabled", metadata={"provider": "disabled"}, **base_kwargs,
+    )
+    ai_error = AgentDecision(
+        agent="ai_fundamental", bias=Bias.BUY, confidence=80,
+        reason="api error", metadata={"provider": "error", "error_type": "APIConnectionError"}, **base_kwargs,
+    )
+
+    agg = SignalAggregator(config.weights)
+
+    with_mock = agg.combine(snapshot.symbol, [technical_neutral, ai_mock], snapshot.tick.time, TradingHorizon.SHORT)
+    with_real = agg.combine(snapshot.symbol, [technical_neutral, ai_real], snapshot.tick.time, TradingHorizon.SHORT)
+    with_disabled = agg.combine(snapshot.symbol, [technical_neutral, ai_disabled], snapshot.tick.time, TradingHorizon.SHORT)
+    with_error = agg.combine(snapshot.symbol, [technical_neutral, ai_error], snapshot.tick.time, TradingHorizon.SHORT)
+
+    # forecast weighted_score component reflects raw weight × confidence
+    # mock / disabled / error should give weighted_score = 0 (no AI contribution)
+    assert with_mock.forecast["weighted_score"] == 0.0
+    assert with_disabled.forecast["weighted_score"] == 0.0
+    assert with_error.forecast["weighted_score"] == 0.0
+    # real AI: ai_technical weight=15, conf=80 → 15 * 0.8 = 12.0
+    assert with_real.forecast["weighted_score"] == 12.0
 
 
 def test_risk_engine_session_gate_blocks_sell_only_when_configured() -> None:
@@ -458,8 +568,8 @@ def test_risk_engine_ignores_high_spread_as_trade_gate() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -507,8 +617,8 @@ def test_risk_engine_allows_moderate_signal_above_short_spread_profile() -> None
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.SELL,
-        score=-75.0,
-        confidence=75,
+        score=-92.0,
+        confidence=92,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -587,8 +697,8 @@ def test_risk_engine_uses_technical_resistance_stop_for_sell() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.SELL,
-        score=-80.0,
-        confidence=80,
+        score=-95.0,
+        confidence=95,
         risk_level=RiskLevel.MEDIUM,
         reasons=["test"],
         agent_decisions=[technical_sell],
@@ -626,8 +736,8 @@ def test_risk_engine_uses_technical_support_stop_for_buy() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.MEDIUM,
         reasons=["test"],
         agent_decisions=[technical_buy],
@@ -653,8 +763,8 @@ def test_risk_engine_blocks_high_impact_news() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -667,7 +777,7 @@ def test_risk_engine_blocks_high_impact_news() -> None:
     assert "news gate" in risk.controls[0]
 
 
-def test_risk_engine_monthly_trade_cap_is_disabled_by_default() -> None:
+def test_risk_engine_monthly_trade_cap_is_enabled_by_default() -> None:
     config = AppConfig()
     snapshot = MockMarketData().snapshot()
     account = AccountState(
@@ -678,8 +788,8 @@ def test_risk_engine_monthly_trade_cap_is_disabled_by_default() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -687,10 +797,11 @@ def test_risk_engine_monthly_trade_cap_is_disabled_by_default() -> None:
 
     risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
 
-    assert risk.allowed
+    assert not risk.allowed
+    assert "max trades per month" in risk.reason
 
 
-def test_risk_engine_daily_trade_cap_is_disabled_by_default() -> None:
+def test_risk_engine_daily_trade_cap_is_enabled_by_default() -> None:
     config = AppConfig()
     snapshot = MockMarketData().snapshot()
     account = AccountState(
@@ -701,8 +812,8 @@ def test_risk_engine_daily_trade_cap_is_disabled_by_default() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -710,7 +821,8 @@ def test_risk_engine_daily_trade_cap_is_disabled_by_default() -> None:
 
     risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
 
-    assert risk.allowed
+    assert not risk.allowed
+    assert "max trades per day" in risk.reason
 
 
 def test_risk_engine_blocks_daily_trade_cap_when_enabled() -> None:
@@ -725,8 +837,8 @@ def test_risk_engine_blocks_daily_trade_cap_when_enabled() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -750,8 +862,8 @@ def test_risk_engine_blocks_monthly_trade_cap_when_enabled() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -774,8 +886,8 @@ def test_risk_engine_blocks_when_portfolio_risk_budget_is_full() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -877,7 +989,7 @@ def test_risk_engine_micro_balance_caps_atr_fallback_stop() -> None:
     assert any("micro balance stop cap" in control for control in risk.controls)
 
 
-def test_risk_engine_caps_each_position_risk_to_four_percent() -> None:
+def test_risk_engine_caps_each_position_risk_to_safe_default_slot() -> None:
     config = AppConfig()
     risk_config = replace(config.risk, max_lot_size=100.0)
     snapshot = MockMarketData().snapshot()
@@ -895,11 +1007,11 @@ def test_risk_engine_caps_each_position_risk_to_four_percent() -> None:
     risk = RiskEngine(config.symbol, risk_config).evaluate(signal, snapshot, account)
 
     assert risk.allowed
-    assert risk.risk_amount <= 400.0
-    assert any("position risk slot #1: 4.00% cap" in control for control in risk.controls)
+    assert risk.risk_amount <= 200.0
+    assert any("position risk slot #1: 2.00% cap" in control for control in risk.controls)
 
 
-def test_risk_engine_uses_four_percent_for_second_third_and_tenth_position() -> None:
+def test_risk_engine_uses_tapered_default_slot_budget() -> None:
     config = AppConfig()
     risk_config = replace(config.risk, max_lot_size=100.0)
     snapshot = MockMarketData().snapshot()
@@ -923,21 +1035,21 @@ def test_risk_engine_uses_four_percent_for_second_third_and_tenth_position() -> 
         snapshot,
         AccountState(balance=10_000.0, equity=10_000.0, open_positions=2),
     )
-    tenth = RiskEngine(config.symbol, risk_config).evaluate(
+    fifth = RiskEngine(config.symbol, risk_config).evaluate(
         signal,
         snapshot,
-        AccountState(balance=10_000.0, equity=10_000.0, open_positions=9, open_lot_size=0.45),
+        AccountState(balance=10_000.0, equity=10_000.0, open_positions=4, open_lot_size=0.04),
     )
 
     assert second.allowed
     assert third.allowed
-    assert tenth.allowed
-    assert second.risk_amount <= 400.0
-    assert third.risk_amount <= 400.0
-    assert tenth.risk_amount <= 400.0
-    assert any("position risk slot #2: 4.00% cap" in control for control in second.controls)
-    assert any("position risk slot #3: 4.00% cap" in control for control in third.controls)
-    assert any("position risk slot #10: 4.00% cap" in control for control in tenth.controls)
+    assert fifth.allowed
+    assert second.risk_amount <= 200.0
+    assert third.risk_amount <= 150.0
+    assert fifth.risk_amount <= 100.0
+    assert any("position risk slot #2: 2.00% cap" in control for control in second.controls)
+    assert any("position risk slot #3: 1.50% cap" in control for control in third.controls)
+    assert any("position risk slot #5: 1.00% cap" in control for control in fifth.controls)
 
 
 def test_risk_engine_blocks_when_total_open_lot_is_full() -> None:
@@ -952,7 +1064,7 @@ def test_risk_engine_blocks_when_total_open_lot_is_full() -> None:
         reasons=["test"],
         agent_decisions=[],
     )
-    account = AccountState(balance=10_000.0, equity=10_000.0, open_positions=9, open_lot_size=0.5)
+    account = AccountState(balance=10_000.0, equity=10_000.0, open_positions=4, open_lot_size=0.05)
 
     risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
 
@@ -960,15 +1072,15 @@ def test_risk_engine_blocks_when_total_open_lot_is_full() -> None:
     assert "max total open lot reached" in risk.reason
 
 
-def test_high_signal_risk_does_not_reduce_five_percent_slot_budget() -> None:
+def test_high_signal_risk_reduces_slot_budget_by_configured_factor() -> None:
     config = AppConfig()
     risk_config = replace(config.risk, max_lot_size=100.0)
     snapshot = MockMarketData().snapshot()
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.SELL,
-        score=-80.0,
-        confidence=80,
+        score=-95.0,
+        confidence=95,
         risk_level=RiskLevel.HIGH,
         reasons=["test"],
         agent_decisions=[],
@@ -981,8 +1093,8 @@ def test_high_signal_risk_does_not_reduce_five_percent_slot_budget() -> None:
     )
 
     assert risk.allowed
-    assert risk.risk_amount > 15.0
-    assert any("signal risk HIGH: risk x1.00" in control for control in risk.controls)
+    assert risk.risk_amount <= 11.25
+    assert any("signal risk HIGH: risk x0.75" in control for control in risk.controls)
 
 
 def test_risk_engine_blocks_unprotected_position() -> None:
@@ -996,8 +1108,8 @@ def test_risk_engine_blocks_unprotected_position() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -1015,8 +1127,8 @@ def test_risk_engine_allows_pyramiding_when_only_existing_basket_is_not_profitab
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.SELL,
-        score=-80.0,
-        confidence=80,
+        score=-95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -1049,8 +1161,8 @@ def test_risk_engine_blocks_short_pyramid_into_oversold_support() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.SELL,
-        score=-80.0,
-        confidence=80,
+        score=-95.0,
+        confidence=95,
         risk_level=RiskLevel.MEDIUM,
         reasons=["test"],
         agent_decisions=[technical_sell],
@@ -1070,8 +1182,8 @@ def test_risk_engine_caps_lot_size() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.LOW,
         reasons=["test"],
         agent_decisions=[],
@@ -1092,8 +1204,8 @@ def test_risk_engine_does_not_let_min_lot_override_reduced_risk() -> None:
     signal = CompositeSignal(
         symbol=snapshot.symbol,
         action=TradeAction.BUY,
-        score=80.0,
-        confidence=80,
+        score=95.0,
+        confidence=95,
         risk_level=RiskLevel.EXTREME,
         reasons=["test"],
         agent_decisions=[],

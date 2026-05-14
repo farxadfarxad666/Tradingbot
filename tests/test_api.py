@@ -298,16 +298,21 @@ def test_risk_mode_endpoint_applies_named_profile(monkeypatch) -> None:
     monkeypatch.setattr(server, "save_runtime_app_config", lambda config, **kwargs: saved.append((config, kwargs)))
     monkeypatch.setattr(server, "append_runtime_alert", lambda *args, **kwargs: alerts.append((args, kwargs)))
 
-    response = client.post("/risk-mode", json={"mode": "normal"})
+    response = client.post("/risk-mode", json={"mode": "berserk"})
 
     assert response.status_code == 200
     body = response.json()
-    assert body["risk_mode"] == "normal"
-    assert body["risk"]["risk_per_trade_pct"] == 1.0
-    assert body["risk"]["max_daily_loss_pct"] == 5.0
+    assert body["risk_mode"] == "berserk"
+    assert body["risk"]["risk_per_trade_pct"] == 2.0
+    assert body["risk"]["max_daily_loss_pct"] == 8.0
     assert body["risk"]["min_signal_score"] == 90.0
-    assert saved[0][1]["risk_mode"] == "normal"
+    assert saved[0][1]["risk_mode"] == "berserk"
     assert alerts
+
+    response = client.post("/risk-mode", json={"mode": "safe"})
+    assert response.status_code == 200
+    assert response.json()["risk_mode"] == "safe"
+    assert response.json()["risk"]["risk_per_trade_pct"] == 0.5
 
 
 def test_risk_modes_endpoint_lists_active_profile(monkeypatch) -> None:
@@ -317,8 +322,9 @@ def test_risk_modes_endpoint_lists_active_profile(monkeypatch) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["active"] == "custom"
-    assert {item["name"] for item in body["modes"]} == {"safe", "normal", "aggressive"}
+    assert body["active"] == "berserk"
+    # Presets restored: safe/normal plus editable berserk.
+    assert {item["name"] for item in body["modes"]} == {"safe", "normal", "berserk"}
 
 
 def test_runtime_risk_config_does_not_override_live_trading_flag(tmp_path) -> None:

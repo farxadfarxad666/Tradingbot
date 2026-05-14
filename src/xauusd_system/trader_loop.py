@@ -50,6 +50,12 @@ class TraderLoopConfig:
     min_live_quality_avg_pnl: float = 0.0
     monitor_status_path: str = "data/runtime/data_monitor_status.json"
     monitor_stale_seconds: int = 180
+    # CRITICAL monitor jobs: a failure here blocks live entries (data integrity / price source / DB).
+    # All other jobs (fundamentals, political_news, political) are advisory and degrade gracefully —
+    # a failure adds a warning to controls but does NOT block live.
+    critical_monitor_jobs: frozenset[str] = field(
+        default_factory=lambda: frozenset({"prices", "calendar", "db_import"})
+    )
     order_lock_path: str = "data/runtime/order_send.lock"
     order_lock_stale_seconds: int = 30
     approved_live_horizons: set[TradingHorizon] = field(default_factory=lambda: {TradingHorizon.LONG, TradingHorizon.SHORT})
@@ -290,11 +296,17 @@ class AutonomousTraderLoop:
         if isinstance(jobs, dict):
             failed = [name for name, job in jobs.items() if isinstance(job, dict) and job.get("ok") is False]
             if failed:
-                return self._blocked_live_order(
-                    "monitor_job_failed",
-                    f"live safety guard: monitor jobs failed: {', '.join(sorted(failed))}",
-                    failed_jobs=sorted(failed),
-                )
+                critical_failed = sorted(name for name in failed if name in self.loop_config.critical_monitor_jobs)
+                degraded_failed = sorted(name for name in failed if name not in self.loop_config.critical_monitor_jobs)
+                if critical_failed:
+                    return self._blocked_live_order(
+                        "monitor_job_failed",
+                        f"live safety guard: critical monitor jobs failed: {', '.join(critical_failed)}",
+                        failed_jobs=critical_failed,
+                        degraded_jobs=degraded_failed,
+                    )
+                # degraded-only failures — log as warning via journal but do NOT block live.
+                # (warning surfaces via dashboard/alerts; live continues with cached advisory data.)
         return None
 
     def _live_quality_guard(self) -> ExecutionResult | None:
