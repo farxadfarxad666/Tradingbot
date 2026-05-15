@@ -12,6 +12,7 @@ from xauusd_system.agents.gold_regime import GoldRegimeAgent
 from xauusd_system.agents.model_ranked_indicators import ModelRankedIndicatorAgent
 from xauusd_system.agents.rectangle_breakout import RectangleBreakoutAgent
 from xauusd_system.agents.structure_fibonacci import StructureFibonacciAgent
+from xauusd_system.agents.correlation_veto import CorrelationVetoAgent
 from xauusd_system.agents.volatility_regime import VolatilityRegimeAgent
 from xauusd_system.models import (
     AccountState,
@@ -130,6 +131,26 @@ def test_volatility_regime_agent_is_advisory_only() -> None:
     assert decision.confidence == 0
     assert decision.metadata["advisory_only"] is True
     assert decision.metadata["regime"] in {"low_vol", "normal_vol", "elevated_vol", "extreme_vol"}
+
+
+def test_correlation_veto_agent_reads_usd_pressure() -> None:
+    snapshot = MockMarketData().snapshot()
+    strong_usd = replace(
+        snapshot,
+        macro=replace(snapshot.macro, dxy_trend=0.8, real_yield_trend=0.2),
+    )
+    weak_usd = replace(
+        snapshot,
+        macro=replace(snapshot.macro, dxy_trend=-0.8, real_yield_trend=-0.2),
+    )
+
+    sell_bias = CorrelationVetoAgent().analyze(strong_usd)
+    buy_bias = CorrelationVetoAgent().analyze(weak_usd)
+
+    assert sell_bias.agent == "correlation_veto"
+    assert sell_bias.bias == Bias.SELL
+    assert sell_bias.metadata["advisory_only"] is True
+    assert buy_bias.bias == Bias.BUY
 
 
 def test_structure_fibonacci_agent_adds_advisory_context() -> None:

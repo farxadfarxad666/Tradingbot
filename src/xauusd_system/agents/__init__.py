@@ -7,6 +7,7 @@ from .gold_regime import GoldRegimeAgent
 from .model_ranked_indicators import ModelRankedIndicatorAgent
 from .political import PoliticalAgent
 from .rectangle_breakout import RectangleBreakoutAgent
+from .correlation_veto import CorrelationVetoAgent
 from .structure_fibonacci import StructureFibonacciAgent
 from .technical import TechnicalAgent
 from .volatility_regime import VolatilityRegimeAgent
@@ -20,6 +21,7 @@ __all__ = [
     "PoliticalAgent",
     "RectangleBreakoutAgent",
     "VolatilityRegimeAgent",
+    "CorrelationVetoAgent",
     "AITechnicalAgent",
     "AIFundamentalAgent",
     "AIMacroPoliticalAgent",
