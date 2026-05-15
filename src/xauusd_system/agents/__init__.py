@@ -9,6 +9,7 @@ from .political import PoliticalAgent
 from .rectangle_breakout import RectangleBreakoutAgent
 from .structure_fibonacci import StructureFibonacciAgent
 from .technical import TechnicalAgent
+from .volatility_regime import VolatilityRegimeAgent
 
 __all__ = [
     "TechnicalAgent",
@@ -18,6 +19,7 @@ __all__ = [
     "FundamentalAgent",
     "PoliticalAgent",
     "RectangleBreakoutAgent",
+    "VolatilityRegimeAgent",
     "AITechnicalAgent",
     "AIFundamentalAgent",
     "AIMacroPoliticalAgent",

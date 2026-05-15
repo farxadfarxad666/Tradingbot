@@ -12,6 +12,7 @@ from xauusd_system.agents.gold_regime import GoldRegimeAgent
 from xauusd_system.agents.model_ranked_indicators import ModelRankedIndicatorAgent
 from xauusd_system.agents.rectangle_breakout import RectangleBreakoutAgent
 from xauusd_system.agents.structure_fibonacci import StructureFibonacciAgent
+from xauusd_system.agents.volatility_regime import VolatilityRegimeAgent
 from xauusd_system.models import (
     AccountState,
     AgentDecision,
@@ -117,6 +118,18 @@ def test_gold_regime_agent_classifies_clean_bull_trend() -> None:
     assert decision.bias == Bias.BUY
     assert decision.confidence >= 60
     assert decision.metadata["regime"].startswith("gold_bull_trend")
+
+
+def test_volatility_regime_agent_is_advisory_only() -> None:
+    snapshot = MockMarketData().snapshot()
+
+    decision = VolatilityRegimeAgent().analyze(snapshot)
+
+    assert decision.agent == "volatility_regime"
+    assert decision.bias == Bias.NEUTRAL
+    assert decision.confidence == 0
+    assert decision.metadata["advisory_only"] is True
+    assert decision.metadata["regime"] in {"low_vol", "normal_vol", "elevated_vol", "extreme_vol"}
 
 
 def test_structure_fibonacci_agent_adds_advisory_context() -> None:
