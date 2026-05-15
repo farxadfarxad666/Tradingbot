@@ -1121,7 +1121,7 @@ def test_risk_engine_blocks_unprotected_position() -> None:
     assert "without SL/TP" in risk.reason
 
 
-def test_risk_engine_allows_pyramiding_when_only_existing_basket_is_not_profitable() -> None:
+def test_risk_engine_blocks_pyramiding_when_existing_basket_is_negative() -> None:
     config = AppConfig()
     snapshot = MockMarketData().snapshot()
     signal = CompositeSignal(
@@ -1137,7 +1137,8 @@ def test_risk_engine_allows_pyramiding_when_only_existing_basket_is_not_profitab
 
     risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
 
-    assert risk.allowed
+    assert not risk.allowed
+    assert "basket floating PnL is negative" in risk.reason
 
 
 def test_risk_engine_blocks_short_pyramid_into_oversold_support() -> None:
