@@ -54,6 +54,7 @@ from xauusd_system.research.gold_strategy_lab import build_gold_strategy_bluepri
 from xauusd_system.research.indicator_discovery import build_indicator_discovery_report
 from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
 from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
+from xauusd_system.research.profit_lab import build_profit_lab_report
 from xauusd_system.research.strategy_miner import build_strategy_miner_report
 from xauusd_system.runtime_alerts import append_runtime_alert
 from xauusd_system.validation_report import build_live_vs_backtest_report
@@ -444,7 +445,7 @@ def dashboard_ui() -> str:
 <body>
   <header>
     <div><h1>Панель торговли GOLD</h1><div id="last-refresh" class="muted">загрузка...</div></div>
-    <nav><a href="/ui/entry-conditions">Entry Conditions</a><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/research/strategy-miner">Strategy Miner</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
+    <nav><a href="/ui/entry-conditions">Entry Conditions</a><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/research/strategy-miner">Strategy Miner</a><a href="/ui/research/profit-lab">Profit Lab</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
   </header>
   <main>
     <section class="span-3"><h2>Цена</h2><div id="price" class="value">...</div><div id="spread" class="muted"></div></section>
@@ -1342,6 +1343,97 @@ def strategy_miner_ui() -> str:
       document.getElementById('table').innerHTML = table((data.top_candidates || []).slice(0, 30));
       document.getElementById('queue').innerHTML = queue(data.self_development_queue || []);
       document.getElementById('method').innerHTML = `<div class="muted">${text(method.principle || '')}</div><pre>${text(JSON.stringify(method, null, 2))}</pre>`;
+    }
+    load();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/research/profit-lab")
+def profit_lab(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_profit_lab_report(use_cache=False))
+
+
+@app.get("/ui/research/profit-lab", response_class=HTMLResponse)
+def profit_lab_ui() -> str:
+    return """
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Profit Lab</title>
+  <style>
+    :root { font-family: Arial, sans-serif; color-scheme: light; }
+    body { margin:0; background:#f4f6f8; color:#18212f; }
+    header { padding:16px 24px; background:#172033; color:white; display:flex; justify-content:space-between; gap:12px; align-items:center; }
+    header a { color:white; margin-right:12px; text-decoration:none; font-size:13px; }
+    button { border:0; background:#0f766e; color:white; padding:8px 10px; border-radius:6px; cursor:pointer; }
+    main { padding:16px; display:grid; gap:12px; grid-template-columns:repeat(12,1fr); }
+    section { grid-column:span 12; background:white; border:1px solid #d9e0e8; border-radius:8px; padding:14px; }
+    .span-3 { grid-column:span 3; }
+    .span-6 { grid-column:span 6; }
+    .value { font-size:24px; font-weight:700; }
+    .muted { color:#667085; font-size:12px; }
+    .good { color:#067647; font-weight:700; }
+    .warn { color:#b54708; font-weight:700; }
+    .bad { color:#b42318; font-weight:700; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th,td { text-align:left; padding:8px 7px; border-bottom:1px solid #e8edf3; vertical-align:top; }
+    th { color:#667085; font-size:11px; text-transform:uppercase; }
+    @media(max-width:900px){ .span-3,.span-6{grid-column:span 12;} header{flex-direction:column; align-items:flex-start;} }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Profit Lab</strong><div id="status" class="muted">loading...</div></div>
+    <div><a href="/ui">Dashboard</a><a href="/ui/research/strategy-miner">Strategy Miner</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-3"><h2>Tested</h2><div id="tested" class="value">...</div><div class="muted">strategy candidates</div></section>
+    <section class="span-3"><h2>80%+</h2><div id="high-precision" class="value">...</div><div class="muted">high precision candidates</div></section>
+    <section class="span-3"><h2>Promote</h2><div id="promote" class="value">...</div><div class="muted">shadow/quarantine only</div></section>
+    <section class="span-3"><h2>Shadow</h2><div id="shadow" class="value">...</div><div class="muted">watch candidates</div></section>
+    <section><h2>Promotion Gate</h2><div id="promotions"></div></section>
+    <section class="span-6"><h2>NO_TRADE Gates</h2><div id="gates"></div></section>
+    <section class="span-6"><h2>Promotion Queue</h2><div id="queue"></div></section>
+  </main>
+  <script>
+    function text(value) { return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+    function verdict(v) {
+      const cls = v === 'promote' ? 'good' : v === 'shadow' ? 'warn' : 'bad';
+      return `<span class="${cls}">${text(v)}</span>`;
+    }
+    function table(rows, cols) {
+      if (!rows || !rows.length) return '<div class="muted">No rows</div>';
+      return '<table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => `<td>${c[2] ? c[2](r[c[1]], r) : text(r[c[1]])}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table>';
+    }
+    async function load() {
+      document.getElementById('status').textContent = 'running...';
+      const data = await fetch('/research/profit-lab?_=' + Date.now(), {cache:'no-store'}).then(r => r.json());
+      const method = data.method || {};
+      document.getElementById('status').textContent = `${data.status || 'done'} | target ${method.target_winrate_pct ?? 80}%`;
+      document.getElementById('tested').textContent = data.tested_candidate_count ?? 'n/a';
+      document.getElementById('high-precision').textContent = data.high_precision_count ?? 'n/a';
+      document.getElementById('promote').textContent = data.promote_count ?? 'n/a';
+      document.getElementById('shadow').textContent = data.shadow_count ?? 'n/a';
+      document.getElementById('promotions').innerHTML = table((data.top_promotions || []).slice(0, 20), [
+        ['Rule','rule_key'], ['Dir','direction'], ['Family','family'], ['Verdict','promotion_verdict', verdict],
+        ['Winrate','avg_window_winrate_pct'], ['Worst WR','worst_window_winrate_pct'], ['Avg pts','avg_window_points'],
+        ['Worst pts','worst_window_points'], ['Pass','pass_rate_pct'], ['Why','rationale']
+      ]);
+      document.getElementById('gates').innerHTML = table(data.no_trade_gates || [], [
+        ['Action','action'], ['Rule','rule_key'], ['Dir','direction'], ['Winrate','avg_window_winrate_pct'],
+        ['Avg pts','avg_window_points'], ['Reason','reason']
+      ]);
+      document.getElementById('queue').innerHTML = table(data.promotion_queue || [], [
+        ['Priority','priority'], ['Rule','rule_key'], ['Verdict','verdict'], ['Prompt','prompt']
+      ]);
     }
     load();
   </script>
