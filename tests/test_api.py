@@ -84,6 +84,8 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     mixed = client.get("/research/mixed-regime-report")
     indicators = client.get("/research/indicator-discovery")
     indicators_ui = client.get("/ui/research/indicator-discovery")
+    strategy_miner = client.get("/research/strategy-miner")
+    strategy_miner_ui = client.get("/ui/research/strategy-miner")
 
     assert response.status_code == 200
     body = response.json()
@@ -109,6 +111,12 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     assert indicators_ui.status_code == 200
     assert "Indicator Discovery" in indicators_ui.text
     assert "Live integrations" in indicators_ui.text
+    assert strategy_miner.status_code == 200
+    assert strategy_miner.json()["status"] == "strategy-miner-ready"
+    assert "top_candidates" in strategy_miner.json()
+    assert strategy_miner_ui.status_code == 200
+    assert "Strategy Miner" in strategy_miner_ui.text
+    assert "Self-development Queue" in strategy_miner_ui.text
     assert ui.status_code == 200
     assert "Journal Analytics" in ui.text
 

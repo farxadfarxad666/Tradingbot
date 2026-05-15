@@ -6,6 +6,7 @@ from xauusd_system.models import Candle
 from xauusd_system.research.dataset import TrainingExample
 from xauusd_system.research.features import build_feature_row
 from xauusd_system.research.labeling import label_future_return
+from xauusd_system.research.strategy_miner import mine_strategy_candidates
 from xauusd_system.research.training import build_training_profile
 
 
@@ -58,3 +59,14 @@ def test_training_profile_summarizes_examples() -> None:
     assert profile.label_counts["BUY"] == 1
     assert profile.feature_means_by_label["BUY"]["dxy_trend"] == -0.2
 
+
+def test_strategy_miner_ranks_rules_across_splits() -> None:
+    candles = _candles(360)
+
+    candidates = mine_strategy_candidates(candles, horizon_bars=8, step=2, cost_points=0.0)
+
+    assert candidates
+    assert candidates[0].score >= candidates[-1].score
+    assert {item.family for item in candidates} & {"technical", "fundamental", "political", "combo"}
+    assert candidates[0].train.sample_count > 0
+    assert candidates[0].recommendation in {"candidate", "watch", "reject"}

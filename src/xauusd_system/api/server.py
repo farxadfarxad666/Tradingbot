@@ -54,6 +54,7 @@ from xauusd_system.research.gold_strategy_lab import build_gold_strategy_bluepri
 from xauusd_system.research.indicator_discovery import build_indicator_discovery_report
 from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
 from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
+from xauusd_system.research.strategy_miner import build_strategy_miner_report
 from xauusd_system.runtime_alerts import append_runtime_alert
 from xauusd_system.validation_report import build_live_vs_backtest_report
 
@@ -443,7 +444,7 @@ def dashboard_ui() -> str:
 <body>
   <header>
     <div><h1>Панель торговли GOLD</h1><div id="last-refresh" class="muted">загрузка...</div></div>
-    <nav><a href="/ui/entry-conditions">Entry Conditions</a><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
+    <nav><a href="/ui/entry-conditions">Entry Conditions</a><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/research/strategy-miner">Strategy Miner</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
   </header>
   <main>
     <section class="span-3"><h2>Цена</h2><div id="price" class="value">...</div><div id="spread" class="muted"></div></section>
@@ -1254,6 +1255,99 @@ def mixed_regime_report(response: Response) -> dict[str, Any]:
 def indicator_discovery(response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     return _to_json(build_indicator_discovery_report())
+
+
+@app.get("/research/strategy-miner")
+def strategy_miner(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_strategy_miner_report(use_cache=False))
+
+
+@app.get("/ui/research/strategy-miner", response_class=HTMLResponse)
+def strategy_miner_ui() -> str:
+    return """
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Strategy Miner</title>
+  <style>
+    :root { font-family: Arial, sans-serif; color-scheme: light; }
+    body { margin:0; background:#f4f6f8; color:#18212f; }
+    header { padding:16px 24px; background:#172033; color:white; display:flex; justify-content:space-between; gap:12px; align-items:center; }
+    header a { color:white; margin-right:12px; text-decoration:none; font-size:13px; }
+    button { border:0; background:#0f766e; color:white; padding:8px 10px; border-radius:6px; cursor:pointer; }
+    main { padding:16px; display:grid; gap:12px; grid-template-columns:repeat(12,1fr); }
+    section { grid-column:span 12; background:white; border:1px solid #d9e0e8; border-radius:8px; padding:14px; }
+    .span-3 { grid-column:span 3; }
+    .span-6 { grid-column:span 6; }
+    .value { font-size:24px; font-weight:700; }
+    .muted { color:#667085; font-size:12px; }
+    .good { color:#067647; font-weight:700; }
+    .bad { color:#b42318; font-weight:700; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th,td { text-align:left; padding:8px 7px; border-bottom:1px solid #e8edf3; vertical-align:top; }
+    th { color:#667085; font-size:11px; text-transform:uppercase; }
+    @media(max-width:900px){ .span-3,.span-6{grid-column:span 12;} header{flex-direction:column; align-items:flex-start;} }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Strategy Miner</strong><div id="status" class="muted">loading...</div></div>
+    <div><a href="/ui">Dashboard</a><a href="/ui/research/indicator-discovery">Indicators</a><button onclick="load()">Refresh</button></div>
+  </header>
+  <main>
+    <section class="span-3"><h2>Candidates</h2><div id="candidates" class="value">...</div><div class="muted">rules mined from history</div></section>
+    <section class="span-3"><h2>Approved</h2><div id="approved" class="value">...</div><div class="muted">survived train/validation/forward</div></section>
+    <section class="span-3"><h2>Rows</h2><div id="rows" class="value">...</div><div id="coverage" class="muted"></div></section>
+    <section class="span-3"><h2>Cost</h2><div id="cost" class="value">...</div><div class="muted">estimated points per trade</div></section>
+    <section><h2>Top Rules</h2><div id="table"></div></section>
+    <section class="span-6"><h2>Self-development Queue</h2><div id="queue"></div></section>
+    <section class="span-6"><h2>Method</h2><div id="method"></div></section>
+  </main>
+  <script>
+    function text(value) { return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+    function table(rows) {
+      if (!rows || !rows.length) return '<div class="muted">No mined rules yet</div>';
+      const cols = [
+        ['Rule','rule_key'], ['Family','family'], ['Dir','direction'], ['Score','score'],
+        ['Train','train'], ['Val','validation'], ['Forward','forward'], ['Use','recommendation'], ['Why','rationale']
+      ];
+      return '<table><thead><tr>' + cols.map(c => `<th>${c[0]}</th>`).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + cols.map(c => {
+          const v = r[c[1]];
+          if (v && typeof v === 'object') return `<td>${text(v.sample_count)} / ${text(v.avg_net_points)} pts / ${text(v.winrate_pct)}%</td>`;
+          const cls = c[1] === 'recommendation' && v === 'candidate' ? 'good' : c[1] === 'recommendation' && v === 'reject' ? 'bad' : '';
+          return `<td class="${cls}">${text(v)}</td>`;
+        }).join('') + '</tr>').join('') + '</tbody></table>';
+    }
+    function queue(rows) {
+      if (!rows || !rows.length) return '<div class="muted">No queue</div>';
+      return '<table><thead><tr><th>Priority</th><th>Rule</th><th>Prompt</th></tr></thead><tbody>' +
+        rows.map(r => `<tr><td>${text(r.priority)}</td><td>${text(r.rule_key)}</td><td>${text(r.prompt)}</td></tr>`).join('') +
+        '</tbody></table>';
+    }
+    async function load() {
+      document.getElementById('status').textContent = 'running...';
+      const data = await fetch('/research/strategy-miner?_=' + Date.now(), {cache:'no-store'}).then(r => r.json());
+      const coverage = data.data_coverage || {};
+      const method = data.method || {};
+      document.getElementById('status').textContent = data.status || 'done';
+      document.getElementById('candidates').textContent = data.candidate_count ?? 'n/a';
+      document.getElementById('approved').textContent = data.approved_candidate_count ?? 'n/a';
+      document.getElementById('rows').textContent = coverage.price_rows ?? 'n/a';
+      document.getElementById('coverage').textContent = `${coverage.price_start || ''} -> ${coverage.price_end || ''}`;
+      document.getElementById('cost').textContent = method.estimated_cost_points ?? 'n/a';
+      document.getElementById('table').innerHTML = table((data.top_candidates || []).slice(0, 30));
+      document.getElementById('queue').innerHTML = queue(data.self_development_queue || []);
+      document.getElementById('method').innerHTML = `<div class="muted">${text(method.principle || '')}</div><pre>${text(JSON.stringify(method, null, 2))}</pre>`;
+    }
+    load();
+  </script>
+</body>
+</html>
+"""
 
 
 @app.get("/ui/research/indicator-discovery", response_class=HTMLResponse)
