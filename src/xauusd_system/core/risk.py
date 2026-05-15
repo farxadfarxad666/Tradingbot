@@ -316,9 +316,48 @@ class RiskEngine:
         snapshot: MarketSnapshot,
         account: AccountState,
     ) -> str | None:
+        """Smart anti-pyramid veto — multi-criteria защита от добавления в плохую корзину.
+
+        Checks (in order, any one blocks):
+        1. Basket floating PnL must be >= 0 (no martingale into losing basket)
+        2. Gold regime agreement with new signal direction (no add-on against regime)
+        3. RSI extreme reversal block (oversold for SELL, overbought for BUY)
+        4. Structure proximity (too close to support/resistance)
+
+        Motivated by hour-21 killer pattern: bot pyramided 3 SELL @ 21:00-21:39 UTC into
+        already-losing basket, no regime check, all stopped overnight. Smart veto would
+        have blocked entries #2 and #3 because basket was already negative.
+        """
         if account.open_positions <= 0:
             return None
 
+        # Check 1: Basket floating PnL must be non-negative (avoid martingale).
+        # Strict: any negative basket → no add-on. Conservative for hour-21 killer pattern.
+        #
+        if account.floating_pnl < 0:
+            return (
+                f"pyramiding blocked: basket floating PnL is negative "
+                f"({account.floating_pnl:.2f}); avoid martingale add-on"
+            )
+
+        # Check 2: Gold regime agreement (если есть gold_regime agent decision)
+        gold_regime = next(
+            (d for d in signal.agent_decisions if d.agent == "gold_regime"),
+            None,
+        )
+        if gold_regime is not None and gold_regime.bias.value != "NEUTRAL":
+            regime_bias_matches_signal = (
+                (signal.action == TradeAction.BUY and gold_regime.bias.value == "BUY")
+                or (signal.action == TradeAction.SELL and gold_regime.bias.value == "SELL")
+            )
+            if not regime_bias_matches_signal and gold_regime.confidence >= 60:
+                return (
+                    f"pyramiding blocked: gold_regime ({gold_regime.bias.value} @ "
+                    f"{gold_regime.confidence}%) conflicts with add-on direction "
+                    f"({signal.action.value})"
+                )
+
+        # Check 3 & 4: technical-based (existing logic preserved)
         technical = next((decision for decision in signal.agent_decisions if decision.agent == "technical"), None)
         if technical is None:
             return None
