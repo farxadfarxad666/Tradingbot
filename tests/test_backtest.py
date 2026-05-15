@@ -8,6 +8,8 @@ from xauusd_system.config import AppConfig
 from xauusd_system.models import Candle, TradingHorizon
 from xauusd_system.research.backtest import (
     BacktestConfig,
+    _OpenTrade,
+    _close,
     _size_trade,
     run_backtest,
     run_combined_backtest,
@@ -68,6 +70,60 @@ def test_backtest_runs_and_saves_outputs(tmp_path) -> None:
     assert report.trade_count <= 2
     assert report_path.exists()
     assert trades_path.exists()
+
+
+def test_backtest_realistic_costs_are_reported(tmp_path) -> None:
+    entry = Candle(
+        time=datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc),
+        open=2000.0,
+        high=2001.0,
+        low=1999.0,
+        close=2000.0,
+        tick_volume=100,
+    )
+    exit_ = Candle(
+        time=datetime(2026, 1, 5, 13, 0, tzinfo=timezone.utc),
+        open=2004.0,
+        high=2006.0,
+        low=2003.0,
+        close=2005.0,
+        tick_volume=100,
+    )
+    open_trade = _OpenTrade(
+        entry_index=200,
+        action="BUY",
+        horizon=TradingHorizon.LONG,
+        entry_price=2000.0,
+        stop_loss=1990.0,
+        take_profit=2018.0,
+        lot_size=0.01,
+        risk_amount=10.0,
+    )
+
+    realistic_trade = _close(
+        open_trade,
+        entry,
+        exit_,
+        2005.0,
+        "force_close",
+        BacktestConfig(use_realistic_costs=True),
+        [],
+    )
+    legacy_trade = _close(
+        open_trade,
+        entry,
+        exit_,
+        2005.0,
+        "force_close",
+        BacktestConfig(use_realistic_costs=False),
+        [],
+    )
+
+    assert realistic_trade.cost_model_name == "realistic_costs_v1"
+    assert realistic_trade.total_cost_usd > 0
+    assert realistic_trade.pnl < legacy_trade.pnl
+    assert legacy_trade.cost_model_name == "legacy_fixed_spread"
+    assert legacy_trade.total_cost_usd == 0.0
 
 
 def test_backtest_config_uses_live_risk_profile() -> None:

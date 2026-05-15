@@ -4,12 +4,13 @@ import csv
 import json
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from xauusd_system.config import AppConfig
 from xauusd_system.models import Candle, PoliticalRegime, TradingHorizon
+from xauusd_system.research.cost_model import CostModelConfig, compute_trade_cost, load_news_events
 from xauusd_system.research.dataset import (
     PoliticalRow,
     load_fundamental_csv,
@@ -41,6 +42,9 @@ class BacktestConfig:
     take_profit_r_multiple: float = 1.8
     min_stop: float = 1.5
     spread: float = 0.47
+    use_realistic_costs: bool = True
+    cost_model: CostModelConfig = field(default_factory=CostModelConfig)
+    cost_seed: int = 42
     news_before_minutes: int = 60
     news_after_minutes: int = 30
     cooldown_bars: int = 16
@@ -108,6 +112,17 @@ class BacktestTrade:
     pnl: float
     r_multiple: float
     exit_reason: str
+    gross_pnl: float = 0.0
+    spread_cost_usd: float = 0.0
+    slippage_cost_usd: float = 0.0
+    commission_usd: float = 0.0
+    swap_usd: float = 0.0
+    total_cost_usd: float = 0.0
+    entry_spread_points: float = 0.0
+    exit_spread_points: float = 0.0
+    entry_slippage_points: float = 0.0
+    exit_slippage_points: float = 0.0
+    cost_model_name: str = "legacy_fixed_spread"
 
 
 @dataclass(frozen=True)
@@ -127,6 +142,7 @@ class BacktestReport:
     horizon_trade_counts: dict[str, int]
     blocked_counts: dict[str, int]
     notes: list[str]
+    realized_costs_breakdown: dict[str, float | str] = field(default_factory=dict)
 
 
 @dataclass
@@ -158,6 +174,7 @@ def run_backtest(
     fundamentals = load_fundamental_csv(fundamentals_path) if fundamentals_path and Path(fundamentals_path).exists() else []
     politics = load_political_csv(political_path) if political_path and Path(political_path).exists() else []
     news_times = _load_high_impact_times(calendar_path) if calendar_path and Path(calendar_path).exists() else []
+    news_events = load_news_events(Path(calendar_path)) if calendar_path and Path(calendar_path).exists() else []
     cache = build_feature_cache(candles)
     politics_times = [row.time for row in politics]
 
@@ -174,7 +191,7 @@ def run_backtest(
     for index in range(200, len(candles)):
         candle = candles[index]
         if open_trade is not None:
-            closed = _check_exit(open_trade, candles[open_trade.entry_index], candle, cfg)
+            closed = _check_exit(open_trade, candles[open_trade.entry_index], candle, cfg, news_events)
             if closed is not None:
                 trade = closed
                 balance += trade.pnl
@@ -223,11 +240,11 @@ def run_backtest(
             blocked["risk_budget_too_small"] += 1
             continue
         if action == "BUY":
-            entry = candle.close + cfg.spread / 2.0
+            entry = candle.close + _legacy_spread_offset("BUY", cfg)
             stop = entry - stop_distance
             target = entry + stop_distance * cfg.take_profit_r_multiple
         else:
-            entry = candle.close - cfg.spread / 2.0
+            entry = candle.close + _legacy_spread_offset("SELL", cfg)
             stop = entry + stop_distance
             target = entry - stop_distance * cfg.take_profit_r_multiple
         open_trade = _OpenTrade(
@@ -245,7 +262,7 @@ def run_backtest(
 
     if open_trade is not None:
         final = candles[-1]
-        trades.append(_force_close(open_trade, candles[open_trade.entry_index], final, cfg))
+        trades.append(_force_close(open_trade, candles[open_trade.entry_index], final, cfg, news_events))
         balance += trades[-1].pnl
 
     report = _build_report(cfg, balance, max_drawdown_pct, trades, dict(monthly_counts), dict(blocked))
@@ -262,6 +279,8 @@ def run_combined_backtest(
     global_max_trades_per_month: int = _LIVE_RISK_CONFIG.max_trades_per_month,
     initial_balance: float = 10_000.0,
     spread: float = 0.47,
+    use_realistic_costs: bool = True,
+    cost_seed: int = 42,
     from_date: str | None = None,
     to_date: str | None = None,
     enabled_horizons: set[TradingHorizon] | None = None,
@@ -293,6 +312,9 @@ def run_combined_backtest(
             take_profit_r_multiple=cfg.take_profit_r_multiple,
             min_stop=cfg.min_stop,
             spread=spread,
+            use_realistic_costs=use_realistic_costs,
+            cost_model=cfg.cost_model,
+            cost_seed=cost_seed,
             news_before_minutes=cfg.news_before_minutes,
             news_after_minutes=cfg.news_after_minutes,
             cooldown_bars=cfg.cooldown_bars,
@@ -306,6 +328,7 @@ def run_combined_backtest(
     fundamentals = load_fundamental_csv(fundamentals_path) if fundamentals_path and Path(fundamentals_path).exists() else []
     politics = load_political_csv(political_path) if political_path and Path(political_path).exists() else []
     news_times = _load_high_impact_times(calendar_path) if calendar_path and Path(calendar_path).exists() else []
+    news_events = load_news_events(Path(calendar_path)) if calendar_path and Path(calendar_path).exists() else []
     cache = build_feature_cache(candles)
     politics_times = [row.time for row in politics]
 
@@ -324,7 +347,7 @@ def run_combined_backtest(
     for index in range(200, len(candles)):
         candle = candles[index]
         if open_trade is not None and open_cfg is not None:
-            closed = _check_exit(open_trade, candles[open_trade.entry_index], candle, open_cfg)
+            closed = _check_exit(open_trade, candles[open_trade.entry_index], candle, open_cfg, news_events)
             if closed is not None:
                 trade = closed
                 balance += trade.pnl
@@ -390,7 +413,7 @@ def run_combined_backtest(
 
     if open_trade is not None and open_cfg is not None:
         final = candles[-1]
-        trades.append(_force_close(open_trade, candles[open_trade.entry_index], final, open_cfg))
+        trades.append(_force_close(open_trade, candles[open_trade.entry_index], final, open_cfg, news_events))
         balance += trades[-1].pnl
 
     report = _build_report(base_cfg, balance, max_drawdown_pct, trades, dict(monthly_counts), dict(blocked))
@@ -406,6 +429,7 @@ def run_walk_forward_combined(
     global_max_trades_per_day: int = 5,
     global_max_trades_per_month: int = _LIVE_RISK_CONFIG.max_trades_per_month,
     spread: float = 0.47,
+    use_realistic_costs: bool = True,
     enabled_horizons: set[TradingHorizon] | None = None,
 ) -> dict[str, BacktestReport]:
     periods = {
@@ -423,6 +447,7 @@ def run_walk_forward_combined(
             global_max_trades_per_day=global_max_trades_per_day,
             global_max_trades_per_month=global_max_trades_per_month,
             spread=spread,
+            use_realistic_costs=use_realistic_costs,
             from_date=from_date,
             to_date=to_date,
             enabled_horizons=enabled_horizons,
@@ -468,6 +493,17 @@ def save_backtest_outputs(
                 "pnl",
                 "r_multiple",
                 "exit_reason",
+                "gross_pnl",
+                "spread_cost_usd",
+                "slippage_cost_usd",
+                "commission_usd",
+                "swap_usd",
+                "total_cost_usd",
+                "entry_spread_points",
+                "exit_spread_points",
+                "entry_slippage_points",
+                "exit_slippage_points",
+                "cost_model_name",
             ],
         )
         writer.writeheader()
@@ -518,11 +554,11 @@ def _build_open_trade(
     stop_distance = max(atr * cfg.atr_stop_multiplier, cfg.min_stop)
     lot_size, risk_amount = _size_trade(cfg, balance, stop_distance, open_positions=0)
     if action == "BUY":
-        entry = candle.close + cfg.spread / 2.0
+        entry = candle.close + _legacy_spread_offset("BUY", cfg)
         stop = entry - stop_distance
         target = entry + stop_distance * cfg.take_profit_r_multiple
     else:
-        entry = candle.close - cfg.spread / 2.0
+        entry = candle.close + _legacy_spread_offset("SELL", cfg)
         stop = entry + stop_distance
         target = entry - stop_distance * cfg.take_profit_r_multiple
     return _OpenTrade(
@@ -573,31 +609,47 @@ def _position_slot_risk_pct(cfg: BacktestConfig, open_positions: int) -> float:
     return budgets[-1]
 
 
-def _check_exit(open_trade: _OpenTrade, entry_candle: Candle, candle: Candle, cfg: BacktestConfig) -> BacktestTrade | None:
+def _check_exit(
+    open_trade: _OpenTrade,
+    entry_candle: Candle,
+    candle: Candle,
+    cfg: BacktestConfig,
+    news_events,
+) -> BacktestTrade | None:
     if open_trade.action == "BUY":
         if candle.low <= open_trade.stop_loss:
-            return _close(open_trade, entry_candle, candle, open_trade.stop_loss, "stop_loss", cfg)
+            return _close(open_trade, entry_candle, candle, open_trade.stop_loss, "stop_loss", cfg, news_events)
         if candle.high >= open_trade.take_profit:
-            return _close(open_trade, entry_candle, candle, open_trade.take_profit, "take_profit", cfg)
+            return _close(open_trade, entry_candle, candle, open_trade.take_profit, "take_profit", cfg, news_events)
     else:
         if candle.high >= open_trade.stop_loss:
-            return _close(open_trade, entry_candle, candle, open_trade.stop_loss, "stop_loss", cfg)
+            return _close(open_trade, entry_candle, candle, open_trade.stop_loss, "stop_loss", cfg, news_events)
         if candle.low <= open_trade.take_profit:
-            return _close(open_trade, entry_candle, candle, open_trade.take_profit, "take_profit", cfg)
+            return _close(open_trade, entry_candle, candle, open_trade.take_profit, "take_profit", cfg, news_events)
     return None
 
 
-def _force_close(open_trade: _OpenTrade, entry_candle: Candle, candle: Candle, cfg: BacktestConfig) -> BacktestTrade:
-    exit_price = candle.close - cfg.spread / 2.0 if open_trade.action == "BUY" else candle.close + cfg.spread / 2.0
-    return _close(open_trade, entry_candle, candle, exit_price, "force_close", cfg)
+def _force_close(open_trade: _OpenTrade, entry_candle: Candle, candle: Candle, cfg: BacktestConfig, news_events) -> BacktestTrade:
+    exit_price = candle.close + _legacy_exit_spread_offset(open_trade.action, cfg)
+    return _close(open_trade, entry_candle, candle, exit_price, "force_close", cfg, news_events)
 
 
-def _close(open_trade: _OpenTrade, entry_candle: Candle, candle: Candle, exit_price: float, reason: str, cfg: BacktestConfig) -> BacktestTrade:
+def _close(
+    open_trade: _OpenTrade,
+    entry_candle: Candle,
+    candle: Candle,
+    exit_price: float,
+    reason: str,
+    cfg: BacktestConfig,
+    news_events,
+) -> BacktestTrade:
     if open_trade.action == "BUY":
         raw_distance = exit_price - open_trade.entry_price
     else:
         raw_distance = open_trade.entry_price - exit_price
-    pnl = raw_distance * 100.0 * open_trade.lot_size
+    gross_pnl = raw_distance * 100.0 * open_trade.lot_size
+    cost = _trade_cost(open_trade, entry_candle, candle, cfg, news_events)
+    pnl = gross_pnl - cost["total_cost_usd"]
     r_multiple = pnl / open_trade.risk_amount if open_trade.risk_amount else 0.0
     return BacktestTrade(
         entry_time=entry_candle.time.isoformat(),
@@ -612,7 +664,94 @@ def _close(open_trade: _OpenTrade, entry_candle: Candle, candle: Candle, exit_pr
         pnl=round(pnl, 2),
         r_multiple=round(r_multiple, 3),
         exit_reason=reason,
+        gross_pnl=round(gross_pnl, 2),
+        spread_cost_usd=round(cost["spread_cost_usd"], 2),
+        slippage_cost_usd=round(cost["slippage_cost_usd"], 2),
+        commission_usd=round(cost["commission_usd"], 2),
+        swap_usd=round(cost["swap_usd"], 2),
+        total_cost_usd=round(cost["total_cost_usd"], 2),
+        entry_spread_points=round(cost["entry_spread_points"], 2),
+        exit_spread_points=round(cost["exit_spread_points"], 2),
+        entry_slippage_points=round(cost["entry_slippage_points"], 2),
+        exit_slippage_points=round(cost["exit_slippage_points"], 2),
+        cost_model_name=str(cost["cost_model_name"]),
     )
+
+
+def _legacy_spread_offset(action: str, cfg: BacktestConfig) -> float:
+    if cfg.use_realistic_costs:
+        return 0.0
+    return cfg.spread / 2.0 if action == "BUY" else -cfg.spread / 2.0
+
+
+def _legacy_exit_spread_offset(action: str, cfg: BacktestConfig) -> float:
+    if cfg.use_realistic_costs:
+        return 0.0
+    return -cfg.spread / 2.0 if action == "BUY" else cfg.spread / 2.0
+
+
+def _trade_cost(
+    open_trade: _OpenTrade,
+    entry_candle: Candle,
+    exit_candle: Candle,
+    cfg: BacktestConfig,
+    news_events,
+) -> dict[str, float | str]:
+    if not cfg.use_realistic_costs:
+        return {
+            "spread_cost_usd": 0.0,
+            "slippage_cost_usd": 0.0,
+            "commission_usd": 0.0,
+            "swap_usd": 0.0,
+            "total_cost_usd": 0.0,
+            "entry_spread_points": 0.0,
+            "exit_spread_points": 0.0,
+            "entry_slippage_points": 0.0,
+            "exit_slippage_points": 0.0,
+            "cost_model_name": "legacy_fixed_spread",
+        }
+    rng_seed = (
+        int(cfg.cost_seed)
+        + int(open_trade.entry_index * 1009)
+        + int(exit_candle.time.timestamp())
+        + (17 if open_trade.action == "BUY" else 31)
+    )
+    import random
+
+    breakdown = compute_trade_cost(
+        entry_time=entry_candle.time,
+        exit_time=exit_candle.time,
+        direction=open_trade.action,
+        lot_size=open_trade.lot_size,
+        config=cfg.cost_model,
+        news_events=news_events,
+        rng=random.Random(rng_seed),
+    )
+    cfg_cost = cfg.cost_model
+    spread_cost = (
+        (breakdown.entry_spread_points + breakdown.exit_spread_points)
+        * cfg_cost.point_size
+        * cfg_cost.contract_size
+        * open_trade.lot_size
+    )
+    slippage_cost = (
+        (breakdown.entry_slippage_points + breakdown.exit_slippage_points)
+        * cfg_cost.point_size
+        * cfg_cost.contract_size
+        * open_trade.lot_size
+    )
+    return {
+        "spread_cost_usd": spread_cost,
+        "slippage_cost_usd": slippage_cost,
+        "commission_usd": breakdown.commission_usd,
+        "swap_usd": breakdown.swap_usd,
+        "total_cost_usd": breakdown.total_cost_usd,
+        "entry_spread_points": breakdown.entry_spread_points,
+        "exit_spread_points": breakdown.exit_spread_points,
+        "entry_slippage_points": breakdown.entry_slippage_points,
+        "exit_slippage_points": breakdown.exit_slippage_points,
+        "cost_model_name": "realistic_costs_v1",
+    }
 
 
 def _build_report(
@@ -630,6 +769,7 @@ def _build_report(
     horizon_counts: dict[str, int] = defaultdict(int)
     for trade in trades:
         horizon_counts[trade.horizon] += 1
+    cost_breakdown = _aggregate_costs(trades, cfg)
     return BacktestReport(
         start_balance=cfg.initial_balance,
         end_balance=round(end_balance, 2),
@@ -648,10 +788,30 @@ def _build_report(
         notes=[
             "Backtest is a research approximation, not a profit guarantee.",
             "Risk sizing is synced to live RiskConfig, including horizon risk, position slots, total risk budget, and max lot cap.",
-            "Execution uses candle high/low ordering simplification and fixed spread.",
+            (
+                "Execution uses calibrated variable spread, slippage, commission, and swap costs."
+                if cfg.use_realistic_costs
+                else "Execution uses candle high/low ordering simplification and fixed spread."
+            ),
             "Use this to reject weak rules before demo forward testing.",
         ],
+        realized_costs_breakdown=cost_breakdown,
     )
+
+
+def _aggregate_costs(trades: list[BacktestTrade], cfg: BacktestConfig) -> dict[str, float | str]:
+    gross_abs = sum(abs(trade.gross_pnl) for trade in trades)
+    total_cost = sum(trade.total_cost_usd for trade in trades)
+    return {
+        "model": "realistic_costs_v1" if cfg.use_realistic_costs else "legacy_fixed_spread",
+        "spread_cost_usd": round(sum(trade.spread_cost_usd for trade in trades), 2),
+        "slippage_cost_usd": round(sum(trade.slippage_cost_usd for trade in trades), 2),
+        "commission_usd": round(sum(trade.commission_usd for trade in trades), 2),
+        "swap_usd": round(sum(trade.swap_usd for trade in trades), 2),
+        "total_cost_usd": round(total_cost, 2),
+        "avg_cost_per_trade_usd": round(total_cost / len(trades), 2) if trades else 0.0,
+        "total_cost_pct_of_abs_gross": round((total_cost / gross_abs) * 100.0, 2) if gross_abs else 0.0,
+    }
 
 
 def _load_high_impact_times(path: str | Path) -> list[datetime]:

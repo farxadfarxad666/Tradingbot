@@ -38,7 +38,12 @@ def main() -> None:
         help="0 disables the monthly trade cap, matching live default.",
     )
     parser.add_argument("--max-trades-per-day", type=int, default=None)
-    parser.add_argument("--spread", type=float, default=0.47)
+    parser.add_argument("--spread", type=float, default=0.47, help="Legacy fixed spread used only with --legacy-fixed-spread.")
+    parser.add_argument(
+        "--legacy-fixed-spread",
+        action="store_true",
+        help="Disable calibrated cost model and use old fixed-spread execution for comparison.",
+    )
     parser.add_argument("--min-adx", type=float, default=24.0)
     parser.add_argument("--horizon", choices=[item.value for item in TradingHorizon], default=TradingHorizon.DAY.value)
     parser.add_argument("--combined", action="store_true", help="Run SHORT/DAY/LONG as one shared GOLD portfolio.")
@@ -61,6 +66,7 @@ def main() -> None:
             global_max_trades_per_day=args.max_trades_per_day or 5,
             global_max_trades_per_month=args.max_trades_per_month,
             spread=args.spread,
+            use_realistic_costs=not args.legacy_fixed_spread,
             enabled_horizons=enabled_horizons,
         )
         save_walk_forward_report(reports, args.walk_forward_output)
@@ -68,7 +74,7 @@ def main() -> None:
             print(
                 f"{name}: trades={report.trade_count} return_pct={report.return_pct} "
                 f"max_dd_pct={report.max_drawdown_pct} expectancy_r={report.expectancy_r} "
-                f"horizons={report.horizon_trade_counts}"
+                f"horizons={report.horizon_trade_counts} costs={report.realized_costs_breakdown}"
             )
         print(f"walk_forward={args.walk_forward_output}")
         return
@@ -82,6 +88,7 @@ def main() -> None:
             global_max_trades_per_day=args.max_trades_per_day or 5,
             global_max_trades_per_month=args.max_trades_per_month,
             spread=args.spread,
+            use_realistic_costs=not args.legacy_fixed_spread,
             enabled_horizons=enabled_horizons,
         )
     else:
@@ -89,6 +96,7 @@ def main() -> None:
             "max_trades_per_month": args.max_trades_per_month,
             "spread": args.spread,
             "min_adx": args.min_adx,
+            "use_realistic_costs": not args.legacy_fixed_spread,
         }
         if args.risk_per_trade_pct is not None:
             patch["risk_per_trade_pct"] = args.risk_per_trade_pct
@@ -107,7 +115,7 @@ def main() -> None:
         f"trades={report.trade_count} return_pct={report.return_pct} "
         f"max_dd_pct={report.max_drawdown_pct} winrate={report.winrate_pct} "
         f"expectancy_r={report.expectancy_r} avg_trades_month={report.average_trades_per_month} "
-        f"horizons={report.horizon_trade_counts}"
+        f"horizons={report.horizon_trade_counts} costs={report.realized_costs_breakdown}"
     )
     print(f"report={args.report_output}")
     print(f"trades_csv={args.trades_output}")
