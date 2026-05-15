@@ -63,7 +63,9 @@ def main() -> None:
             fundamentals_path=args.fundamentals,
             political_path=args.politics,
             calendar_path=args.calendar,
-            global_max_trades_per_day=args.max_trades_per_day or 5,
+            global_max_trades_per_day=(
+                args.max_trades_per_day if args.max_trades_per_day is not None else live_risk.max_trades_per_day
+            ),
             global_max_trades_per_month=args.max_trades_per_month,
             spread=args.spread,
             use_realistic_costs=not args.legacy_fixed_spread,
@@ -85,7 +87,9 @@ def main() -> None:
             fundamentals_path=args.fundamentals,
             political_path=args.politics,
             calendar_path=args.calendar,
-            global_max_trades_per_day=args.max_trades_per_day or 5,
+            global_max_trades_per_day=(
+                args.max_trades_per_day if args.max_trades_per_day is not None else live_risk.max_trades_per_day
+            ),
             global_max_trades_per_month=args.max_trades_per_month,
             spread=args.spread,
             use_realistic_costs=not args.legacy_fixed_spread,

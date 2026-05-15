@@ -58,8 +58,8 @@ class RiskConfigPatchRequest(BaseModel):
     max_open_positions: int | None = Field(default=None, ge=1, le=10)
     max_trades_per_day: int | None = Field(default=None, ge=0, le=200)
     max_trades_per_month: int | None = Field(default=None, ge=0, le=5000)
-    max_total_open_lot_size: float | None = Field(default=None, gt=0, le=0.5)
-    max_lot_size: float | None = Field(default=None, gt=0, le=0.5)
+    max_total_open_lot_size: float | None = Field(default=None, gt=0, le=5)
+    max_lot_size: float | None = Field(default=None, gt=0, le=5)
     min_signal_score: float | None = Field(default=None, ge=1, le=100)
     atr_stop_multiplier: float | None = Field(default=None, gt=0, le=10)
     take_profit_r_multiple: float | None = Field(default=None, gt=0, le=10)
@@ -74,6 +74,11 @@ class RiskConfigPatchRequest(BaseModel):
 
 
 class RiskModeRequest(BaseModel):
+    mode: Literal["safe", "normal", "berserk"]
+
+
+class BalanceRiskPolicyRequest(BaseModel):
+    balance: Literal[200, 1000, 100000, 200000]
     mode: Literal["safe", "normal", "berserk"]
 
 

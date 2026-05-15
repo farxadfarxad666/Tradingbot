@@ -60,6 +60,7 @@ class RiskEngine:
                 stop_multiplier *= 1.25
 
         # Session gate — direction-aware (motivated by hour-18/21 UTC bear-overnight-SL pattern).
+        # (placement: after political, before min_signal_score — order preserved)
         # Three independent block lists:
         #   - session_blocked_hours_utc: blocks BOTH directions (conservative all-direction gate)
         #   - session_blocked_sell_hours_utc: blocks SELL only (bear killer — gold gap-up traps shorts)
@@ -128,7 +129,20 @@ class RiskEngine:
         technical_stop = self._technical_stop(signal, snapshot, price)
         if technical_stop is not None:
             technical_stop_distance = abs(price - technical_stop) * stop_multiplier
-            controls.append(f"technical SL from structure: {technical_stop:.2f}")
+            # Sanity cap: technical structure can occasionally return absurd values (e.g.
+            # support_m15 or resistance_m15 metadata bugs). Cap technical stop at max
+            # of 5× ATR or 3% of price — whichever larger. This prevents negative TP
+            # downstream when fallback TP = price - stop_distance × R-multiple.
+            max_reasonable_stop = max(atr_value * 5.0, price * 0.03)
+            if technical_stop_distance > max_reasonable_stop:
+                controls.append(
+                    f"technical SL clamped (was {technical_stop_distance:.2f}, "
+                    f"cap {max_reasonable_stop:.2f}); falling back to ATR-based"
+                )
+                technical_stop = None
+                technical_stop_distance = 0.0
+            else:
+                controls.append(f"technical SL from structure: {technical_stop:.2f}")
         else:
             technical_stop_distance = 0.0
         stop_distance = technical_stop_distance if technical_stop is not None else atr_stop_distance
@@ -210,6 +224,21 @@ class RiskEngine:
             take_profit = fallback_take_profit
             if technical_stop is not None:
                 controls.append(f"technical TP from structure risk: {fallback_take_profit:.2f}")
+
+        # Sanity cap on take_profit — must be positive and within reasonable range of entry.
+        # Defense against bogus structure metadata or huge fallback distances that
+        # produced negative TPs in some live decisions (id 14210 saw TP=-8324.54 for gold).
+        # TP must be > 0 and within 50% of entry price either direction.
+        if take_profit <= 0 or abs(take_profit - price) > price * 0.5:
+            # Force fallback to safe R-multiple at sane stop distance.
+            safe_stop = max(atr_stop_distance, self.symbol_config.min_stop_points * self.symbol_config.point)
+            if signal.action == TradeAction.BUY:
+                take_profit = price + safe_stop * self.risk_config.take_profit_r_multiple
+            else:
+                take_profit = price - safe_stop * self.risk_config.take_profit_r_multiple
+            controls.append(
+                f"TP sanity-clamped to {take_profit:.2f} (R-multiple from safe ATR stop)"
+            )
 
         return RiskDecision(
             allowed=True,

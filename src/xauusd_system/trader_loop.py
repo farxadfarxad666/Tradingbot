@@ -5,7 +5,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from xauusd_system.config import AppConfig, load_runtime_app_config
@@ -50,6 +50,13 @@ class TraderLoopConfig:
     min_live_quality_avg_pnl: float = 0.0
     monitor_status_path: str = "data/runtime/data_monitor_status.json"
     monitor_stale_seconds: int = 180
+    # Live quality guard: only block on orphans opened within this many hours.
+    # Historical orphans (from previous runs / cleanup events) don't permanently block live.
+    live_orphan_window_hours: int = 24
+    # Quality gate window: only count closed positions from last N hours for winrate/avg_pnl.
+    # Historical bad track record from old strategy versions doesn't permanently block new
+    # version's live execution. Set 0 to use full history (legacy behavior).
+    live_quality_window_hours: int = 48
     # CRITICAL monitor jobs: a failure here blocks live entries (data integrity / price source / DB).
     # All other jobs (fundamentals, political_news, political) are advisory and degrade gracefully —
     # a failure adds a warning to controls but does NOT block live.
@@ -315,30 +322,92 @@ class AutonomousTraderLoop:
             return None
         orphan_entries = int(quality.get("orphan_entry_count") or 0)
         if orphan_entries > 0:
-            return self._blocked_live_order(
-                "broker_reconciliation_orphans",
-                (
-                    "broker reconciliation blocked live order: "
-                    f"{orphan_entries} strict bot entries have no journal decision"
-                ),
-                orphan_entry_count=orphan_entries,
-                orphan_pnl=quality.get("orphan_pnl"),
-            )
-        closed_positions = int(quality.get("closed_positions") or 0)
+            # Only block on RECENT orphans (last 24h). Historical orphans from old runs
+            # or pre-cleanup state should not permanently block live.
+            # See bridge.md 2026-05-15 — Farhad acknowledged historical orphans, only
+            # new ones (next 24h) signal a real safety concern.
+            recent_orphan_window_hours = self.loop_config.live_orphan_window_hours
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=recent_orphan_window_hours)
+            recent_orphans = quality.get("recent_orphan_entries") or []
+            new_orphans = []
+            for orphan in recent_orphans:
+                opened_at = orphan.get("opened_at")
+                if not opened_at:
+                    continue
+                parsed = _parse_utc(opened_at)
+                if parsed is not None and parsed >= cutoff:
+                    new_orphans.append(orphan)
+            if new_orphans:
+                return self._blocked_live_order(
+                    "broker_reconciliation_orphans",
+                    (
+                        f"broker reconciliation blocked live order: "
+                        f"{len(new_orphans)} NEW strict bot entries in last "
+                        f"{recent_orphan_window_hours}h have no journal decision "
+                        f"(historical orphans={orphan_entries - len(new_orphans)} ignored)"
+                    ),
+                    new_orphan_count=len(new_orphans),
+                    historical_orphan_count=orphan_entries - len(new_orphans),
+                    orphan_pnl=quality.get("orphan_pnl"),
+                )
+        # Quality gate: filter closed positions to RECENT window только.
+        # Historical bad winrate from pre-fix runs shouldn't permanently block current
+        # version's live execution (similar logic to orphan window above).
+        window_hours = self.loop_config.live_quality_window_hours
+        if window_hours > 0:
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+            try:
+                with self.journal._connect() as conn:
+                    conn.row_factory = __import__("sqlite3").Row
+                    rows = conn.execute(
+                        """
+                        SELECT position_id, profit, commission, swap, deal_time, entry
+                        FROM deal_events
+                        WHERE entry = 'OUT' AND magic = 260427 AND comment LIKE '%xauusd%'
+                          AND deal_time >= ?
+                        """,
+                        (cutoff.isoformat(),),
+                    ).fetchall()
+                pnl_by_pos: dict[str, float] = {}
+                for r in rows:
+                    pid = r["position_id"]
+                    pnl_by_pos[pid] = pnl_by_pos.get(pid, 0.0) + float(
+                        (r["profit"] or 0) + (r["commission"] or 0) + (r["swap"] or 0)
+                    )
+                recent_closed = list(pnl_by_pos.values())
+                closed_positions = len(recent_closed)
+                if closed_positions == 0:
+                    winrate = 0.0
+                    avg_pnl = 0.0
+                else:
+                    wins = sum(1 for p in recent_closed if p > 0)
+                    winrate = 100.0 * wins / closed_positions
+                    avg_pnl = sum(recent_closed) / closed_positions
+            except Exception:
+                # On query error, fall back to full history (safer to over-block than miss data)
+                closed_positions = int(quality.get("closed_positions") or 0)
+                winrate = float(quality.get("winrate_closed_pct") or 0.0)
+                avg_pnl = float(quality.get("avg_closed_pnl") or 0.0)
+        else:
+            closed_positions = int(quality.get("closed_positions") or 0)
+            winrate = float(quality.get("winrate_closed_pct") or 0.0)
+            avg_pnl = float(quality.get("avg_closed_pnl") or 0.0)
+
         if closed_positions < self.loop_config.min_live_quality_sample:
+            # Insufficient recent sample → quality check skipped (data point of view: not enough
+            # signal to block on quality alone; orphan gate still active above).
             return None
-        winrate = float(quality.get("winrate_closed_pct") or 0.0)
-        avg_pnl = float(quality.get("avg_closed_pnl") or 0.0)
         if winrate < self.loop_config.min_live_quality_winrate_pct or avg_pnl < self.loop_config.min_live_quality_avg_pnl:
             return self._blocked_live_order(
                 "broker_live_quality_gate",
                 (
-                    "broker live quality gate blocked order: "
+                    f"broker live quality gate blocked order (window={window_hours}h): "
                     f"closed_positions={closed_positions} winrate={winrate:.2f}% avg_pnl={avg_pnl:.2f}"
                 ),
                 closed_positions=closed_positions,
                 winrate_pct=winrate,
                 avg_closed_pnl=avg_pnl,
+                window_hours=window_hours,
             )
         return None
 

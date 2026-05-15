@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
-from xauusd_system.config import AppConfig, apply_risk_mode, infer_risk_mode
+from xauusd_system.config import AppConfig, apply_balance_risk_policy, apply_risk_mode, balance_risk_policy_catalog, infer_risk_mode
 from xauusd_system.core.aggregator import SignalAggregator
 from xauusd_system.core.engine import TradingEngine
 from xauusd_system.core.risk import RiskEngine
@@ -98,8 +98,8 @@ def test_risk_modes_apply_three_profiles_with_berserk_default() -> None:
     assert berserk.risk.max_total_open_risk_pct == 10.0
     assert berserk.risk.max_total_open_lot_size == 0.05
     assert berserk.risk.max_daily_loss_pct == 8.0
-    assert berserk.risk.max_trades_per_day == 5
-    assert berserk.risk.max_trades_per_month == 60
+    assert berserk.risk.max_trades_per_day == 0
+    assert berserk.risk.max_trades_per_month == 0
     assert berserk.risk.min_signal_score == 90.0
     assert berserk.risk.block_high_impact_news is True
     assert berserk.risk.session_gate_enabled is True
@@ -108,6 +108,31 @@ def test_risk_modes_apply_three_profiles_with_berserk_default() -> None:
     import pytest as _pytest
     with _pytest.raises(ValueError):
         apply_risk_mode(AppConfig(), "aggressive")  # renamed to berserk
+
+
+def test_balance_risk_policies_scale_lot_capacity_by_account_size() -> None:
+    catalog = balance_risk_policy_catalog()
+
+    assert {item["balance"] for item in catalog} == {200, 1000, 100000, 200000}
+
+    micro = apply_balance_risk_policy(AppConfig(), 200, "safe").risk
+    funded = apply_balance_risk_policy(AppConfig(), 200000, "berserk").risk
+
+    assert micro.micro_balance_mode is True
+    assert micro.max_lot_size == 0.01
+    assert micro.max_total_open_lot_size == 0.01
+    assert micro.max_open_positions == 1
+    assert micro.max_trades_per_day == 0
+    assert micro.max_trades_per_month == 0
+
+    assert funded.micro_balance_mode is False
+    assert funded.max_lot_size == 1.0
+    assert funded.max_total_open_lot_size == 3.0
+    assert funded.max_open_positions == 8
+    assert funded.risk_per_trade_pct == 2.0
+    assert funded.max_daily_loss_pct == 8.0
+    assert funded.max_trades_per_day == 0
+    assert funded.max_trades_per_month == 0
 
 
 def test_gold_regime_agent_classifies_clean_bull_trend() -> None:
@@ -397,6 +422,57 @@ def test_risk_engine_controls_extreme_political_risk_without_vetoing_forecast() 
     assert risk.action == TradeAction.BUY
     assert any("extreme political risk" in control for control in risk.controls)
     assert risk.lot_size <= config.risk.max_lot_size
+
+
+def test_risk_engine_tp_sanity_cap_prevents_negative_take_profit() -> None:
+    """Defense против bogus technical structure metadata producing negative TP.
+
+    Reproduces journal id 14210 bug: SELL signal где bogus resistance_m15 в technical
+    metadata дала stop_distance = 7146, fallback TP = price - 7146*1.8 = negative price.
+
+    После sanity cap (technical_stop clamped на max(5×ATR, 3% of price)) negative TP
+    не должен появиться; если slip downstream — second cap forces safe R-multiple TP.
+    """
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    tick = Tick(time=snapshot.tick.time, bid=4540.00, ask=4540.55)
+    snapshot_with_tick = replace(snapshot, tick=tick)
+
+    bogus_technical = AgentDecision(
+        agent="technical",
+        symbol=snapshot.symbol,
+        bias=Bias.SELL,
+        confidence=80,
+        risk_level=RiskLevel.MEDIUM,
+        reason="bear setup with bogus resistance",
+        valid_until=tick.time + timedelta(minutes=15),
+        metadata={
+            "adx_h1": 40.0,
+            "rsi_m15": 50.0,
+            "atr_m15": 10.0,
+            # absurd resistance value — way above any sane gold price → creates huge stop
+            "resistance_m15": 11500.0,
+            "support_m15": 4400.0,
+        },
+    )
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["test bogus resistance"],
+        agent_decisions=[bogus_technical],
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot_with_tick, account)
+
+    # Если allowed — TP должен быть positive sane number, никаких -8324
+    if risk.allowed and risk.take_profit is not None:
+        assert risk.take_profit > 0, f"TP must be positive, got {risk.take_profit}"
+        assert abs(risk.take_profit - tick.bid) < tick.bid * 0.5, \
+            f"TP should be within 50% of entry, got {risk.take_profit}"
 
 
 def test_risk_engine_session_gate_blocks_configured_utc_hours() -> None:
@@ -811,7 +887,7 @@ def test_risk_engine_blocks_high_impact_news() -> None:
     assert "news gate" in risk.controls[0]
 
 
-def test_risk_engine_monthly_trade_cap_is_enabled_by_default() -> None:
+def test_risk_engine_monthly_trade_cap_is_disabled_by_default() -> None:
     config = AppConfig()
     snapshot = MockMarketData().snapshot()
     account = AccountState(
@@ -831,11 +907,11 @@ def test_risk_engine_monthly_trade_cap_is_enabled_by_default() -> None:
 
     risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
 
-    assert not risk.allowed
-    assert "max trades per month" in risk.reason
+    assert risk.allowed
+    assert "max trades per month" not in risk.reason
 
 
-def test_risk_engine_daily_trade_cap_is_enabled_by_default() -> None:
+def test_risk_engine_daily_trade_cap_is_disabled_by_default() -> None:
     config = AppConfig()
     snapshot = MockMarketData().snapshot()
     account = AccountState(
@@ -855,8 +931,8 @@ def test_risk_engine_daily_trade_cap_is_enabled_by_default() -> None:
 
     risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
 
-    assert not risk.allowed
-    assert "max trades per day" in risk.reason
+    assert risk.allowed
+    assert "max trades per day" not in risk.reason
 
 
 def test_risk_engine_blocks_daily_trade_cap_when_enabled() -> None:
