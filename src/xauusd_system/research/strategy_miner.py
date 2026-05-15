@@ -174,7 +174,7 @@ def _feature_rows(
 
 
 def _candidate_rules() -> list[StrategyRule]:
-    return [
+    base = [
         _rule("trend_bull", "technical", "Price above EMA50 and EMA50 above EMA200", ("trend_bull",), lambda f: f["trend_bull"] > 0),
         _rule("trend_bear", "technical", "Price below EMA50 and EMA50 below EMA200", ("trend_bear",), lambda f: f["trend_bear"] > 0),
         _rule("strong_adx", "technical", "ADX >= 35 trend strength", ("adx14",), lambda f: f["adx14"] >= 35),
@@ -223,10 +223,56 @@ def _candidate_rules() -> list[StrategyRule]:
             lambda f: f["range_regime"] > 0 and f["rsi14"] >= 65,
         ),
     ]
+    return base + _mined_combo_rules(base)
 
 
 def _rule(key: str, family: str, description: str, features: tuple[str, ...], predicate: Predicate) -> StrategyRule:
     return StrategyRule(key=key, family=family, description=description, predicates=(predicate,), features=features)
+
+
+def _mined_combo_rules(base: list[StrategyRule]) -> list[StrategyRule]:
+    by_key = {rule.key: rule for rule in base}
+    technical_keys = (
+        "trend_bull",
+        "trend_bear",
+        "strong_adx",
+        "weak_adx_range",
+        "rsi_oversold",
+        "rsi_buy_zone",
+        "rsi_mid_zone",
+        "rsi_sell_zone",
+        "rsi_overbought",
+    )
+    macro_keys = (
+        "dxy_positive",
+        "dxy_negative",
+        "real_yield_positive",
+        "real_yield_negative",
+        "strong_jobs",
+        "weak_jobs",
+        "safe_haven_pressure",
+        "political_risk",
+    )
+    session_keys = ("london_ny_overlap", "late_us_session")
+    combo_pairs: list[tuple[str, str, str]] = []
+    combo_pairs.extend(("tech_macro", left, right) for left in technical_keys for right in macro_keys)
+    combo_pairs.extend(("tech_session", left, right) for left in technical_keys for right in session_keys)
+    combo_pairs.extend(("macro_session", left, right) for left in macro_keys for right in session_keys)
+
+    combos: list[StrategyRule] = []
+    for family, left_key, right_key in combo_pairs:
+        left = by_key[left_key]
+        right = by_key[right_key]
+        combos.append(
+            StrategyRule(
+                key=f"{left.key}__{right.key}",
+                family=family,
+                description=f"{left.description} AND {right.description}",
+                predicates=left.predicates + right.predicates,
+                features=tuple(dict.fromkeys(left.features + right.features)),
+            )
+        )
+    return combos
 
 
 def _stats_for(

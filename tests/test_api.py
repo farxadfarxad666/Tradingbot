@@ -86,6 +86,8 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     indicators_ui = client.get("/ui/research/indicator-discovery")
     strategy_miner = client.get("/research/strategy-miner")
     strategy_miner_ui = client.get("/ui/research/strategy-miner")
+    profit_lab = client.get("/research/profit-lab")
+    profit_lab_ui = client.get("/ui/research/profit-lab")
 
     assert response.status_code == 200
     body = response.json()
@@ -117,6 +119,12 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     assert strategy_miner_ui.status_code == 200
     assert "Strategy Miner" in strategy_miner_ui.text
     assert "Self-development Queue" in strategy_miner_ui.text
+    assert profit_lab.status_code == 200
+    assert profit_lab.json()["status"] == "profit-lab-ready"
+    assert "no_trade_gates" in profit_lab.json()
+    assert profit_lab_ui.status_code == 200
+    assert "Profit Lab" in profit_lab_ui.text
+    assert "NO_TRADE Gates" in profit_lab_ui.text
     assert ui.status_code == 200
     assert "Journal Analytics" in ui.text
 

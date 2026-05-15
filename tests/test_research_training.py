@@ -6,6 +6,7 @@ from xauusd_system.models import Candle
 from xauusd_system.research.dataset import TrainingExample
 from xauusd_system.research.features import build_feature_row
 from xauusd_system.research.labeling import label_future_return
+from xauusd_system.research.profit_lab import evaluate_promotions
 from xauusd_system.research.strategy_miner import mine_strategy_candidates
 from xauusd_system.research.training import build_training_profile
 
@@ -70,3 +71,16 @@ def test_strategy_miner_ranks_rules_across_splits() -> None:
     assert {item.family for item in candidates} & {"technical", "fundamental", "political", "combo"}
     assert candidates[0].train.sample_count > 0
     assert candidates[0].recommendation in {"candidate", "watch", "reject"}
+
+
+def test_profit_lab_builds_trade_and_no_trade_verdicts() -> None:
+    candles = _candles(900)
+    candidates = mine_strategy_candidates(candles, horizon_bars=8, step=2, cost_points=0.0)
+    windows = [("w1", candles[:300]), ("w2", candles[300:600]), ("w3", candles[600:])]
+
+    promotions = evaluate_promotions(candles, candidates, windows, horizon_bars=8, step=2, cost_points=0.0, top_n=4)
+
+    assert promotions
+    assert promotions[0].promotion_verdict in {"promote", "shadow", "reject"}
+    assert promotions[0].avg_window_winrate_pct >= 0.0
+    assert promotions[0].tested_windows >= 1
