@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, Response
 
 from xauusd_system.api.schemas import (
     AnalyzeRequest,
+    BalanceRiskPolicyRequest,
     CalendarImportRequest,
     DataRefreshRequest,
     GoldStrategyLabRequest,
@@ -28,7 +29,9 @@ from xauusd_system.agents.business.dev_prompts import build_business_dev_prompts
 from xauusd_system.ai.context import build_ai_memory_context
 from xauusd_system.config import (
     AppConfig,
+    apply_balance_risk_policy,
     apply_risk_mode,
+    balance_risk_policy_catalog,
     load_runtime_app_config,
     load_runtime_risk_mode,
     risk_mode_catalog,
@@ -299,6 +302,7 @@ def status() -> dict[str, Any]:
         "symbol_candidates": list(_config.symbol.symbol_candidates),
         "risk_mode": load_runtime_risk_mode(_config),
         "risk_modes": risk_mode_catalog(),
+        "balance_risk_policies": balance_risk_policy_catalog(),
         "risk": _to_json(asdict(_config.risk)),
         "political_override": _to_json(asdict(_political_state)) if _political_state is not None else None,
         "journal_path": str(_journal.path),
@@ -535,6 +539,24 @@ def dashboard_ui() -> str:
       return `<div class="control-actions">${buttons}<span id="risk-mode-status" class="control-status">active: ${text(active)}</span></div>
         <div class="muted" style="margin:8px 0 10px">${text(description)}</div>`;
     }
+    function renderBalanceRiskPolicies(policies) {
+      if (!Array.isArray(policies) || !policies.length) return '';
+      const rows = policies.map(group => {
+        const balance = Number(group.balance || 0);
+        const modes = Array.isArray(group.modes) ? group.modes : [];
+        const buttons = modes.map(mode => {
+          const risk = mode.risk || {};
+          const title = `${text(mode.label || mode.name)} | risk ${text(risk.risk_per_trade_pct)}% | max lot ${text(risk.max_lot_size)} | total lot ${text(risk.max_total_open_lot_size)}`;
+          return `<button type="button" title="${title}" onclick="applyBalanceRiskPolicy(${balance}, '${text(mode.name)}')">${text(mode.label || mode.name)}</button>`;
+        }).join(' ');
+        return `<div class="control-actions"><strong>$${balance.toLocaleString('en-US')}</strong>${buttons}</div>`;
+      }).join('');
+      return `<div style="margin:10px 0">
+        <div class="muted" style="margin-bottom:6px">Balance presets apply full risk policy for the selected account size.</div>
+        ${rows}
+        <span id="balance-risk-status" class="control-status"></span>
+      </div>`;
+    }
     function renderRuntimeAlerts(alerts) {
       if (!alerts || !alerts.length) return '<div class="muted">No runtime alerts yet</div>';
       return `<div class="table-wrap">${table(alerts.slice(0, 10), [
@@ -556,22 +578,37 @@ def dashboard_ui() -> str:
       if (status) status.textContent = 'mode saved';
       await load();
     }
-    function renderRiskControl(risk, riskMode) {
+    async function applyBalanceRiskPolicy(balance, mode) {
+      const status = document.getElementById('balance-risk-status');
+      if (status) status.textContent = `saving $${balance} ${mode}...`;
+      const response = await fetch('/risk-balance-policy', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({balance, mode})
+      });
+      if (!response.ok) {
+        if (status) status.textContent = 'balance policy save failed';
+        return;
+      }
+      if (status) status.textContent = 'balance policy saved';
+      await load();
+    }
+    function renderRiskControl(risk, riskMode, balancePolicies) {
       const slot = Array.isArray(risk?.position_risk_budget_pcts) && risk.position_risk_budget_pcts.length ? risk.position_risk_budget_pcts[0] : risk?.risk_per_trade_pct;
       const activeMode = riskMode?.active || 'custom';
       const editable = activeMode === 'berserk' || activeMode === 'custom';
       const disabled = editable ? '' : 'disabled';
       const statusText = editable ? 'live trader uses saved values on next cycle' : 'switch to Berserk to edit risk values';
-      return `${renderRiskModeControl(riskMode)}<form onsubmit="applyRiskConfig(event)">
+      return `${renderRiskModeControl(riskMode)}${renderBalanceRiskPolicies(balancePolicies)}<form onsubmit="applyRiskConfig(event)">
         <fieldset class="control-grid" style="border:0;padding:0;margin:0" ${disabled}>
           <label>Risk per trade %<input id="risk-per-trade" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.risk_per_trade_pct ?? 2)}"></label>
           <label>Slot risk %<input id="slot-risk" type="number" step="0.1" min="0.1" max="10" value="${text(slot ?? 2)}"></label>
           <label>Total open risk %<input id="total-risk" type="number" step="0.5" min="1" max="50" value="${text(risk?.risk_budget_pct ?? 10)}"></label>
           <label>Max positions<input id="max-positions" type="number" step="1" min="1" max="10" value="${text(risk?.max_positions ?? 5)}"></label>
-          <label>Max trades/day<input id="max-trades-day" type="number" step="1" min="0" max="200" value="${text(risk?.max_trades_per_day ?? 5)}"></label>
-          <label>Max trades/month<input id="max-trades-month" type="number" step="1" min="0" max="5000" value="${text(risk?.max_trades_per_month ?? 60)}"></label>
-          <label>Max total lot<input id="max-total-lot" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_total_open_lot_size ?? 0.05)}"></label>
-          <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="0.5" value="${text(risk?.max_lot_size ?? 0.02)}"></label>
+          <label>Max trades/day (0=off)<input id="max-trades-day" type="number" step="1" min="0" max="200" value="${text(risk?.max_trades_per_day ?? 0)}"></label>
+          <label>Max trades/month (0=off)<input id="max-trades-month" type="number" step="1" min="0" max="5000" value="${text(risk?.max_trades_per_month ?? 0)}"></label>
+          <label>Max total lot<input id="max-total-lot" type="number" step="0.01" min="0.01" max="5" value="${text(risk?.max_total_open_lot_size ?? 0.05)}"></label>
+          <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="5" value="${text(risk?.max_lot_size ?? 0.02)}"></label>
           <label>Min signal score<input id="min-score" type="number" step="1" min="1" max="100" value="${text(risk?.min_signal_score ?? 90)}"></label>
           <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_daily_loss_pct ?? 8)}"></label>
           <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_floating_loss_pct ?? 8)}"></label>
@@ -744,7 +781,7 @@ def dashboard_ui() -> str:
       document.getElementById('daily-report').innerHTML = renderDailyReport(data.daily_report);
       document.getElementById('entry-conditions').innerHTML = renderEntryConditions(data.entry_conditions);
       document.getElementById('risk-dashboard').innerHTML = renderRiskDashboard(data.risk_dashboard) + renderSessionGate(data.session_gate);
-      document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard, data.risk_mode);
+      document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard, data.risk_mode, data.balance_risk_policies);
       document.getElementById('runtime-alerts').innerHTML = renderRuntimeAlerts(data.runtime_alerts || []);
       document.getElementById('why-no-trade').innerHTML = renderWhy(explain);
       document.getElementById('agent-votes').innerHTML = renderAgents(explain);
@@ -1837,6 +1874,35 @@ def risk_modes() -> dict[str, Any]:
     return {
         "active": load_runtime_risk_mode(_config),
         "modes": risk_mode_catalog(),
+    }
+
+
+@app.get("/risk-balance-policies")
+def risk_balance_policies() -> dict[str, Any]:
+    return {
+        "policies": balance_risk_policy_catalog(),
+    }
+
+
+@app.post("/risk-balance-policy")
+def set_risk_balance_policy(request: BalanceRiskPolicyRequest) -> dict[str, Any]:
+    global _config
+    _config = apply_balance_risk_policy(_config, request.balance, request.mode)
+    risk_mode = f"balance_{request.balance}_{request.mode}"
+    save_runtime_app_config(_config, risk_mode=risk_mode)
+    append_runtime_alert(
+        "risk_balance_policy_changed",
+        f"Risk policy changed to balance {request.balance} / {request.mode}",
+        severity="info",
+        balance=request.balance,
+        mode=request.mode,
+    )
+    return {
+        "balance": request.balance,
+        "mode": request.mode,
+        "risk_mode": load_runtime_risk_mode(_config),
+        "risk": _to_json(asdict(_config.risk)),
+        "policies": balance_risk_policy_catalog(),
     }
 
 

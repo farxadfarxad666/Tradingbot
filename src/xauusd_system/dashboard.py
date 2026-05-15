@@ -9,6 +9,7 @@ from typing import Any
 from xauusd_system.config import (
     AppConfig,
     HORIZON_PROFILES,
+    balance_risk_policy_catalog,
     load_runtime_app_config,
     load_runtime_risk_mode,
     risk_mode_catalog,
@@ -50,6 +51,7 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
             "active": load_runtime_risk_mode(config),
             "modes": risk_mode_catalog(),
         },
+        "balance_risk_policies": balance_risk_policy_catalog(),
         "price": {
             "bid": snapshot.tick.bid,
             "ask": snapshot.tick.ask,

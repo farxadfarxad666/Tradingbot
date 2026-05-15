@@ -80,14 +80,26 @@ def test_live_quality_gate_blocks_negative_broker_reconciliation(monkeypatch) ->
     assert alerts
 
 
-def test_live_quality_gate_blocks_orphan_broker_entries(monkeypatch) -> None:
+def test_live_quality_gate_blocks_recent_orphan_broker_entries(monkeypatch) -> None:
+    """Block when RECENT orphans (within live_orphan_window_hours) exist."""
+    from datetime import datetime, timezone
     alerts = []
     monkeypatch.setattr("xauusd_system.trader_loop.append_runtime_alert", lambda *args, **kwargs: alerts.append((args, kwargs)))
     loop = AutonomousTraderLoop(loop_config=TraderLoopConfig(min_live_quality_sample=3))
 
+    now_iso = datetime.now(timezone.utc).isoformat()
+
     class FakeJournal:
         def broker_reconciliation(self):
-            return {"orphan_entry_count": 2, "orphan_pnl": -50.0, "closed_positions": 5}
+            return {
+                "orphan_entry_count": 2,
+                "orphan_pnl": -50.0,
+                "closed_positions": 5,
+                "recent_orphan_entries": [
+                    {"position_id": "111", "order_id": "o1", "opened_at": now_iso, "pnl": -25.0},
+                    {"position_id": "222", "order_id": "o2", "opened_at": now_iso, "pnl": -25.0},
+                ],
+            }
 
     loop.journal = FakeJournal()
 
@@ -95,5 +107,38 @@ def test_live_quality_gate_blocks_orphan_broker_entries(monkeypatch) -> None:
 
     assert result is not None
     assert result.accepted is False
-    assert "strict bot entries have no journal decision" in result.message
+    assert "strict bot entries in last" in result.message
     assert alerts
+
+
+def test_live_quality_gate_ignores_historical_orphans(monkeypatch) -> None:
+    """Historical orphans (older than window_hours) don't block live."""
+    from datetime import datetime, timedelta, timezone
+    alerts = []
+    monkeypatch.setattr("xauusd_system.trader_loop.append_runtime_alert", lambda *args, **kwargs: alerts.append((args, kwargs)))
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(min_live_quality_sample=3, live_orphan_window_hours=24)
+    )
+
+    old_iso = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+
+    class FakeJournal:
+        def broker_reconciliation(self):
+            return {
+                "orphan_entry_count": 52,  # historical noise from old runs
+                "orphan_pnl": -655.0,
+                "closed_positions": 5,
+                "recent_orphan_entries": [
+                    {"position_id": "111", "order_id": "o1", "opened_at": old_iso, "pnl": -25.0},
+                    {"position_id": "222", "order_id": "o2", "opened_at": old_iso, "pnl": -25.0},
+                ],
+                "winrate_closed_pct": 60.0,
+                "avg_closed_pnl": 5.0,
+            }
+
+    loop.journal = FakeJournal()
+
+    result = loop._live_quality_guard()
+
+    # Historical orphans ignored; no other quality issues → no block
+    assert result is None

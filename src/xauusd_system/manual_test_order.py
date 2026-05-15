@@ -18,6 +18,7 @@ def main() -> None:
     parser.add_argument("--volume", type=float, default=0.01)
     parser.add_argument("--sl-distance", type=float, default=5.0)
     parser.add_argument("--tp-distance", type=float, default=5.0)
+    parser.add_argument("--check-only", action="store_true", help="Run MT5 order_check but do not send the order.")
     args = parser.parse_args()
 
     terminal_path = os.getenv("MT5_PATH")
@@ -99,6 +100,16 @@ def main() -> None:
                 order_check_comment=str(check.comment),
             )
             raise RuntimeError(f"order_check retcode={check.retcode} comment={check.comment}")
+
+        if args.check_only:
+            print(
+                "check_only=true "
+                f"symbol={args.symbol} action={args.action} volume={args.volume} "
+                f"price={price} sl={stop_loss} tp={take_profit} "
+                f"spread={float(tick.ask) - float(tick.bid)} "
+                f"retcode={check.retcode} comment={check.comment}"
+            )
+            return
 
         result = mt5.order_send(request)
         print(f"order_send={result}")

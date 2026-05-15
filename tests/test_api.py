@@ -315,6 +315,37 @@ def test_risk_mode_endpoint_applies_named_profile(monkeypatch) -> None:
     assert response.json()["risk"]["risk_per_trade_pct"] == 0.5
 
 
+def test_balance_risk_policy_endpoint_applies_account_sized_profile(monkeypatch) -> None:
+    saved = []
+    alerts = []
+    monkeypatch.setattr(server, "_config", AppConfig())
+    monkeypatch.setattr(server, "save_runtime_app_config", lambda config, **kwargs: saved.append((config, kwargs)))
+    monkeypatch.setattr(server, "append_runtime_alert", lambda *args, **kwargs: alerts.append((args, kwargs)))
+
+    response = client.post("/risk-balance-policy", json={"balance": 200000, "mode": "berserk"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["balance"] == 200000
+    assert body["mode"] == "berserk"
+    assert body["risk"]["max_lot_size"] == 1.0
+    assert body["risk"]["max_total_open_lot_size"] == 3.0
+    assert body["risk"]["max_trades_per_day"] == 0
+    assert body["risk"]["max_trades_per_month"] == 0
+    assert saved[0][1]["risk_mode"] == "balance_200000_berserk"
+    assert alerts
+
+
+def test_balance_risk_policy_catalog_endpoint_lists_supported_balances(monkeypatch) -> None:
+    monkeypatch.setattr(server, "_config", AppConfig())
+
+    response = client.get("/risk-balance-policies")
+
+    assert response.status_code == 200
+    balances = {item["balance"] for item in response.json()["policies"]}
+    assert balances == {200, 1000, 100000, 200000}
+
+
 def test_risk_modes_endpoint_lists_active_profile(monkeypatch) -> None:
     monkeypatch.setattr(server, "_config", AppConfig())
 
@@ -495,6 +526,8 @@ def test_dashboard_ui_includes_risk_dashboard() -> None:
     assert "Entry Conditions" in response.text
     assert "Runtime Alerts" in response.text
     assert "applyRiskMode" in response.text
+    assert "applyBalanceRiskPolicy" in response.text
+    assert "Balance presets" in response.text
     assert "renderRiskDashboard" in response.text
     assert "renderEntryConditions" in response.text
 
