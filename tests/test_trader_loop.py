@@ -229,6 +229,20 @@ def test_profit_lab_veto_blocks_when_artifact_missing(tmp_path, monkeypatch) -> 
     assert "missing" in result.message
 
 
+def test_status_verdict_returns_blockers_when_supervisor_missing(tmp_path, monkeypatch) -> None:
+    """Smoke test for /status/verdict — no supervisor file ⇒ at least one blocker."""
+    monkeypatch.chdir(tmp_path)
+    # Reload server module under a clean cwd so its module-level paths point here
+    import importlib
+    import xauusd_system.api.server as server_mod
+    importlib.reload(server_mod)
+    verdict = server_mod.status_verdict()
+    assert verdict["can_open_live_orders_now"] is False
+    assert any("supervisor" in b for b in verdict["blockers"])
+    assert "summary" in verdict
+    assert "active_caps" in verdict
+
+
 def test_profit_lab_veto_blocks_when_stale_report(tmp_path, monkeypatch) -> None:
     """Artifact older than profit_lab_max_age_hours must fail the gate."""
     artifact_dir = tmp_path / "artifacts"

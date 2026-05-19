@@ -311,6 +311,117 @@ def status() -> dict[str, Any]:
     }
 
 
+@app.get("/status/verdict")
+def status_verdict() -> dict[str, Any]:
+    """Single merged "can the bot open new live orders RIGHT NOW?" verdict.
+
+    audit: /status today exposes ~10 booleans the
+    operator has to mentally AND together. This endpoint produces one
+    yes/no and a list of human reasons, sourced from supervisor +
+    monitor + profit lab + open risk state.
+    """
+    supervisor = _read_supervisor_status()
+    supervisor_config = supervisor.get("config", {}) if supervisor else {}
+    supervisor_live_execution = bool(supervisor_config.get("demo_live", False))
+    supervisor_fresh = _status_is_fresh(supervisor, SUPERVISOR_STALE_SECONDS) if supervisor else False
+    services = _services_with_runtime_state(supervisor.get("services", {}) if supervisor else {})
+    trader_services = {n: s for n, s in services.items() if n.startswith("trader_")}
+    traders_running = bool(trader_services) and all(s.get("running") for s in trader_services.values())
+    monitor_running = bool(services.get("data_monitor", {}).get("running"))
+    api_running = bool(services.get("api", {}).get("running"))
+
+    monitor_payload: dict[str, Any] = {}
+    if MONITOR_STATUS_PATH.exists():
+        try:
+            monitor_payload = json.loads(MONITOR_STATUS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            monitor_payload = {}
+    monitor_fresh = _status_is_fresh(monitor_payload, MONITOR_STALE_SECONDS) if monitor_payload else False
+
+    profit_lab_state = {"present": False, "promote_count": 0, "stale": True, "age_hours": None}
+    pl_path = Path("artifacts/profit_lab.json")
+    if pl_path.exists():
+        try:
+            pl_payload = json.loads(pl_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pl_payload = {}
+        profit_lab_state["present"] = True
+        profit_lab_state["promote_count"] = int(pl_payload.get("promote_count") or 0)
+        generated_at = pl_payload.get("generated_at")
+        if isinstance(generated_at, str):
+            try:
+                ts = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                age_h = (datetime.now(timezone.utc) - ts).total_seconds() / 3600.0
+                profit_lab_state["age_hours"] = round(age_h, 1)
+                max_age = float(_config.risk.profit_lab_max_age_hours or 0)
+                profit_lab_state["stale"] = bool(max_age > 0 and age_h > max_age)
+            except ValueError:
+                pass
+
+    effective_live_order_enabled = supervisor_live_execution and supervisor_fresh and traders_running
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+
+    if not supervisor:
+        blockers.append("supervisor status file missing")
+    elif not supervisor_fresh:
+        blockers.append("supervisor heartbeat stale (>2 min)")
+    if not supervisor_live_execution:
+        blockers.append("supervisor not started with --live-execution (paper mode)")
+    if not traders_running:
+        blockers.append("one or more trader processes not running")
+    if not api_running:
+        warnings.append("api process not flagged running in supervisor status")
+    if not monitor_running or not monitor_fresh:
+        blockers.append("data_monitor heartbeat stale or service down")
+
+    if bool(_config.risk.require_profit_lab_promotion):
+        if not profit_lab_state["present"]:
+            blockers.append("require_profit_lab_promotion=true but artifact missing")
+        elif profit_lab_state["stale"]:
+            blockers.append(
+                f"profit lab report stale (age={profit_lab_state['age_hours']}h > "
+                f"max={_config.risk.profit_lab_max_age_hours}h)"
+            )
+        elif profit_lab_state["promote_count"] <= 0:
+            blockers.append("require_profit_lab_promotion=true but promote_count=0")
+
+    can_open = effective_live_order_enabled and not blockers
+
+    posture = "trading_with_caps" if not _config.risk.require_profit_lab_promotion else "fail_closed_until_proof"
+
+    return {
+        "can_open_live_orders_now": can_open,
+        "posture": posture,
+        "blockers": blockers,
+        "warnings": warnings,
+        "summary": (
+            "READY: bot can open new live orders" if can_open
+            else "BLOCKED: " + (blockers[0] if blockers else "unknown")
+        ),
+        "components": {
+            "supervisor_running_fresh": supervisor_fresh,
+            "supervisor_live_execution": supervisor_live_execution,
+            "traders_running": traders_running,
+            "data_monitor_fresh": monitor_fresh,
+            "profit_lab": profit_lab_state,
+            "require_profit_lab_promotion": bool(_config.risk.require_profit_lab_promotion),
+        },
+        "active_caps": {
+            "min_signal_score": _config.risk.min_signal_score,
+            "live_min_signal_score": getattr(_config.risk, "live_min_signal_score", None),
+            "max_single_loss_usd": getattr(_config.risk, "max_single_loss_usd", 0.0),
+            "max_losing_positions_per_day": getattr(_config.risk, "max_losing_positions_per_day", 0),
+            "min_direction_agreement": getattr(_config.risk, "min_direction_agreement", 0),
+            "max_lot_size": _config.risk.max_lot_size,
+            "max_total_open_lot_size": _config.risk.max_total_open_lot_size,
+        },
+    }
+
+
 def _current_market_context(symbol: str) -> dict[str, Any]:
     try:
         snapshot = LiveDataSource(_config).snapshot(symbol=symbol)
