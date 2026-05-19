@@ -73,6 +73,7 @@ class RiskConfigPatchRequest(BaseModel):
     live_trading_enabled: bool | None = None
     live_min_signal_score: float | None = Field(default=None, ge=1, le=100)
     max_single_loss_usd: float | None = Field(default=None, ge=0, le=100000)
+    max_losing_positions_per_day: int | None = Field(default=None, ge=0, le=100)
 
 
 class RiskModeRequest(BaseModel):

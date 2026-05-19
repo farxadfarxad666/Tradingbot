@@ -118,7 +118,7 @@ param_stability = 1 - mean(normalized_param_distance(W_i, W_{i+1}))
 - [ ] Cost-realistic backtest (см. cost_realistic_backtest_spec.md) подключён.
 - [ ] `param_stability_score ≥ 0.6` — иначе предупредить о overfit.
 - [ ] **3 из 6 test windows положительные** = green light для следующего шага (paper trading на live data).
-- [ ] **5 из 6 положительные** = можно говорить о demo-live pilot.
+- [ ] **5 из 6 положительные** = можно говорить о controlled-live micro pilot.
 - [ ] **Все 6 положительные** = можно начинать FTMO simulation.
 - [ ] Меньше 3 из 6 положительных = **закрываем эксперимент**, ищем другой подход.
 

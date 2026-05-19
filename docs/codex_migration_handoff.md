@@ -163,7 +163,7 @@ payload["provenance"] = {
 **Acceptance:**
 - `param_stability_score ≥ 0.6` (else overfit warning)
 - 3 из 6 windows positive = paper trading green light
-- 5 из 6 positive = demo-live pilot
+- 5 из 6 positive = controlled-live micro pilot
 - 6 из 6 positive = FTMO ready
 
 ---
