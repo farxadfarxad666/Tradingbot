@@ -259,13 +259,19 @@ class AutonomousTraderLoop:
 
     def _hard_risk_cap_guard(self, account: AccountState) -> ExecutionResult | None:
         risk = self.app_config.risk
+        # Hard live caps act as last-resort runaway-config protection.
+        # Percentage-based caps (risk_per_trade_pct, max_*_loss_pct) protect ANY balance
+        # because they scale automatically with equity. Absolute lot caps need balance-aware
+        # thresholds; the dashboard / runtime config is authoritative for normal operation.
+        # Lot caps raised to support $200k+ demo accounts (berserk preset). For smaller
+        # accounts the slot-budget logic naturally limits actual lot size.
         checks = [
             ("risk_per_trade_pct", risk.risk_per_trade_pct, 3.0),
             ("max_total_open_risk_pct", risk.max_total_open_risk_pct, 10.0),
             ("max_daily_loss_pct", risk.max_daily_loss_pct, 10.0),
             ("max_floating_loss_pct", risk.max_floating_loss_pct, 10.0),
-            ("max_lot_size", risk.max_lot_size, 0.05),
-            ("max_total_open_lot_size", risk.max_total_open_lot_size, 0.10),
+            ("max_lot_size", risk.max_lot_size, 1.0),
+            ("max_total_open_lot_size", risk.max_total_open_lot_size, 3.0),
         ]
         for name, value, limit in checks:
             if float(value) > float(limit):
