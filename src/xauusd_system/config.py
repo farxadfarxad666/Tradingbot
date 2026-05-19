@@ -107,6 +107,12 @@ class RiskConfig:
     # trades reward for hit probability. Detected from the gold_regime
     # agent's bias/confidence in the live signal. 1.0 = disabled.
     tp_multiplier_mixed_regime_factor: float = 0.8
+    # AI A/B switch. When True, ai_technical / ai_fundamental /
+    # ai_macro_political receive zero weight in the aggregator even when
+    # their provider tag says "openai". Lets the operator A/B-compare live
+    # journal behavior with and without LLM input without changing keys or
+    # restarting. Default False = legacy behavior (provider-tag gated).
+    disable_ai_agents: bool = False
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -148,6 +154,7 @@ class RiskConfig:
             technical_buy_threshold=self.technical_buy_threshold,
             technical_sell_threshold=self.technical_sell_threshold,
             tp_multiplier_mixed_regime_factor=self.tp_multiplier_mixed_regime_factor,
+            disable_ai_agents=self.disable_ai_agents,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
