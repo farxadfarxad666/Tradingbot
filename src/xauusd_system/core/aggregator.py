@@ -23,6 +23,8 @@ class SignalAggregator:
             "ai_technical": weights.ai_technical,
             "ai_fundamental": weights.ai_fundamental,
             "ai_macro_political": weights.ai_macro_political,
+            "correlation_veto": getattr(weights, "correlation_veto", 0.0),
+            "volatility_regime": getattr(weights, "volatility_regime", 0.0),
         }
 
     def combine(
