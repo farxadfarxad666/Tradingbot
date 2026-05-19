@@ -259,6 +259,65 @@ class AutonomousTraderLoop:
         quality = self._live_quality_guard()
         if quality is not None:
             return quality
+        promo = self._profit_lab_promotion_guard()
+        if promo is not None:
+            return promo
+        return None
+
+    def _profit_lab_promotion_guard(self) -> ExecutionResult | None:
+        """Reject live entries if Profit Lab has no promoted candidates.
+
+        Codex audit P0: until a mined setup survives rolling validation
+        with target winrate after costs, the live aggregator is trading
+        on unproven edge. Gate is off by default (require_profit_lab_promotion
+        = False) so legacy behavior is preserved; set True in the dashboard
+        to enforce.
+        """
+        if not getattr(self.app_config.risk, "require_profit_lab_promotion", False):
+            return None
+        artifact_path = Path("artifacts/profit_lab.json")
+        if not artifact_path.exists():
+            return self._blocked_live_order(
+                "profit_lab_missing",
+                "profit lab veto: artifacts/profit_lab.json missing — run /research/profit-lab",
+            )
+        try:
+            payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return self._blocked_live_order(
+                "profit_lab_unreadable",
+                f"profit lab veto: artifact unreadable ({type(exc).__name__})",
+            )
+        max_age = int(getattr(self.app_config.risk, "profit_lab_max_age_hours", 0) or 0)
+        if max_age > 0:
+            generated_at = payload.get("generated_at")
+            if isinstance(generated_at, str):
+                try:
+                    ts = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+                except ValueError:
+                    ts = None
+                if ts is not None:
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    age_hours = (datetime.now(timezone.utc) - ts).total_seconds() / 3600.0
+                    if age_hours > max_age:
+                        return self._blocked_live_order(
+                            "profit_lab_stale",
+                            (
+                                f"profit lab veto: report stale "
+                                f"age={age_hours:.1f}h > max={max_age}h"
+                            ),
+                        )
+        promote_count = int(payload.get("promote_count", 0) or 0)
+        if promote_count <= 0:
+            return self._blocked_live_order(
+                "profit_lab_no_promotion",
+                (
+                    "profit lab veto: 0 promoted candidates "
+                    f"(global={payload.get('global_candidate_count', 0)}, "
+                    f"tested={payload.get('tested_candidate_count', 0)})"
+                ),
+            )
         return None
 
     def _hard_risk_cap_guard(self, account: AccountState) -> ExecutionResult | None:

@@ -142,3 +142,119 @@ def test_live_quality_gate_ignores_historical_orphans(monkeypatch) -> None:
 
     # Historical orphans ignored; no other quality issues → no block
     assert result is None
+
+
+def test_profit_lab_veto_disabled_by_default() -> None:
+    """When require_profit_lab_promotion=False (default), no veto fires."""
+    loop = AutonomousTraderLoop()
+    assert loop.app_config.risk.require_profit_lab_promotion is False
+    assert loop._profit_lab_promotion_guard() is None
+
+
+def test_profit_lab_veto_blocks_when_no_promoted_candidates(tmp_path, monkeypatch) -> None:
+    """When the artifact has promote_count=0, the gate must reject live entries."""
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    artifact = artifact_dir / "profit_lab.json"
+    artifact.write_text(
+        json.dumps({
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "promote_count": 0,
+            "tested_candidate_count": 40,
+            "global_candidate_count": 258,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: None,
+    )
+    config = AppConfig(
+        risk=replace(
+            AppConfig().risk,
+            require_profit_lab_promotion=True,
+            profit_lab_max_age_hours=0,  # ignore freshness for this test
+        ),
+    )
+    loop = AutonomousTraderLoop(app_config=config)
+    result = loop._profit_lab_promotion_guard()
+    assert result is not None
+    assert result.accepted is False
+    assert "profit lab veto" in result.message
+    assert "0 promoted candidates" in result.message
+
+
+def test_profit_lab_veto_allows_when_promoted_candidates_exist(tmp_path, monkeypatch) -> None:
+    """promote_count >= 1 means the gate passes."""
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    artifact = artifact_dir / "profit_lab.json"
+    artifact.write_text(
+        json.dumps({
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "promote_count": 2,
+            "tested_candidate_count": 40,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    config = AppConfig(
+        risk=replace(
+            AppConfig().risk,
+            require_profit_lab_promotion=True,
+            profit_lab_max_age_hours=0,
+        ),
+    )
+    loop = AutonomousTraderLoop(app_config=config)
+    assert loop._profit_lab_promotion_guard() is None
+
+
+def test_profit_lab_veto_blocks_when_artifact_missing(tmp_path, monkeypatch) -> None:
+    """If artifact is missing, fail closed (no proof = no live)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: None,
+    )
+    config = AppConfig(
+        risk=replace(
+            AppConfig().risk,
+            require_profit_lab_promotion=True,
+        ),
+    )
+    loop = AutonomousTraderLoop(app_config=config)
+    result = loop._profit_lab_promotion_guard()
+    assert result is not None
+    assert "missing" in result.message
+
+
+def test_profit_lab_veto_blocks_when_stale_report(tmp_path, monkeypatch) -> None:
+    """Artifact older than profit_lab_max_age_hours must fail the gate."""
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    artifact = artifact_dir / "profit_lab.json"
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=200)).isoformat()
+    artifact.write_text(
+        json.dumps({
+            "generated_at": stale_ts,
+            "promote_count": 5,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: None,
+    )
+    config = AppConfig(
+        risk=replace(
+            AppConfig().risk,
+            require_profit_lab_promotion=True,
+            profit_lab_max_age_hours=168,
+        ),
+    )
+    loop = AutonomousTraderLoop(app_config=config)
+    result = loop._profit_lab_promotion_guard()
+    assert result is not None
+    assert "stale" in result.message

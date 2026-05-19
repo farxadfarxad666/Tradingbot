@@ -672,6 +672,8 @@ def dashboard_ui() -> str:
           <label>Block high news<input id="block-news" type="checkbox" ${risk?.block_high_impact_news === false ? '' : 'checked'}></label>
           <label>Block political risk<input id="block-political" type="checkbox" ${risk?.block_high_political_risk === false ? '' : 'checked'}></label>
           <label>Require SL/TP<input id="require-protected" type="checkbox" ${risk?.require_protected_positions === false ? '' : 'checked'}></label>
+          <label>Require Profit Lab promo<input id="require-profit-lab" type="checkbox" ${risk?.require_profit_lab_promotion ? 'checked' : ''}></label>
+          <label>Profit Lab max age (h)<input id="profit-lab-max-age" type="number" step="1" min="0" max="8760" value="${text(risk?.profit_lab_max_age_hours ?? 168)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -727,6 +729,8 @@ def dashboard_ui() -> str:
         block_high_impact_news: document.getElementById('block-news').checked,
         block_high_political_risk: document.getElementById('block-political').checked,
         require_protected_positions: document.getElementById('require-protected').checked,
+        require_profit_lab_promotion: document.getElementById('require-profit-lab').checked,
+        profit_lab_max_age_hours: Number(document.getElementById('profit-lab-max-age').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';

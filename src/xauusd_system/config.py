@@ -76,6 +76,17 @@ class RiskConfig:
     # all new live entries are rejected for the rest of the UTC day. Forces
     # a cool-down after bad days instead of letting losses compound.
     max_losing_positions_per_day: int = 0
+    # Hard veto: require Profit Lab to have at least one promoted candidate
+    # before live execution is allowed. Default False (legacy behavior).
+    # When True, trader_loop reads `artifacts/profit_lab.json` and blocks
+    # live entries if `promote_count <= 0`. Use this gate before scaling
+    # — it makes the live system honor the same "ready_to_scale" verdict
+    # the validation report shows on the dashboard.
+    require_profit_lab_promotion: bool = False
+    # Profit Lab artifact age cap. 0 = ignore freshness. Otherwise the
+    # artifact's `generated_at` must be within N hours or the gate fails
+    # closed (treated as "no promotion proof").
+    profit_lab_max_age_hours: int = 168
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -111,6 +122,8 @@ class RiskConfig:
             live_min_signal_score=self.live_min_signal_score,
             max_single_loss_usd=self.max_single_loss_usd,
             max_losing_positions_per_day=self.max_losing_positions_per_day,
+            require_profit_lab_promotion=self.require_profit_lab_promotion,
+            profit_lab_max_age_hours=self.profit_lab_max_age_hours,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
