@@ -10,6 +10,14 @@ from xauusd_system.models import AgentDecision, Bias, MarketSnapshot, RiskLevel
 class TechnicalAgent(Agent):
     name = "technical"
 
+    def __init__(self, buy_threshold: float = 45.0, sell_threshold: float = -55.0) -> None:
+        # Asymmetric defaults: SELL needs deeper conviction because gold has
+        # an overnight gap-up bias. TradingEngine overwrites these on each
+        # evaluate_once call from runtime RiskConfig so dashboard edits land
+        # without a restart.
+        self.buy_threshold = buy_threshold
+        self.sell_threshold = sell_threshold
+
     def analyze(self, snapshot: MarketSnapshot) -> AgentDecision:
         candles_h1 = snapshot.candles_h1
         candles_m15 = snapshot.candles_m15
@@ -79,9 +87,13 @@ class TechnicalAgent(Agent):
             reasons.append("M15 breakdown below previous 24-bar support observed")
 
         confidence = min(abs(score), 95)
-        if score >= 45:
+        # Asymmetric thresholds: gold has structural overnight gap-up bias,
+        # so symmetric ±45 thresholds over-emit SELL signals that lose to
+        # gap traps. Instance attributes set by TradingEngine from runtime
+        # config (RiskConfig.technical_buy_threshold / sell_threshold).
+        if score >= self.buy_threshold:
             bias = Bias.BUY
-        elif score <= -45:
+        elif score <= self.sell_threshold:
             bias = Bias.SELL
         else:
             bias = Bias.NEUTRAL

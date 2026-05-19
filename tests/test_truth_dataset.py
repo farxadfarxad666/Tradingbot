@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+from xauusd_system.journal import TradeJournal
+from xauusd_system.models import Candle
+from xauusd_system.research.daily_replay import build_daily_replay_report
+from xauusd_system.research.triple_barrier_replay import label_triple_barrier
+from xauusd_system.research.truth_dataset import build_truth_dataset
+
+
+def _candles() -> list[Candle]:
+    start = datetime(2026, 5, 19, 10, 0, tzinfo=timezone.utc)
+    return [
+        Candle(start + timedelta(minutes=15), 100.0, 100.4, 99.8, 100.1, 1000),
+        Candle(start + timedelta(minutes=30), 100.1, 101.4, 99.7, 101.0, 1000),
+        Candle(start + timedelta(minutes=45), 101.0, 101.2, 100.2, 100.8, 1000),
+        Candle(start + timedelta(minutes=60), 100.8, 101.0, 100.1, 100.5, 1000),
+    ]
+
+
+def _insert_decision(conn: sqlite3.Connection, *, decision_id: int = 1, order_id: str = "order-1") -> None:
+    payload = {
+        "signal": {
+            "agent_decisions": [
+                {
+                    "agent": "technical",
+                    "bias": "BUY",
+                    "confidence": 70,
+                    "risk_level": "MEDIUM",
+                    "reason": "test technical",
+                    "metadata": {},
+                },
+                {
+                    "agent": "gold_regime",
+                    "bias": "BUY",
+                    "confidence": 64,
+                    "risk_level": "MEDIUM",
+                    "reason": "test regime",
+                    "metadata": {"regime": "gold_bull_trend_soft"},
+                },
+            ]
+        },
+        "risk": {"reason": "risk checks passed"},
+    }
+    conn.execute(
+        """
+        INSERT INTO decisions (
+            id, created_at, source, symbol, price, spread, action, score,
+            confidence, risk_level, risk_allowed, lot_size, stop_loss,
+            take_profit, execution_accepted, execution_order_id,
+            execution_message, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            decision_id,
+            "2026-05-19T10:00:10+00:00",
+            "test",
+            "GOLD",
+            100.0,
+            0.2,
+            "BUY",
+            80.0,
+            80,
+            "MEDIUM",
+            1,
+            0.01,
+            99.0,
+            102.0,
+            1,
+            order_id,
+            "order accepted",
+            json.dumps(payload),
+        ),
+    )
+
+
+def _insert_deal(
+    conn: sqlite3.Connection,
+    *,
+    ticket: str,
+    order_id: str,
+    position_id: str,
+    deal_time: str,
+    action: str,
+    entry: str,
+    price: float,
+    profit: float = 0.0,
+    magic: int = 260427,
+    comment: str = "xauusd-system",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO deal_events (
+            ticket, synced_at, source, order_id, position_id, deal_time,
+            symbol, action, entry, volume, price, profit, commission, swap,
+            magic, comment, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            ticket,
+            "2026-05-19T10:00:00+00:00",
+            "test",
+            order_id,
+            position_id,
+            deal_time,
+            "GOLD",
+            action,
+            entry,
+            0.01,
+            price,
+            profit,
+            -0.1,
+            0.0,
+            magic,
+            comment,
+            "{}",
+        ),
+    )
+
+
+def test_truth_dataset_excludes_manual_and_orphan_trades(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    with journal._connect() as conn:
+        _insert_decision(conn)
+        _insert_deal(
+            conn,
+            ticket="entry-linked",
+            order_id="order-1",
+            position_id="pos-1",
+            deal_time="2026-05-19T10:15:00+00:00",
+            action="BUY",
+            entry="IN",
+            price=100.0,
+        )
+        _insert_deal(
+            conn,
+            ticket="exit-linked",
+            order_id="order-2",
+            position_id="pos-1",
+            deal_time="2026-05-19T11:00:00+00:00",
+            action="SELL",
+            entry="OUT",
+            price=101.0,
+            profit=10.0,
+            magic=0,
+            comment="[tp]",
+        )
+        _insert_deal(
+            conn,
+            ticket="entry-orphan",
+            order_id="order-orphan",
+            position_id="pos-orphan",
+            deal_time="2026-05-19T10:15:00+00:00",
+            action="BUY",
+            entry="IN",
+            price=100.0,
+        )
+        _insert_deal(
+            conn,
+            ticket="manual",
+            order_id="order-manual",
+            position_id="pos-manual",
+            deal_time="2026-05-19T10:15:00+00:00",
+            action="BUY",
+            entry="IN",
+            price=100.0,
+            magic=260427,
+            comment="manual",
+        )
+        conn.commit()
+
+    report = build_truth_dataset(
+        journal_path=journal.path,
+        candles=_candles(),
+        output_path=None,
+        require_linked_decision=True,
+    )
+
+    assert report["data_coverage"]["trade_count"] == 1
+    assert report["skipped_counts"]["orphan_entry"] == 1
+    row = report["rows"][0]
+    assert row["source_decision_id"] == 1
+    assert row["link_method"] == "order_id"
+    assert row["exit_reason"] == "take_profit"
+    assert row["net_pnl"] == 9.8
+    assert row["regime"] == "gold_bull_trend_soft"
+    assert row["session"] == "london"
+    assert row["mfe_points"] == 140.0
+    assert row["mae_points"] == 30.0
+    assert [item["agent"] for item in row["agent_votes"]] == ["technical", "gold_regime"]
+
+
+def test_triple_barrier_labels_win_loss_timeout_and_ambiguous() -> None:
+    entry_time = datetime(2026, 5, 19, 10, 0, tzinfo=timezone.utc)
+    win = label_triple_barrier(
+        _candles(),
+        entry_time=entry_time,
+        action="BUY",
+        entry_price=100.0,
+        stop_loss=99.0,
+        take_profit=101.0,
+        horizon_bars=3,
+    )
+    ambiguous = label_triple_barrier(
+        _candles(),
+        entry_time=entry_time,
+        action="BUY",
+        entry_price=100.0,
+        stop_loss=99.8,
+        take_profit=101.0,
+        horizon_bars=3,
+    )
+    timeout = label_triple_barrier(
+        _candles(),
+        entry_time=entry_time,
+        action="SELL",
+        entry_price=100.0,
+        stop_loss=102.0,
+        take_profit=98.0,
+        horizon_bars=2,
+    )
+
+    assert win.outcome == "win"
+    assert win.exit_price == 101.0
+    assert ambiguous.outcome == "ambiguous"
+    assert ambiguous.exit_price is None
+    assert timeout.outcome == "timeout"
+
+
+def test_daily_replay_deduplicates_repeated_agent_votes_per_candle(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    with journal._connect() as conn:
+        _insert_decision(conn, decision_id=1, order_id="order-1")
+        _insert_decision(conn, decision_id=2, order_id="order-2")
+        conn.commit()
+
+    report = build_daily_replay_report(
+        day="2026-05-19",
+        journal_path=journal.path,
+        candles=_candles(),
+        output_path=None,
+        horizon_bars=3,
+        tp_points=100,
+        sl_points=100,
+        min_confidence=50,
+    )
+
+    assert report["data_coverage"]["journal_decisions"] == 2
+    dedup = {row["agent"]: row for row in report["agent_summary"]}
+    raw = {row["agent"]: row for row in report["raw_loop_summary"]}
+    assert dedup["technical"]["total"] == 1
+    assert dedup["technical"]["wins"] == 1
+    assert raw["technical"]["total"] == 2

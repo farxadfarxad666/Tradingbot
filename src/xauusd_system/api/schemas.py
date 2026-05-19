@@ -77,6 +77,8 @@ class RiskConfigPatchRequest(BaseModel):
     require_profit_lab_promotion: bool | None = None
     profit_lab_max_age_hours: int | None = Field(default=None, ge=0, le=8760)
     min_direction_agreement: int | None = Field(default=None, ge=0, le=4)
+    technical_buy_threshold: float | None = Field(default=None, ge=10, le=100)
+    technical_sell_threshold: float | None = Field(default=None, ge=-100, le=-10)
 
 
 class RiskModeRequest(BaseModel):
