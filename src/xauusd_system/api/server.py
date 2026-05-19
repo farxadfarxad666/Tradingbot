@@ -370,6 +370,53 @@ def supervisor_status() -> dict[str, Any]:
     }
 
 
+@app.post("/supervisor/restart", status_code=202)
+def supervisor_restart() -> dict[str, Any]:
+    """Spawn the out-of-process restart bootstrap.
+
+    Returns 202 immediately. The bootstrap kills the current supervisor +
+    children, then respawns the supervisor using the CLI args captured in
+    `data/runtime/supervisor_status.json`. The dashboard reconnects on its
+    own once the new API process is up.
+    """
+    import subprocess
+    import sys as _sys
+
+    detached = 0
+    if os.name == "nt":
+        detached = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED + NEW_GROUP + NO_WINDOW
+    log_dir = Path("data/runtime/logs")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stdout = (log_dir / "supervisor_restart.out.log").open("a", encoding="utf-8")
+    env = os.environ.copy()
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    src = str(Path("src").resolve())
+    env["PYTHONPATH"] = src if not env.get("PYTHONPATH") else os.pathsep.join([src, env["PYTHONPATH"]])
+    try:
+        process = subprocess.Popen(
+            [_sys.executable, "-m", "xauusd_system.supervisor_restart", "--delay-seconds", "2"],
+            cwd=str(Path.cwd()),
+            env=env,
+            stdout=stdout,
+            stderr=subprocess.STDOUT,
+            creationflags=detached,
+            close_fds=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"failed to spawn restart bootstrap: {exc}")
+    append_runtime_alert(
+        "supervisor_restart_requested",
+        "Bot restart triggered from dashboard",
+        severity="warn",
+        bootstrap_pid=process.pid,
+    )
+    return {
+        "status": "restart_scheduled",
+        "bootstrap_pid": process.pid,
+        "message": "Supervisor + services will be killed and respawned in ~2 seconds.",
+    }
+
+
 @app.get("/dashboard")
 def dashboard(response: Response, symbol: str = "GOLD", full: bool = False) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -612,6 +659,7 @@ def dashboard_ui() -> str:
           <label>Max total lot<input id="max-total-lot" type="number" step="0.01" min="0.01" max="5" value="${text(risk?.max_total_open_lot_size ?? 0.05)}"></label>
           <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="5" value="${text(risk?.max_lot_size ?? 0.02)}"></label>
           <label>Min signal score<input id="min-score" type="number" step="1" min="1" max="100" value="${text(risk?.min_signal_score ?? 90)}"></label>
+          <label>Live min score<input id="live-min-score" type="number" step="1" min="1" max="100" value="${text(risk?.live_min_signal_score ?? 70)}"></label>
           <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_daily_loss_pct ?? 8)}"></label>
           <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_floating_loss_pct ?? 8)}"></label>
           <label>ATR SL x<input id="atr-stop-mult" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.atr_stop_multiplier ?? 1.5)}"></label>
@@ -624,7 +672,32 @@ def dashboard_ui() -> str:
           <label>Require SL/TP<input id="require-protected" type="checkbox" ${risk?.require_protected_positions === false ? '' : 'checked'}></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
-      </form>`;
+      </form>
+      <div class="control-actions" style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+        <button type="button" id="restart-bot-btn" onclick="restartBot()" style="background:#b42318;color:#fff;border:0;padding:8px 16px;border-radius:6px;cursor:pointer">Restart bot</button>
+        <span id="restart-bot-status" class="control-status">Stops supervisor + all 4 services and respawns them. Browser will reconnect in ~10s.</span>
+      </div>`;
+    }
+    async function restartBot() {
+      if (!confirm('Restart bot? This will stop all 4 services (api, data_monitor, trader_long, trader_short) and the supervisor, then respawn them. Open positions stay on the broker — only the bot processes restart. Continue?')) return;
+      const status = document.getElementById('restart-bot-status');
+      const btn = document.getElementById('restart-bot-btn');
+      btn.disabled = true;
+      status.textContent = 'sending restart...';
+      try {
+        const response = await fetch('/supervisor/restart', { method: 'POST' });
+        if (!response.ok) {
+          status.textContent = 'restart request rejected (' + response.status + ')';
+          btn.disabled = false;
+          return;
+        }
+        const body = await response.json();
+        status.textContent = 'restart bootstrap pid=' + body.bootstrap_pid + ' — reconnecting...';
+        setTimeout(() => location.reload(), 12000);
+      } catch (err) {
+        status.textContent = 'restart failed: ' + err;
+        btn.disabled = false;
+      }
     }
     async function applyRiskConfig(event) {
       event.preventDefault();
@@ -639,6 +712,7 @@ def dashboard_ui() -> str:
         max_total_open_lot_size: Number(document.getElementById('max-total-lot').value),
         max_lot_size: Number(document.getElementById('max-lot-size').value),
         min_signal_score: Number(document.getElementById('min-score').value),
+        live_min_signal_score: Number(document.getElementById('live-min-score').value),
         max_daily_loss_pct: Number(document.getElementById('daily-loss').value),
         max_floating_loss_pct: Number(document.getElementById('floating-loss').value),
         atr_stop_multiplier: Number(document.getElementById('atr-stop-mult').value),

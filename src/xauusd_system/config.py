@@ -56,6 +56,12 @@ class RiskConfig:
     session_blocked_hours_utc: tuple[int, ...] = ()         # blocks BOTH directions at these UTC hours
     session_blocked_sell_hours_utc: tuple[int, ...] = (18, 21)  # blocks SELL only: bear overnight risk
     session_blocked_buy_hours_utc: tuple[int, ...] = ()     # blocks BUY only: future use for bull risk
+    # Live execution safety gate: minimum |signal score| required at the
+    # broker-send step. Defended separately from `min_signal_score` (which
+    # the risk engine uses) so the dashboard can keep a stricter live floor.
+    # Edited via the dashboard at runtime; trader_loop reads the live value
+    # on every iteration through load_runtime_app_config.
+    live_min_signal_score: float = 70.0
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -88,6 +94,7 @@ class RiskConfig:
             session_blocked_hours_utc=self.session_blocked_hours_utc,
             session_blocked_sell_hours_utc=self.session_blocked_sell_hours_utc,
             session_blocked_buy_hours_utc=self.session_blocked_buy_hours_utc,
+            live_min_signal_score=self.live_min_signal_score,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

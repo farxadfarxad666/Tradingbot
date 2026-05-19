@@ -71,6 +71,7 @@ class RiskConfigPatchRequest(BaseModel):
     require_protected_positions: bool | None = None
     require_demo_account: bool | None = None
     live_trading_enabled: bool | None = None
+    live_min_signal_score: float | None = Field(default=None, ge=1, le=100)
 
 
 class RiskModeRequest(BaseModel):
