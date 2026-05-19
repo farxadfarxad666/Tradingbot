@@ -106,6 +106,18 @@ class RiskEngine:
         if pyramiding_veto is not None:
             return RiskDecision(False, TradeAction.NO_TRADE, pyramiding_veto, controls=controls)
 
+        max_losers = int(getattr(self.risk_config, "max_losing_positions_per_day", 0) or 0)
+        if max_losers > 0 and account.losing_positions_today >= max_losers:
+            return RiskDecision(
+                False,
+                TradeAction.NO_TRADE,
+                (
+                    f"daily losing positions limit reached: "
+                    f"{account.losing_positions_today}/{max_losers} — cooling off until UTC midnight"
+                ),
+                controls=controls,
+            )
+
         if self.risk_config.max_trades_per_day > 0 and account.trades_today >= self.risk_config.max_trades_per_day:
             return RiskDecision(False, TradeAction.NO_TRADE, "max trades per day reached")
 

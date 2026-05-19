@@ -1,6 +1,7 @@
 param(
     [string]$ProjectDir = "C:\Trading\xauusd-trading-system",
     [string]$TaskName = "XAUUSD Trading Supervisor",
+    # Deprecated alias kept for old commands. Use -LiveExecution.
     [switch]$DemoLive,
     [switch]$LiveExecution,
     [switch]$EnableAi

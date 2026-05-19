@@ -495,6 +495,90 @@ def test_risk_engine_max_single_loss_usd_rejects_when_floor_lot_exceeds_cap() ->
     assert "max single loss cap rejects 0.01 lot" in (risk.reason or "")
 
 
+def test_risk_engine_blocks_when_daily_losing_positions_limit_reached() -> None:
+    """Circuit breaker: once N losing positions close today, reject new trades."""
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(config.risk, max_losing_positions_per_day=3),
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["test"],
+        agent_decisions=[],
+    )
+    account = AccountState(
+        balance=200_000.0,
+        equity=200_000.0,
+        losing_positions_today=3,
+    )
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    assert not risk.allowed
+    assert "daily losing positions limit reached" in (risk.reason or "")
+    assert "3/3" in (risk.reason or "")
+
+
+def test_risk_engine_allows_when_below_daily_losing_positions_limit() -> None:
+    """Two losers today, cap is 3 — trade should still be allowed."""
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(config.risk, max_losing_positions_per_day=3),
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["test"],
+        agent_decisions=[],
+    )
+    account = AccountState(
+        balance=200_000.0,
+        equity=200_000.0,
+        losing_positions_today=2,
+    )
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    # Should not be blocked by the daily-loser gate (other gates may still allow).
+    assert "daily losing positions limit reached" not in (risk.reason or "")
+
+
+def test_risk_engine_daily_losing_positions_disabled_by_default() -> None:
+    """When max_losing_positions_per_day=0, the gate is off even with many losers."""
+    config = AppConfig()
+    assert config.risk.max_losing_positions_per_day == 0
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["test"],
+        agent_decisions=[],
+    )
+    account = AccountState(
+        balance=200_000.0,
+        equity=200_000.0,
+        losing_positions_today=10,
+    )
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    assert "daily losing positions limit reached" not in (risk.reason or "")
+
+
 def test_risk_engine_max_single_loss_usd_disabled_by_default() -> None:
     """When max_single_loss_usd=0, no cap is applied (back-compat)."""
     config = AppConfig()

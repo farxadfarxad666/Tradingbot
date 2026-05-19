@@ -64,6 +64,7 @@ class MT5AccountReader:
             positions_without_sl_tp=sum(1 for position in positions if float(position.sl or 0.0) <= 0 or float(position.tp or 0.0) <= 0),
             trades_today=_entry_deal_count(day_deals, self.symbol),
             trades_this_month=_entry_deal_count(month_deals, self.symbol),
+            losing_positions_today=_losing_positions_today(day_deals, self.symbol),
             is_demo=account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO,
         )
 
@@ -84,6 +85,36 @@ def _realized_pnl(deals: list[Any], symbol: str) -> float:
         total += float(getattr(deal, "commission", 0.0) or 0.0)
         total += float(getattr(deal, "swap", 0.0) or 0.0)
     return total
+
+
+def _losing_positions_today(deals: list[Any], symbol: str) -> int:
+    """Count distinct positions that closed today with negative net PnL.
+
+    A position can have multiple partial-close deals; we group by
+    position_id and aggregate profit+commission+swap. A position counts
+    as losing if its net cashflow today is < 0. Only bot-identified
+    deals on the target symbol are considered.
+    """
+    per_position: dict[int, float] = {}
+    seen_close: set[int] = set()
+    for deal in deals:
+        if getattr(deal, "symbol", "") != symbol:
+            continue
+        if not _is_bot_deal(deal):
+            continue
+        position_id = int(getattr(deal, "position_id", 0) or 0)
+        if position_id <= 0:
+            continue
+        entry = int(getattr(deal, "entry", -1))
+        if entry == 1:
+            seen_close.add(position_id)
+        cashflow = (
+            float(getattr(deal, "profit", 0.0) or 0.0)
+            + float(getattr(deal, "commission", 0.0) or 0.0)
+            + float(getattr(deal, "swap", 0.0) or 0.0)
+        )
+        per_position[position_id] = per_position.get(position_id, 0.0) + cashflow
+    return sum(1 for pid in seen_close if per_position.get(pid, 0.0) < 0.0)
 
 
 def _entry_deal_count(deals: list[Any], symbol: str) -> int:

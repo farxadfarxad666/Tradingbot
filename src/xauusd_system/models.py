@@ -129,6 +129,10 @@ class AccountState:
     positions_without_sl_tp: int = 0
     trades_today: int = 0
     trades_this_month: int = 0
+    # Closed positions today with negative net PnL (sum of profit+commission+swap).
+    # Used by the daily losing-positions circuit breaker; counts each closed
+    # position once even if it had multiple partial-close deals.
+    losing_positions_today: int = 0
     is_demo: bool = True
 
 

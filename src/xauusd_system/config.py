@@ -71,6 +71,11 @@ class RiskConfig:
     # engine shrinks lot to fit. If even 0.01 lot exceeds the cap (very
     # wide stop), the trade is rejected.
     max_single_loss_usd: float = 0.0
+    # Daily losing-positions circuit breaker. 0 = disabled. Once the count
+    # of today's closed positions with negative net PnL reaches this value,
+    # all new live entries are rejected for the rest of the UTC day. Forces
+    # a cool-down after bad days instead of letting losses compound.
+    max_losing_positions_per_day: int = 0
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -105,6 +110,7 @@ class RiskConfig:
             session_blocked_buy_hours_utc=self.session_blocked_buy_hours_utc,
             live_min_signal_score=self.live_min_signal_score,
             max_single_loss_usd=self.max_single_loss_usd,
+            max_losing_positions_per_day=self.max_losing_positions_per_day,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

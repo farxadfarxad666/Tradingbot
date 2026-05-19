@@ -93,7 +93,7 @@ For a strategy to be **stress-test passed**:
 - ✗ Fail spread gate test → **fix _spread_veto** перед FTMO challenge (иначе сольёшь challenge на rollover).
 - ✗ Fail news gate test → **убрать rectangle_breakout exception** (см. news exception fix в roadmap).
 - ✓ Pass all → green light для paper trading на live data (Phase 2 in the original timeline).
-- ✓ Pass all + walk-forward 5/6 positive → green light для demo-live with micro size.
+- ✓ Pass all + walk-forward 5/6 positive → green light для controlled-live micro size.
 - ✓ Pass all + walk-forward 6/6 → можно открывать FTMO challenge account.
 
 ## Open questions for review
