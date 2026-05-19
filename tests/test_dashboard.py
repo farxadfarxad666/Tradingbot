@@ -23,6 +23,17 @@ def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
         is_demo=True,
     )
 
+    config = AppConfig(
+        risk=replace(
+            AppConfig().risk,
+            live_min_signal_score=70.0,
+            max_single_loss_usd=1500.0,
+            max_losing_positions_per_day=2,
+            require_profit_lab_promotion=True,
+            profit_lab_max_age_hours=168,
+        )
+    )
+
     risk = _risk_dashboard(
         snapshot=snapshot,
         positions=[],
@@ -34,7 +45,7 @@ def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
                 "risk_reason": "portfolio risk budget reached: open_risk=80.00 limit=100.00",
             }
         ],
-        config=AppConfig(),
+        config=config,
         account=account,
     )
 
@@ -45,6 +56,11 @@ def test_risk_dashboard_exposes_budget_positions_and_observed_spread() -> None:
     assert risk["available_risk"] == 20.0
     assert risk["position_risk_budget_pcts"] == [2.0, 2.0, 1.5, 1.0, 1.0]
     assert risk["next_position_risk_budget_pct"] == 1.5
+    assert risk["live_min_signal_score"] == 70.0
+    assert risk["max_single_loss_usd"] == 1500.0
+    assert risk["max_losing_positions_per_day"] == 2
+    assert risk["require_profit_lab_promotion"] is True
+    assert risk["profit_lab_max_age_hours"] == 168
     assert risk["micro_balance_mode"] is False
     assert risk["require_demo_account"] is False
     assert risk["require_protected_positions"] is True
