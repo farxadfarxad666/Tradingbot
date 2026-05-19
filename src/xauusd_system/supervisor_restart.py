@@ -61,22 +61,34 @@ def _wait_until_dead(pid: int, timeout: float = 5.0) -> bool:
 
 
 def _kill_pid(pid: int) -> str:
+    """Force-kill a pid. Windows-correct: taskkill is authoritative.
+
+    Earlier versions used `os.kill(pid, 0)` as a liveness probe before
+    taskkill, but on Windows signal 0 is undefined and the call either
+    no-ops or raises EINVAL regardless of whether the process exists, so
+    the probe wrongly reported "already_dead" while the process kept
+    holding port 8000. Now we always invoke taskkill /F and infer state
+    from its return code + stderr.
+    """
+    if os.name == "nt":
+        result = subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return "killed" if _wait_until_dead(pid) else "still_alive"
+        combined = (result.stderr or "") + (result.stdout or "")
+        if "128" in str(result.returncode) or "not found" in combined.lower() or "не найден" in combined.lower():
+            return "already_dead"
+        return f"taskkill_failed:rc={result.returncode}"
     try:
-        os.kill(pid, 9 if os.name != "nt" else 0)
-    except OSError:
+        os.kill(pid, 9)
+    except ProcessLookupError:
         return "already_dead"
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/PID", str(pid)],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        else:
-            os.kill(pid, 9)
-    except Exception as exc:  # noqa: BLE001
-        return f"kill_error:{type(exc).__name__}"
+    except OSError as exc:
+        return f"kill_error:{type(exc).__name__}:{exc.errno}"
     return "killed" if _wait_until_dead(pid) else "still_alive"
 
 
