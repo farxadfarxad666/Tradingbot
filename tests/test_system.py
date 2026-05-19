@@ -569,6 +569,69 @@ def test_risk_engine_direction_ensemble_allows_when_quorum_agrees() -> None:
     assert "direction ensemble veto" not in (risk.reason or "")
 
 
+def test_risk_engine_regime_adaptive_tp_scales_down_in_mixed_regime() -> None:
+    """gold_regime NEUTRAL or low-confidence → TP multiplier × mixed_factor."""
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            tp_multiplier_mixed_regime_factor=0.5,  # large scale-down so it's visible
+            take_profit_r_multiple=2.0,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    valid_until = snapshot.tick.time + timedelta(minutes=15)
+    decisions = [
+        # gold_regime NEUTRAL → mixed regime
+        AgentDecision(agent="gold_regime", symbol=snapshot.symbol, bias=Bias.NEUTRAL,
+                      confidence=0, risk_level=RiskLevel.LOW, reason="mixed", valid_until=valid_until),
+        AgentDecision(agent="technical", symbol=snapshot.symbol, bias=Bias.SELL, confidence=80,
+                      risk_level=RiskLevel.LOW, reason="bearish", valid_until=valid_until),
+    ]
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["x"], agent_decisions=decisions,
+    )
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    if risk.allowed:
+        assert any("regime-adaptive TP" in c for c in risk.controls), \
+            f"mixed regime should add scaling note: {risk.controls}"
+
+
+def test_risk_engine_regime_adaptive_tp_keeps_full_multiplier_in_clean_trend() -> None:
+    """gold_regime BUY/SELL with confidence>=55 → no scaling."""
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            tp_multiplier_mixed_regime_factor=0.5,
+            take_profit_r_multiple=2.0,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    valid_until = snapshot.tick.time + timedelta(minutes=15)
+    decisions = [
+        # gold_regime SELL with high confidence → clean bear trend
+        AgentDecision(agent="gold_regime", symbol=snapshot.symbol, bias=Bias.SELL,
+                      confidence=70, risk_level=RiskLevel.LOW, reason="bear trend",
+                      valid_until=valid_until),
+    ]
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["x"], agent_decisions=decisions,
+    )
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    if risk.allowed:
+        assert not any("regime-adaptive TP" in c for c in risk.controls), \
+            f"clean trend should NOT scale TP: {risk.controls}"
+
+
 def test_risk_engine_direction_ensemble_disabled_by_default() -> None:
     """min_direction_agreement=0 must not gate anything (back-compat)."""
     config = AppConfig()

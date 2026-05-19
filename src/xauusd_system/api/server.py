@@ -677,6 +677,7 @@ def dashboard_ui() -> str:
           <label>Min direction agreement (0=off)<input id="min-direction-agreement" type="number" step="1" min="0" max="4" value="${text(risk?.min_direction_agreement ?? 0)}"></label>
           <label>Technical BUY threshold<input id="tech-buy-threshold" type="number" step="1" min="10" max="100" value="${text(risk?.technical_buy_threshold ?? 45)}"></label>
           <label>Technical SELL threshold<input id="tech-sell-threshold" type="number" step="1" min="-100" max="-10" value="${text(risk?.technical_sell_threshold ?? -55)}"></label>
+          <label>Mixed-regime TP factor<input id="tp-mixed-factor" type="number" step="0.05" min="0.2" max="2.0" value="${text(risk?.tp_multiplier_mixed_regime_factor ?? 0.8)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -737,6 +738,7 @@ def dashboard_ui() -> str:
         min_direction_agreement: Number(document.getElementById('min-direction-agreement').value),
         technical_buy_threshold: Number(document.getElementById('tech-buy-threshold').value),
         technical_sell_threshold: Number(document.getElementById('tech-sell-threshold').value),
+        tp_multiplier_mixed_regime_factor: Number(document.getElementById('tp-mixed-factor').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';
