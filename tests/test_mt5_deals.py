@@ -61,6 +61,7 @@ def test_mt5_deal_sync_imports_only_bot_position_deals_by_default(tmp_path) -> N
     assert result.imported == 2
     assert result.skipped == 2
     assert result.bot_only is True
+    assert result.sync_seen_at is not None
     assert analytics["total"] == 2
     assert analytics["net_pnl"] == -4.0
 

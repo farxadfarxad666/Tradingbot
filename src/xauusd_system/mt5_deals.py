@@ -22,6 +22,7 @@ class DealSyncResult:
     imported: int
     skipped: int
     bot_only: bool = True
+    sync_seen_at: str | None = None
 
 
 class MT5DealSync:
@@ -56,6 +57,7 @@ class MT5DealSync:
         mt5 = self._require_mt5()
         end = to_time or datetime.now(timezone.utc)
         start = end - timedelta(days=max(1, days))
+        sync_seen_at = datetime.now(timezone.utc).isoformat()
         deals = list(mt5.history_deals_get(start, end) or [])
         symbol_deals = [deal for deal in deals if str(getattr(deal, "symbol", "")) == self.symbol]
         bot_position_ids = _bot_position_ids(symbol_deals)
@@ -85,6 +87,7 @@ class MT5DealSync:
                 magic=_optional_int(getattr(deal, "magic", None)),
                 comment=_optional_str(getattr(deal, "comment", None)),
                 raw_json=json.dumps(_deal_dict(deal), default=str),
+                last_seen_sync_at=sync_seen_at,
             )
             imported += 1
         return DealSyncResult(
@@ -95,6 +98,7 @@ class MT5DealSync:
             imported=imported,
             skipped=skipped,
             bot_only=bot_only,
+            sync_seen_at=sync_seen_at,
         )
 
     def _require_mt5(self) -> Any:

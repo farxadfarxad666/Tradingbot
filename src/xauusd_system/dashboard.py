@@ -100,7 +100,7 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
             config=config,
         ),
         "daily_report": daily_report,
-        "broker_reconciliation": journal.broker_reconciliation(),
+        "broker_reconciliation": journal.broker_reconciliation(current_only=True),
         "runtime_alerts": latest_runtime_alerts(limit=10),
         "execution_analytics": journal.execution_analytics(limit=25) if include_heavy else {},
         "latest_outcomes": journal.latest_outcomes(limit=10) if include_heavy else [],

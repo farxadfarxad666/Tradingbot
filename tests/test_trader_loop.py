@@ -62,7 +62,7 @@ def test_live_quality_gate_blocks_negative_broker_reconciliation(monkeypatch) ->
     loop = AutonomousTraderLoop(loop_config=TraderLoopConfig(min_live_quality_sample=3))
 
     class FakeJournal:
-        def broker_reconciliation(self):
+        def broker_reconciliation(self, **kwargs):
             return {
                 "orphan_entry_count": 0,
                 "closed_positions": 5,
@@ -90,7 +90,7 @@ def test_live_quality_gate_blocks_recent_orphan_broker_entries(monkeypatch) -> N
     now_iso = datetime.now(timezone.utc).isoformat()
 
     class FakeJournal:
-        def broker_reconciliation(self):
+        def broker_reconciliation(self, **kwargs):
             return {
                 "orphan_entry_count": 2,
                 "orphan_pnl": -50.0,
@@ -123,7 +123,7 @@ def test_live_quality_gate_ignores_historical_orphans(monkeypatch) -> None:
     old_iso = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
 
     class FakeJournal:
-        def broker_reconciliation(self):
+        def broker_reconciliation(self, **kwargs):
             return {
                 "orphan_entry_count": 52,  # historical noise from old runs
                 "orphan_pnl": -655.0,

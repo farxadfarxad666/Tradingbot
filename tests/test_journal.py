@@ -416,6 +416,86 @@ def test_deal_analytics_defaults_to_bot_only_and_keeps_sl_exit_by_position(tmp_p
     assert all_deals["net_pnl"] == -25.0
 
 
+def test_deal_analytics_current_only_uses_latest_mt5_sync_marker(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    now = datetime.now(timezone.utc)
+    journal.record_deal_event(
+        source="mt5-history-deals",
+        ticket="old-entry",
+        order_id="old-order",
+        position_id="old-pos",
+        deal_time=now,
+        symbol="GOLD",
+        action="BUY",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        magic=260427,
+        comment="xauusd-system",
+        last_seen_sync_at="2026-05-18T00:00:00+00:00",
+    )
+    journal.record_deal_event(
+        source="mt5-history-deals",
+        ticket="old-exit",
+        order_id="old-exit-order",
+        position_id="old-pos",
+        deal_time=now + timedelta(minutes=5),
+        symbol="GOLD",
+        action="SELL",
+        entry="OUT",
+        volume=0.01,
+        price=2290.0,
+        profit=-10.0,
+        magic=0,
+        comment="[sl]",
+        last_seen_sync_at="2026-05-18T00:00:00+00:00",
+    )
+    journal.record_deal_event(
+        source="mt5-history-deals",
+        ticket="new-entry",
+        order_id="new-order",
+        position_id="new-pos",
+        deal_time=now + timedelta(minutes=10),
+        symbol="GOLD",
+        action="SELL",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        magic=260427,
+        comment="xauusd-system",
+        last_seen_sync_at="2026-05-19T00:00:00+00:00",
+    )
+    journal.record_deal_event(
+        source="mt5-history-deals",
+        ticket="new-exit",
+        order_id="new-exit-order",
+        position_id="new-pos",
+        deal_time=now + timedelta(minutes=15),
+        symbol="GOLD",
+        action="BUY",
+        entry="OUT",
+        volume=0.01,
+        price=2290.0,
+        profit=8.0,
+        magic=0,
+        comment="[tp]",
+        last_seen_sync_at="2026-05-19T00:00:00+00:00",
+    )
+
+    all_deals = journal.deal_analytics(current_only=False)
+    current = journal.deal_analytics(current_only=True)
+
+    assert all_deals["total"] == 4
+    assert all_deals["net_pnl"] == -2.0
+    assert current["total"] == 2
+    assert current["net_pnl"] == 8.0
+    assert current["latest_sync_seen_at"] == "2026-05-19T00:00:00+00:00"
+    assert current["stale_deal_events"] == 2
+    assert current["stale_net_pnl"] == -10.0
+
+
 def test_deal_analytics_requires_strict_bot_entry_identity(tmp_path) -> None:
     journal = TradeJournal(tmp_path / "journal.sqlite3")
     now = datetime.now(timezone.utc)
@@ -522,6 +602,40 @@ def test_broker_reconciliation_separates_matched_and_orphan_bot_entries(tmp_path
     assert report["matched_decision_pnl"] == 12.0
     assert report["orphan_pnl"] == -20.0
     assert report["net_pnl"] == -8.0
+
+
+def test_broker_reconciliation_current_only_ignores_stale_sync_positions(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    now = datetime.now(timezone.utc)
+    for ticket, position_id, profit, marker in (
+        ("old-entry", "old-pos", 0.0, "2026-05-18T00:00:00+00:00"),
+        ("old-exit", "old-pos", -20.0, "2026-05-18T00:00:00+00:00"),
+        ("new-entry", "new-pos", 0.0, "2026-05-19T00:00:00+00:00"),
+        ("new-exit", "new-pos", 5.0, "2026-05-19T00:00:00+00:00"),
+    ):
+        journal.record_deal_event(
+            source="mt5-history-deals",
+            ticket=ticket,
+            order_id=f"{ticket}-order",
+            position_id=position_id,
+            deal_time=now,
+            symbol="GOLD",
+            action="BUY" if "entry" in ticket else "SELL",
+            entry="IN" if "entry" in ticket else "OUT",
+            volume=0.01,
+            price=2300.0,
+            profit=profit,
+            magic=260427 if "entry" in ticket else 0,
+            comment="xauusd-system" if "entry" in ticket else "[tp/sl]",
+            last_seen_sync_at=marker,
+        )
+
+    report = journal.broker_reconciliation(current_only=True)
+
+    assert report["current_only"] is True
+    assert report["strict_bot_entries"] == 1
+    assert report["net_pnl"] == 5.0
+    assert report["stale_deal_events"] == 2
 
 
 def test_daily_report_keeps_bot_exit_when_entry_was_previous_day(tmp_path) -> None:
