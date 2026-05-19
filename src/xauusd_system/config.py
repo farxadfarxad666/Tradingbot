@@ -102,6 +102,11 @@ class RiskConfig:
     # probability. Set both to the same magnitude to restore legacy behavior.
     technical_buy_threshold: float = 45.0
     technical_sell_threshold: float = -55.0
+    # Regime-adaptive TP scaling. In mixed/chop regimes the 1.8R fallback
+    # hit-rate drops to ~35%; scaling the target down (e.g. 0.8 → 1.44R)
+    # trades reward for hit probability. Detected from the gold_regime
+    # agent's bias/confidence in the live signal. 1.0 = disabled.
+    tp_multiplier_mixed_regime_factor: float = 0.8
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -142,6 +147,7 @@ class RiskConfig:
             min_direction_agreement=self.min_direction_agreement,
             technical_buy_threshold=self.technical_buy_threshold,
             technical_sell_threshold=self.technical_sell_threshold,
+            tp_multiplier_mixed_regime_factor=self.tp_multiplier_mixed_regime_factor,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

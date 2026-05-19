@@ -283,12 +283,26 @@ class RiskEngine:
                 lot_size = shrunk_lots
         actual_risk_amount = lot_size * stop_distance * self.symbol_config.contract_size
 
+        # Regime-adaptive TP: clean-trend regimes keep the full R multiple;
+        # mixed/chop regimes scale the target down because the 1.8R hit rate
+        # drops to ~35%. The gold_regime agent surfaces the regime as bias +
+        # confidence; NEUTRAL bias or low confidence = mixed.
+        r_multiple = float(self.risk_config.take_profit_r_multiple)
+        mixed_factor = float(
+            getattr(self.risk_config, "tp_multiplier_mixed_regime_factor", 1.0) or 1.0
+        )
+        if mixed_factor != 1.0 and _is_mixed_regime(signal):
+            r_multiple = r_multiple * mixed_factor
+            controls.append(
+                f"regime-adaptive TP: mixed regime, scaling R x{mixed_factor:.2f} -> {r_multiple:.2f}R"
+            )
+
         if signal.action == TradeAction.BUY:
             stop_loss = price - stop_distance
-            fallback_take_profit = price + (stop_distance * self.risk_config.take_profit_r_multiple)
+            fallback_take_profit = price + (stop_distance * r_multiple)
         else:
             stop_loss = price + stop_distance
-            fallback_take_profit = price - (stop_distance * self.risk_config.take_profit_r_multiple)
+            fallback_take_profit = price - (stop_distance * r_multiple)
 
         technical_target = self._technical_target(signal, snapshot, price, stop_distance)
         if technical_target is not None:
@@ -563,6 +577,26 @@ def _utc_datetime(value: Any) -> datetime:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _is_mixed_regime(signal: CompositeSignal) -> bool:
+    """Detect mixed/chop gold regime from the gold_regime agent's vote.
+
+    Used to scale the TP multiplier down. A regime is "mixed" when the
+    gold_regime agent emits NEUTRAL bias OR its directional confidence is
+    weak (<55). When gold_regime is absent or expired, default to mixed
+    so the system fails conservative.
+    """
+    for decision in signal.agent_decisions or []:
+        if decision.agent != "gold_regime":
+            continue
+        bias_val = getattr(decision.bias, "value", "NEUTRAL")
+        if bias_val == "NEUTRAL":
+            return True
+        if int(getattr(decision, "confidence", 0) or 0) < 55:
+            return True
+        return False
+    return True
 
 
 def _critical_rectangle_breakout_allows_news(signal: CompositeSignal) -> bool:
