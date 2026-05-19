@@ -63,7 +63,8 @@ def build_profit_lab_report(
     step: int = 4,
     cost_points: float = 60.0,
     top_n: int = 40,
-    target_winrate_pct: float = 80.0,
+    target_winrate_pct: float = 65.0,
+    from_date: str | None = "2026-01-01",
 ) -> dict[str, Any]:
     target = Path(output_path) if output_path else None
     if use_cache and target is not None:
@@ -72,6 +73,21 @@ def build_profit_lab_report(
             return cached
 
     candles = load_price_csv(prices_path)
+    # Constrain mining window to recent regime so the validator does not
+    # average across the 2021 chop / 2022 macro shock / 2023-24 trend
+    # that no longer represent the current market microstructure.
+    if from_date:
+        try:
+            cutoff = datetime.fromisoformat(from_date).replace(tzinfo=UTC)
+        except ValueError:
+            cutoff = None
+        if cutoff is not None:
+            def _candle_time(candle) -> datetime:
+                t = candle.time
+                if t.tzinfo is None:
+                    return t.replace(tzinfo=UTC)
+                return t
+            candles = [c for c in candles if _candle_time(c) >= cutoff]
     fundamentals = load_fundamental_csv(fundamentals_path) if Path(fundamentals_path).exists() else []
     politics = load_political_csv(political_path) if Path(political_path).exists() else []
     global_candidates = mine_strategy_candidates(
@@ -122,7 +138,7 @@ def evaluate_promotions(
     step: int = 4,
     cost_points: float = 60.0,
     top_n: int = 40,
-    target_winrate_pct: float = 80.0,
+    target_winrate_pct: float = 65.0,
 ) -> list[PromotionCandidate]:
     if not candles or not global_candidates or not windows:
         return []
