@@ -422,6 +422,143 @@ def status_verdict() -> dict[str, Any]:
     }
 
 
+@app.get("/research/ai-ab")
+def research_ai_ab(limit: int = 2000) -> dict[str, Any]:
+    """A/B compare decisions where AI agents had weight vs where they didn't.
+
+    Buckets the last `limit` journal decisions into AI-weighted (≥1 ai_* agent
+    contributed score, i.e. provider=openai AND not disabled) vs AI-silent
+    (all ai_* agents zero-weight). For each bucket reports: accepted-trade
+    count, accepted-rate, average score magnitude, and — when outcomes exist
+    — closed-position winrate and avg PnL. Lets the operator answer "is the
+    LLM input actually helping or just adding noise + $$?"
+    """
+    # `journal.latest()` strips payload_json — query the DB directly so we
+    # can inspect agent_decisions metadata for provider/openai tagging.
+    import sqlite3 as _sqlite3
+    decisions = []
+    try:
+        conn = _sqlite3.connect(str(_journal.path))
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, score, execution_accepted, payload_json FROM decisions "
+            "ORDER BY rowid DESC LIMIT ?",
+            (int(limit),),
+        )
+        for row in cur.fetchall():
+            try:
+                payload = json.loads(row[3]) if row[3] else {}
+            except (json.JSONDecodeError, TypeError):
+                payload = {}
+            decisions.append({
+                "id": row[0],
+                "score": row[1],
+                "execution_accepted": row[2],
+                "payload": payload,
+            })
+        conn.close()
+    except Exception:
+        decisions = []
+
+    outcomes_by_decision: dict[int, dict[str, Any]] = {}
+    try:
+        # Some journals expose outcomes; bind defensively.
+        raw_outcomes = _journal.latest_outcomes(limit=limit) if hasattr(_journal, "latest_outcomes") else []
+        for row in raw_outcomes or []:
+            did = row.get("decision_id") if isinstance(row, dict) else None
+            if did is not None:
+                outcomes_by_decision[int(did)] = row
+    except Exception:
+        outcomes_by_decision = {}
+
+    def _bucket_init() -> dict[str, Any]:
+        return {
+            "decisions": 0,
+            "accepted": 0,
+            "score_sum": 0.0,
+            "outcomes": 0,
+            "wins": 0,
+            "losses": 0,
+            "pnl_sum": 0.0,
+        }
+
+    buckets = {"ai_weighted": _bucket_init(), "ai_silent": _bucket_init()}
+
+    for decision in decisions:
+        if not isinstance(decision, dict):
+            continue
+        payload = decision.get("payload") or {}
+        signal = payload.get("signal", {}) if isinstance(payload, dict) else {}
+        agent_decisions = signal.get("agent_decisions", []) if isinstance(signal, dict) else []
+        ai_active = False
+        for ad in agent_decisions:
+            if not isinstance(ad, dict):
+                continue
+            agent_name = str(ad.get("agent", ""))
+            if not agent_name.startswith("ai_"):
+                continue
+            meta = ad.get("metadata") or {}
+            if isinstance(meta, dict) and meta.get("provider") == "openai":
+                ai_active = True
+                break
+        bucket = buckets["ai_weighted"] if ai_active else buckets["ai_silent"]
+        bucket["decisions"] += 1
+        bucket["score_sum"] += abs(float(decision.get("score") or 0.0))
+        if decision.get("execution_accepted"):
+            bucket["accepted"] += 1
+        did = decision.get("id")
+        if did is not None:
+            outcome = outcomes_by_decision.get(int(did))
+            if isinstance(outcome, dict):
+                pnl = outcome.get("pnl_points") or outcome.get("pnl")
+                if pnl is not None:
+                    bucket["outcomes"] += 1
+                    bucket["pnl_sum"] += float(pnl)
+                    if float(pnl) > 0:
+                        bucket["wins"] += 1
+                    else:
+                        bucket["losses"] += 1
+
+    def _summarize(b: dict[str, Any]) -> dict[str, Any]:
+        decisions_n = b["decisions"]
+        outcomes_n = b["outcomes"]
+        return {
+            "decisions": decisions_n,
+            "accepted": b["accepted"],
+            "accepted_rate_pct": round(100.0 * b["accepted"] / decisions_n, 2) if decisions_n else 0.0,
+            "avg_abs_score": round(b["score_sum"] / decisions_n, 2) if decisions_n else 0.0,
+            "outcomes": outcomes_n,
+            "wins": b["wins"],
+            "losses": b["losses"],
+            "winrate_pct": round(100.0 * b["wins"] / outcomes_n, 2) if outcomes_n else None,
+            "avg_pnl_points": round(b["pnl_sum"] / outcomes_n, 3) if outcomes_n else None,
+        }
+
+    summary = {name: _summarize(b) for name, b in buckets.items()}
+    verdict = "insufficient_data"
+    wr_ai = summary["ai_weighted"]["winrate_pct"]
+    wr_no = summary["ai_silent"]["winrate_pct"]
+    if wr_ai is not None and wr_no is not None and min(summary["ai_weighted"]["outcomes"], summary["ai_silent"]["outcomes"]) >= 20:
+        if wr_ai - wr_no >= 3.0:
+            verdict = "ai_adds_value"
+        elif wr_no - wr_ai >= 3.0:
+            verdict = "ai_hurts"
+        else:
+            verdict = "ai_neutral"
+
+    return {
+        "limit": limit,
+        "sampled_decisions": sum(b["decisions"] for b in buckets.values()),
+        "buckets": summary,
+        "verdict": verdict,
+        "note": (
+            "Compares decisions where any ai_* agent provider was 'openai' (active LLM input) "
+            "against decisions where all ai_* agents were silent/disabled. "
+            "Need ≥20 outcomes per bucket for a directional verdict."
+        ),
+    }
+
+
 def _current_market_context(symbol: str) -> dict[str, Any]:
     try:
         snapshot = LiveDataSource(_config).snapshot(symbol=symbol)
@@ -789,6 +926,7 @@ def dashboard_ui() -> str:
           <label>Technical BUY threshold<input id="tech-buy-threshold" type="number" step="1" min="10" max="100" value="${text(risk?.technical_buy_threshold ?? 45)}"></label>
           <label>Technical SELL threshold<input id="tech-sell-threshold" type="number" step="1" min="-100" max="-10" value="${text(risk?.technical_sell_threshold ?? -55)}"></label>
           <label>Mixed-regime TP factor<input id="tp-mixed-factor" type="number" step="0.05" min="0.2" max="2.0" value="${text(risk?.tp_multiplier_mixed_regime_factor ?? 0.8)}"></label>
+          <label>Disable AI agents (A/B)<input id="disable-ai" type="checkbox" ${risk?.disable_ai_agents ? 'checked' : ''}></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -850,6 +988,7 @@ def dashboard_ui() -> str:
         technical_buy_threshold: Number(document.getElementById('tech-buy-threshold').value),
         technical_sell_threshold: Number(document.getElementById('tech-sell-threshold').value),
         tp_multiplier_mixed_regime_factor: Number(document.getElementById('tp-mixed-factor').value),
+        disable_ai_agents: document.getElementById('disable-ai').checked,
         require_demo_account: false
       };
       status.textContent = 'saving...';

@@ -80,6 +80,7 @@ class RiskConfigPatchRequest(BaseModel):
     technical_buy_threshold: float | None = Field(default=None, ge=10, le=100)
     technical_sell_threshold: float | None = Field(default=None, ge=-100, le=-10)
     tp_multiplier_mixed_regime_factor: float | None = Field(default=None, ge=0.2, le=2.0)
+    disable_ai_agents: bool | None = None
 
 
 class RiskModeRequest(BaseModel):

@@ -111,8 +111,11 @@ class TradingEngine:
                 ai_macro_political_context or ai_context,
             ),
         }
+        disable_ai_runtime = bool(getattr(self.config.risk, "disable_ai_agents", False))
         for name, agent in self.ai_agents.items():
             enabled, context = ai_settings[name]
+            if disable_ai_runtime:
+                enabled = False
             agent.enabled = enabled
             decisions.append(agent.analyze(snapshot, context=context))
         horizon_risk_config, horizon_symbol_config = self.config.risk.for_horizon(
