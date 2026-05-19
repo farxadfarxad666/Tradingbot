@@ -243,12 +243,16 @@ class AutonomousTraderLoop:
         if stale is not None:
             return stale
         score = abs(float(result.signal.score or 0.0))
-        if score < self.loop_config.live_min_signal_score:
+        # Runtime risk config is the source of truth; CLI default acts as a
+        # cold-start floor for tests / one-shot runs without a runtime file.
+        runtime_min = float(getattr(self.app_config.risk, "live_min_signal_score", 0.0) or 0.0)
+        live_min = runtime_min if runtime_min > 0 else float(self.loop_config.live_min_signal_score)
+        if score < live_min:
             return self._blocked_live_order(
                 "live_min_score",
                 (
                     "live safety guard: score below live minimum "
-                    f"score={score:.2f} min={self.loop_config.live_min_signal_score:.2f}"
+                    f"score={score:.2f} min={live_min:.2f}"
                 ),
                 score=score,
             )
