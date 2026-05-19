@@ -13,11 +13,11 @@ Current scope:
 - Persistent trading knowledge base from local study notes.
 - Signal aggregator.
 - Risk engine.
-- Execution engine with a safe mock connector.
+- Execution engine with guarded MT5 live-order path through `trader_loop`.
 - FastAPI agent server.
-- Optional MT5 connector wrapper for guarded real MT5 trading.
+- MT5 connector wrapper for account snapshots, positions, order send, and history reconciliation.
 
-The first version is designed to run in mock mode. It does not place real orders unless you explicitly wire it to MT5 and enable live execution in code.
+Default direct API analysis is non-ordering. Real orders are sent only by the supervised trader loops when live execution is explicitly enabled and every risk gate passes.
 
 ## CLI Run
 
@@ -47,6 +47,12 @@ Useful endpoints:
 GET  /health
 GET  /status
 GET  /journal/latest
+GET  /dashboard
+GET  /entry-conditions
+GET  /deals/analytics
+GET  /risk-modes
+GET  /risk-balance-policies
+GET  /supervisor/status
 GET  /calendar/upcoming
 POST /calendar/import
 POST /data/refresh
@@ -55,6 +61,10 @@ POST /risk-check
 POST /trader/decide
 POST /political-override
 POST /risk-config
+POST /risk-mode
+POST /risk-balance-policy
+POST /mt5/deals/sync
+POST /supervisor/restart
 ```
 
 Example:
@@ -172,7 +182,7 @@ Run continuous data monitor:
 python -m xauusd_system.monitor --symbol GOLD --from-date 2021-04-27
 ```
 
-Default scheduler intervals are: MT5 economic calendar every `300s`, political/news headlines every `900s`, aggregated political risk every `1800s`, FRED-backed fundamentals every `3600s`, and SQLite import every `300s` after raw data changes. It writes its latest job status to `data/runtime/data_monitor_status.json`, also available from the API:
+Default scheduler intervals are: MT5 economic calendar every `300s`, political/news headlines every `900s`, aggregated political risk every `1800s`, fundamentals every `3600s`, and SQLite import every `300s` after raw data changes. It writes its latest job status to `data/runtime/data_monitor_status.json`, also available from the API:
 
 ```powershell
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/data-monitor/status"
@@ -201,7 +211,7 @@ python -m xauusd_system.trader_loop --symbol GOLD --horizon LONG --interval-seco
 python -m xauusd_system.trader_loop --symbol GOLD --horizon SHORT --interval-seconds 300
 ```
 
-The autonomous loop is survival-first and real-account oriented. Current GOLD limits are max `5` trades per day and max `20` trades per month. Approved autonomous horizons are `LONG` and `SHORT`; `DAY` stays research-only until it has separate approval. Horizon daily caps are `SHORT=5`, `DAY=1`, `LONG=1`, still sharing the same total GOLD cap. It blocks trading when signal quality is low, high-impact news is active/soon, political risk is high, max daily/monthly trade limits are reached, floating loss is too large, or any open position has no SL/TP. Default mode records decisions only; it does not send an MT5 order.
+The autonomous loop is real-account oriented and risk-gated. Approved autonomous horizons are `LONG` and `SHORT`; `DAY` stays research-only until it has separate approval. Trade-count caps default to `0` meaning off, and can be configured at runtime. It blocks trading when signal quality is low, high-impact news is active/soon, political risk is high, configured trade-count caps are reached, daily/floating loss is too large, total lot/risk caps are reached, a max single-loss dollar cap rejects the position, or any open position has no SL/TP. Default one-shot CLI mode records decisions only; supervised live order sending requires the live execution switch.
 
 Live execution switch:
 
@@ -210,6 +220,14 @@ LIVE_TRADING=true
 ```
 
 This switch is still guarded: only approved `LONG`/`SHORT`, configured lot/risk caps, and all risk vetoes stay active. Keep it `false` while collecting dry-run forward evidence.
+
+Supervisor live execution:
+
+```powershell
+python -m xauusd_system.supervisor --symbol GOLD --from-date 2021-04-27 --trader-interval-seconds 60 --live-execution --enable-ai
+```
+
+The server deployment scripts expose the same behavior through `-LiveExecution`.
 
 Evaluate decision outcomes:
 
@@ -287,12 +305,14 @@ Show upcoming high-impact USD events:
 python -m xauusd_system.data.collect calendar-upcoming --hours 48 --currency USD --impact HIGH
 ```
 
-Richer calendar source:
+External calendar source:
 
 ```powershell
-$env:TRADING_ECONOMICS_KEY="guest:guest"
+$env:TRADING_ECONOMICS_KEY="your_real_key"
 python -m xauusd_system.data.collect external-calendar --from-date 2026-04-27 --to-date 2026-12-31 --output data/raw/economic_calendar.csv
 ```
+
+`guest:guest` is only a placeholder and can be rejected by Trading Economics. Prefer the MT5 built-in calendar exporter for live operation, or use a real Trading Economics key.
 
 MT5 built-in calendar source:
 
@@ -373,6 +393,16 @@ View latest records:
 ```text
 GET /journal/latest
 ```
+
+MT5 broker history reconciliation:
+
+```powershell
+python -m xauusd_system.mt5_deals --symbol GOLD --days 365
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/mt5/deals/sync?symbol=GOLD&days=365&bot_only=true"
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/deals/analytics?current_only=true"
+```
+
+`/deals/analytics` defaults to `current_only=true`. The latest MT5 sync marks every broker-returned deal with `last_seen_sync_at`; old SQLite rows remain for audit but are excluded from current broker metrics. Use `current_only=false` only when intentionally auditing historical/stale journal rows.
 
 Disable recording for a request:
 

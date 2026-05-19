@@ -424,6 +424,100 @@ def test_risk_engine_controls_extreme_political_risk_without_vetoing_forecast() 
     assert risk.lot_size <= config.risk.max_lot_size
 
 
+def test_risk_engine_max_single_loss_usd_shrinks_lot_to_fit() -> None:
+    """Hard $ cap caps single-position loss even when % caps would allow more.
+
+    With $200k equity and 3% slot risk on default settings, the engine
+    would otherwise size the position up to `max_lot_size` (≥0.5 here).
+    A small cap forces the shrink path.
+    """
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            risk_per_trade_pct=3.0,
+            position_risk_budget_pcts=(3.0, 3.0, 3.0, 3.0, 3.0),
+            max_total_open_risk_pct=10.0,
+            max_total_open_lot_size=3.0,
+            max_lot_size=1.0,
+            max_single_loss_usd=50.0,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["test"],
+        agent_decisions=[],
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    assert risk.allowed, f"trade should be allowed after cap shrinks lot: {risk.reason}"
+    stop_distance = abs((risk.stop_loss or 0) - snapshot.tick.bid) if risk.stop_loss else 0.0
+    planned_loss = risk.lot_size * stop_distance * config.symbol.contract_size
+    assert planned_loss <= 50.0 + 0.5, f"planned loss {planned_loss} exceeds cap 50"
+    assert any("max single loss cap" in control for control in risk.controls), \
+        f"cap should appear in controls: {risk.controls}"
+
+
+def test_risk_engine_max_single_loss_usd_rejects_when_floor_lot_exceeds_cap() -> None:
+    """If even 0.01 lot at the planned stop exceeds the $ cap, reject the trade."""
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            risk_per_trade_pct=3.0,
+            max_single_loss_usd=0.5,  # cap so tight even 0.01 lot can't fit
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["test"],
+        agent_decisions=[],
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    assert not risk.allowed, "trade should be rejected when 0.01 lot exceeds cap"
+    assert "max single loss cap rejects 0.01 lot" in (risk.reason or "")
+
+
+def test_risk_engine_max_single_loss_usd_disabled_by_default() -> None:
+    """When max_single_loss_usd=0, no cap is applied (back-compat)."""
+    config = AppConfig()
+    assert config.risk.max_single_loss_usd == 0.0
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["test"],
+        agent_decisions=[],
+    )
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    # If the trade gets allowed, no max-single-loss control should appear.
+    if risk.allowed:
+        assert not any("max single loss cap" in c for c in risk.controls)
+
+
 def test_risk_engine_tp_sanity_cap_prevents_negative_take_profit() -> None:
     """Defense против bogus technical structure metadata producing negative TP.
 

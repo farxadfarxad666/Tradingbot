@@ -660,6 +660,7 @@ def dashboard_ui() -> str:
           <label>Max single lot<input id="max-lot-size" type="number" step="0.01" min="0.01" max="5" value="${text(risk?.max_lot_size ?? 0.02)}"></label>
           <label>Min signal score<input id="min-score" type="number" step="1" min="1" max="100" value="${text(risk?.min_signal_score ?? 90)}"></label>
           <label>Live min score<input id="live-min-score" type="number" step="1" min="1" max="100" value="${text(risk?.live_min_signal_score ?? 70)}"></label>
+          <label>Max single loss $ (0=off)<input id="max-single-loss" type="number" step="50" min="0" max="100000" value="${text(risk?.max_single_loss_usd ?? 0)}"></label>
           <label>Daily loss %<input id="daily-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_daily_loss_pct ?? 8)}"></label>
           <label>Floating loss %<input id="floating-loss" type="number" step="0.5" min="1" max="50" value="${text(risk?.max_floating_loss_pct ?? 8)}"></label>
           <label>ATR SL x<input id="atr-stop-mult" type="number" step="0.1" min="0.1" max="10" value="${text(risk?.atr_stop_multiplier ?? 1.5)}"></label>
@@ -713,6 +714,7 @@ def dashboard_ui() -> str:
         max_lot_size: Number(document.getElementById('max-lot-size').value),
         min_signal_score: Number(document.getElementById('min-score').value),
         live_min_signal_score: Number(document.getElementById('live-min-score').value),
+        max_single_loss_usd: Number(document.getElementById('max-single-loss').value),
         max_daily_loss_pct: Number(document.getElementById('daily-loss').value),
         max_floating_loss_pct: Number(document.getElementById('floating-loss').value),
         atr_stop_multiplier: Number(document.getElementById('atr-stop-mult').value),

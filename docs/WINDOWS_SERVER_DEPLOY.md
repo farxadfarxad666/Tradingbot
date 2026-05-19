@@ -89,7 +89,18 @@ Check runtime:
 ```powershell
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/status"
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/supervisor/status"
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/deals/analytics?current_only=true"
 ```
+
+Risk can be changed from the dashboard or API:
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/risk-modes"
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/risk-balance-policies"
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/risk-balance-policy" -ContentType "application/json" -Body '{"balance":100000,"mode":"normal"}'
+```
+
+Supported balance policy buttons are `$200`, `$1,000`, `$100,000`, and `$200,000`, each with `safe`, `normal`, and `berserk`. Account type is not a gate; runtime risk policy, strict bot ownership, SL/TP checks, and live safety guards are the controls.
 
 ## Auto-start after reboot
 
@@ -132,9 +143,27 @@ cd C:\Trading\xauusd-trading-system
 
 The update script stops the scheduled task if it exists, pulls the latest code, reinstalls Python dependencies, runs core tests, rewrites the same server runtime risk policy, and starts the task again.
 
+If the supervisor is already running and you only need a process restart after a code update:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/supervisor/restart"
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/supervisor/status"
+```
+
 ## Export Server Trading Data For Analysis
 
 The server journal and MT5 history are the source of truth for live trading analysis. Do not commit live SQLite journals, runtime files, logs, or raw CSV exports to git.
+
+Before reading broker performance, sync MT5 history and use current-only analytics:
+
+```powershell
+cd C:\Trading\xauusd-trading-system
+$env:PYTHONPATH="src"
+.\.venv\Scripts\python.exe -m xauusd_system.mt5_deals --symbol GOLD --days 365
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/deals/analytics?current_only=true"
+```
+
+`current_only=true` is broker-authoritative for the latest sync. Old journal rows remain as stale audit history; use `current_only=false` only when intentionally investigating old SQLite rows.
 
 On the server, sync recent MT5 bot deals into the journal and create a snapshot zip:
 

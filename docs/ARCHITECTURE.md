@@ -15,7 +15,11 @@ MarketSnapshot
       -> SignalAggregator
       -> RiskEngine
       -> ExecutionEngine
+  -> TradeJournal
+  -> MT5 broker reconciliation
 ```
+
+Runtime operation is supervised by `xauusd_system.supervisor`, which keeps four services alive: `api`, `data_monitor`, `trader_long`, and `trader_short`.
 
 ## API Layer
 
@@ -25,14 +29,24 @@ FastAPI exposes the trading core over HTTP:
 GET  /health
 GET  /status
 GET  /journal/latest
+GET  /dashboard
+GET  /entry-conditions
+GET  /deals/analytics
+GET  /risk-modes
+GET  /risk-balance-policies
+GET  /supervisor/status
 POST /analyze
 POST /risk-check
 POST /trader/decide
 POST /political-override
 POST /risk-config
+POST /risk-mode
+POST /risk-balance-policy
+POST /mt5/deals/sync
+POST /supervisor/restart
 ```
 
-The API currently runs in mock market mode. It can analyze, score, risk-check, and return mock execution output. It cannot enable live trading through `/risk-config`.
+Direct API analysis can analyze, score, risk-check, and return execution output. Real MT5 orders are sent by the supervised `trader_loop` processes only when live execution is explicitly enabled and all risk gates pass. `/risk-config`, `/risk-mode`, and `/risk-balance-policy` update runtime risk policy; they do not bypass execution safeguards.
 API decisions are recorded in `data/journal/trades.sqlite3` unless `record_journal` is false.
 
 AI agents are disabled by default and can be enabled per `/analyze` request with:
@@ -89,7 +103,7 @@ AgentDecision[]
   -> ExecutionEngine
 ```
 
-Current execution mode is mock/paper. Live MT5 execution should be added only after demo testing and explicit safety controls.
+`TraderBrain` returns a structured decision. The live trader loop then applies runtime guards, order locking, MT5 account/position checks, and position protection rules before sending an order.
 
 ## TradingKnowledgeBase
 
@@ -97,7 +111,7 @@ Current execution mode is mock/paper. Live MT5 execution should be added only af
 
 - Market microstructure: spread and slippage are costs.
 - Evidence-based testing: signals need out-of-sample validation.
-- Algo workflow: research -> backtest -> paper -> demo -> live.
+- Algo workflow: research -> backtest -> paper -> controlled live -> scale only after current broker metrics and walk-forward validation agree.
 - Trading psychology: no revenge trading, no martingale, no grid, obey kill switches.
 
 The source notes are stored in `learning_resources/AGENT_TRAINING_NOTES.md`.
@@ -111,6 +125,12 @@ The risk engine blocks trades when:
 - Spread is above `max_spread_points`.
 - Max open positions is reached.
 - Daily loss limit is reached.
+- Floating loss limit is reached.
+- Total open risk/lot caps are reached.
+- Runtime `live_min_signal_score` is not met.
+- A max single-loss dollar cap rejects or shrinks the lot.
+- Manual/unprotected open positions have no SL/TP.
+- Broker reconciliation reports recent orphan positions or poor live quality.
 
 It also calculates:
 
@@ -119,16 +139,19 @@ It also calculates:
 - Take profit.
 - Cash risk amount.
 
-## MT5 Integration Point
+## MT5 Integration
 
 `xauusd_system.mt5_connector.MT5Connector` is the boundary for real MT5 access.
 
-Current safe default:
+Current boundaries:
 
 - `RiskConfig.live_trading_enabled = False`
 - `ExecutionEngine.execute_mock(...)`
+- `trader_loop` owns real order sending when live execution is enabled.
+- `position_manager` protects or closes existing MT5 positions.
+- `mt5_deals.py` syncs broker history into `TradeJournal`.
 
-Later real demo execution should call:
+Real order path:
 
 ```python
 connector = MT5Connector(config.symbol.symbol_candidates)
@@ -136,7 +159,18 @@ connector.connect()
 connector.send_order(request)
 ```
 
-Only do this on an XM MT5 demo account first.
+Account type is not a gate. Risk policy, strict bot ownership (`magic=260427` plus `xauusd` comment marker), SL/TP checks, order lock, and broker reconciliation are the safeguards.
+
+## Broker Metrics
+
+`deal_events` keeps all imported history for audit. The current broker-history view is based on the latest MT5 sync marker:
+
+```text
+POST /mt5/deals/sync?symbol=GOLD&days=365&bot_only=true
+GET  /deals/analytics?current_only=true
+```
+
+`current_only=true` is the default for dashboard/API analytics. Rows not seen in the latest MT5 sync are stale audit rows and must not be mixed into live edge metrics.
 
 ## DataCollector
 
@@ -148,11 +182,10 @@ python -m xauusd_system.data.collect mt5-prices --timeframe M15 --from-date 2021
 
 The CSV becomes the input for technical features, research, labeling, training profile generation, and backtesting.
 
-## Next Additions
+## Current Priority Additions
 
-1. Real XM MT5 market snapshot builder.
-2. Economic calendar provider.
-3. Manual political risk override file.
-4. SQLite decision log.
-5. Demo-only live execution adapter.
-6. Backtest harness.
+1. Decision provenance: persist config/risk mode/git SHA/process metadata for every accepted decision.
+2. Execution linkage: explain and reduce MT5 orphan positions versus journal accepted decisions.
+3. Live/backtest signal contract: make backtest use the same `TradingEngine.evaluate_once()` path as live.
+4. Cost-realistic backtest: variable spread, commission, swap, and slippage.
+5. Rolling walk-forward and stress tests before any scaling.
