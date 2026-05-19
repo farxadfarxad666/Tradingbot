@@ -1,5 +1,20 @@
 # Codex Migration Handoff — что осталось сделать
 
+## 2026-05-19 Codex documentation update
+
+This handoff is partially historical. Current code/docs now include:
+
+- Runtime risk modes: `safe`, `normal`, `berserk`.
+- Balance risk policies for `$200`, `$1,000`, `$100,000`, `$200,000`.
+- Runtime trade-count caps default to `0` meaning disabled.
+- Demo/real split is removed from risk policy; `require_demo_account=false`.
+- MT5 broker metrics are current-sync based: use `/mt5/deals/sync` then `/deals/analytics?current_only=true`.
+- Stale SQLite deal rows are kept for audit and excluded from current broker metrics.
+- Dashboard exposes `/entry-conditions`, risk controls, balance policy buttons, and supervisor restart.
+- Full test suite after current-only MT5 analytics landed: `201 passed`.
+
+Do not treat old all-journal PnL as live edge. Current MT5-visible broker history is the authoritative performance source.
+
 **Created:** 2026-05-14 by Claude after session marathon.
 **Audience:** Codex (или будущий Claude returning к проекту).
 **Status:** Все critical safety patches landed (185 tests green). Ниже — то что осталось.

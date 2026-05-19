@@ -207,6 +207,35 @@ class RiskEngine:
             lot_size = available_lot
         if lot_size <= 0:
             return RiskDecision(False, TradeAction.NO_TRADE, "lot size rounded to zero")
+
+        # Hard $ cap on theoretical single-position loss. Percentage-based
+        # risk does not bound dollar damage on large accounts: a 3% slot
+        # risk on $200k admits a $6k single-trade loss, which materialized
+        # on 2026-05-18 as a -$2952 stopout. If max_single_loss_usd > 0
+        # and the planned (lot * stop_distance * contract_size) exceeds it,
+        # shrink lot to fit. If even the 0.01 floor breaches it, reject.
+        max_single_loss = float(getattr(self.risk_config, "max_single_loss_usd", 0.0) or 0.0)
+        if max_single_loss > 0:
+            planned_loss = lot_size * stop_distance * self.symbol_config.contract_size
+            if planned_loss > max_single_loss:
+                shrunk_lots = max_single_loss / (stop_distance * self.symbol_config.contract_size)
+                shrunk_lots = max(0.0, round(shrunk_lots - 0.005, 2))  # round down to 0.01 increment
+                if shrunk_lots < 0.01:
+                    return RiskDecision(
+                        False,
+                        TradeAction.NO_TRADE,
+                        (
+                            f"max single loss cap rejects 0.01 lot: stop={stop_distance:.2f} "
+                            f"would lose {0.01 * stop_distance * self.symbol_config.contract_size:.2f} "
+                            f"> cap {max_single_loss:.2f}"
+                        ),
+                        controls=controls,
+                    )
+                controls.append(
+                    f"max single loss cap: lot {lot_size:.2f} -> {shrunk_lots:.2f} "
+                    f"(planned loss {planned_loss:.2f} > cap {max_single_loss:.2f})"
+                )
+                lot_size = shrunk_lots
         actual_risk_amount = lot_size * stop_distance * self.symbol_config.contract_size
 
         if signal.action == TradeAction.BUY:

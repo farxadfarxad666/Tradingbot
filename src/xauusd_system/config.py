@@ -62,6 +62,15 @@ class RiskConfig:
     # Edited via the dashboard at runtime; trader_loop reads the live value
     # on every iteration through load_runtime_app_config.
     live_min_signal_score: float = 70.0
+    # Hard $ cap on theoretical single-position loss (lot * stop_distance *
+    # contract_size). 0 = disabled. Percentage-based caps scale with equity
+    # but do not bound absolute dollars; on a $200k account 3% slot risk
+    # admits up to $6k single-trade loss. 2026-05-18 produced a -$2952
+    # single position because of this. Setting e.g. 1500 caps the worst
+    # case per position; if the calculated lot would breach the cap, the
+    # engine shrinks lot to fit. If even 0.01 lot exceeds the cap (very
+    # wide stop), the trade is rejected.
+    max_single_loss_usd: float = 0.0
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -95,6 +104,7 @@ class RiskConfig:
             session_blocked_sell_hours_utc=self.session_blocked_sell_hours_utc,
             session_blocked_buy_hours_utc=self.session_blocked_buy_hours_utc,
             live_min_signal_score=self.live_min_signal_score,
+            max_single_loss_usd=self.max_single_loss_usd,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

@@ -20,9 +20,11 @@ $riskConfig = [ordered]@{
         max_daily_loss_pct = 8.0
         max_floating_loss_pct = 8.0
         max_open_positions = 5
-        max_trades_per_day = 5
-        max_trades_per_month = 60
+        max_trades_per_day = 0
+        max_trades_per_month = 0
         min_signal_score = 90.0
+        live_min_signal_score = 70.0
+        max_single_loss_usd = 0.0
         atr_stop_multiplier = 1.5
         take_profit_r_multiple = 1.8
         micro_balance_mode = $false
@@ -38,10 +40,10 @@ $riskConfig = [ordered]@{
         session_blocked_sell_hours_utc = @(18, 21)
         session_blocked_buy_hours_utc = @()
     }
-    risk_mode = "aggressive"
+    risk_mode = "berserk"
 }
 
 $riskConfig | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $runtimeRiskPath -Encoding UTF8
 
 Write-Host "Runtime risk policy written to $runtimeRiskPath"
-Write-Host "risk_mode=aggressive require_demo_account=False sell_session_gate=18,21"
+Write-Host "risk_mode=berserk require_demo_account=False max_trades=off sell_session_gate=18,21"
