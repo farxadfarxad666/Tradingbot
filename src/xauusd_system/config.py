@@ -95,6 +95,13 @@ class RiskConfig:
     # other direction agents disagree. audit P0: SELL bias dominates
     # — this is the architectural fix.
     min_direction_agreement: int = 0
+    # Asymmetric TechnicalAgent thresholds. Gold has a structural overnight
+    # gap-up bias (documented in pattern_detector.py); identical thresholds
+    # for BUY (>=45) and SELL (<=-45) over-emit SELL signals that get caught
+    # by gap traps. Stricter SELL threshold compensates for the asymmetric
+    # probability. Set both to the same magnitude to restore legacy behavior.
+    technical_buy_threshold: float = 45.0
+    technical_sell_threshold: float = -55.0
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -132,6 +139,9 @@ class RiskConfig:
             max_losing_positions_per_day=self.max_losing_positions_per_day,
             require_profit_lab_promotion=self.require_profit_lab_promotion,
             profit_lab_max_age_hours=self.profit_lab_max_age_hours,
+            min_direction_agreement=self.min_direction_agreement,
+            technical_buy_threshold=self.technical_buy_threshold,
+            technical_sell_threshold=self.technical_sell_threshold,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

@@ -675,6 +675,8 @@ def dashboard_ui() -> str:
           <label>Require Profit Lab promo<input id="require-profit-lab" type="checkbox" ${risk?.require_profit_lab_promotion ? 'checked' : ''}></label>
           <label>Profit Lab max age (h)<input id="profit-lab-max-age" type="number" step="1" min="0" max="8760" value="${text(risk?.profit_lab_max_age_hours ?? 168)}"></label>
           <label>Min direction agreement (0=off)<input id="min-direction-agreement" type="number" step="1" min="0" max="4" value="${text(risk?.min_direction_agreement ?? 0)}"></label>
+          <label>Technical BUY threshold<input id="tech-buy-threshold" type="number" step="1" min="10" max="100" value="${text(risk?.technical_buy_threshold ?? 45)}"></label>
+          <label>Technical SELL threshold<input id="tech-sell-threshold" type="number" step="1" min="-100" max="-10" value="${text(risk?.technical_sell_threshold ?? -55)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -733,6 +735,8 @@ def dashboard_ui() -> str:
         require_profit_lab_promotion: document.getElementById('require-profit-lab').checked,
         profit_lab_max_age_hours: Number(document.getElementById('profit-lab-max-age').value),
         min_direction_agreement: Number(document.getElementById('min-direction-agreement').value),
+        technical_buy_threshold: Number(document.getElementById('tech-buy-threshold').value),
+        technical_sell_threshold: Number(document.getElementById('tech-sell-threshold').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';

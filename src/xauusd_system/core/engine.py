@@ -95,6 +95,7 @@ class TradingEngine:
         ai_macro_political_context: str = "",
         trading_horizon: TradingHorizon = TradingHorizon.LONG,
     ) -> EngineResult:
+        self._sync_agent_runtime_config()
         decisions = [agent.analyze(snapshot) for agent in self.base_agents]
         ai_settings = {
             "technical": (
@@ -134,3 +135,19 @@ class TradingEngine:
             knowledge=result.knowledge,
             horizon=result.horizon,
         )
+
+    def _sync_agent_runtime_config(self) -> None:
+        """Push runtime RiskConfig knobs into stateful base_agents.
+
+        base_agents are constructed once but trader_loop reloads risk_config
+        on every iteration. Without this sync, dashboard edits to TechnicalAgent
+        thresholds (and any future agent knobs) require a process restart.
+        """
+        for agent in self.base_agents:
+            if isinstance(agent, TechnicalAgent):
+                agent.buy_threshold = float(
+                    getattr(self.config.risk, "technical_buy_threshold", agent.buy_threshold)
+                )
+                agent.sell_threshold = float(
+                    getattr(self.config.risk, "technical_sell_threshold", agent.sell_threshold)
+                )
