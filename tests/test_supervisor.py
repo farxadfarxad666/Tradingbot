@@ -129,6 +129,83 @@ def test_supervisor_restarts_dead_service(monkeypatch) -> None:
     supervisor.stop_all()
 
 
+def test_supervisor_heartbeat_watchdog_restarts_stale_data_monitor(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    tmp_path = _workspace_tmp("heartbeat")
+    CREATED.clear()
+    monkeypatch.setattr("xauusd_system.supervisor.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("xauusd_system.supervisor.time.sleep", lambda seconds: None)
+
+    status_path = tmp_path / "data_monitor_status.json"
+
+    supervisor = ProcessSupervisor(
+        SupervisorConfig(
+            status_path=str(tmp_path / "supervisor_status.json"),
+            log_dir=str(tmp_path / "logs"),
+            data_monitor_status_path=str(status_path),
+            data_monitor_stale_seconds=120,
+            heartbeat_grace_seconds=0,
+        )
+    )
+    supervisor.start_all()
+    data_monitor_service = next(s for s in supervisor.services if s.spec.name == "data_monitor")
+    first_proc = data_monitor_service.process
+    assert first_proc is not None
+
+    stale_time = datetime.now(timezone.utc) - timedelta(seconds=600)
+    status_path.write_text(
+        json.dumps({"updated_at": stale_time.isoformat(), "jobs": {}}),
+        encoding="utf-8",
+    )
+
+    supervisor.check_once()
+
+    assert first_proc.terminated is True, "stale process should have been terminated"
+    assert data_monitor_service.process is not first_proc, "watchdog should replace the process"
+    assert data_monitor_service.process is not None, "watchdog must restart, not leave dead"
+    assert data_monitor_service.restarts == 2, "restart counter should advance"
+
+    supervisor.stop_all()
+
+
+def test_supervisor_heartbeat_skips_during_grace_period(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    tmp_path = _workspace_tmp("heartbeat-grace")
+    CREATED.clear()
+    monkeypatch.setattr("xauusd_system.supervisor.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("xauusd_system.supervisor.time.sleep", lambda seconds: None)
+
+    status_path = tmp_path / "data_monitor_status.json"
+
+    supervisor = ProcessSupervisor(
+        SupervisorConfig(
+            status_path=str(tmp_path / "supervisor_status.json"),
+            log_dir=str(tmp_path / "logs"),
+            data_monitor_status_path=str(status_path),
+            data_monitor_stale_seconds=60,
+            heartbeat_grace_seconds=600,
+        )
+    )
+    supervisor.start_all()
+    data_monitor_service = next(s for s in supervisor.services if s.spec.name == "data_monitor")
+    first_proc = data_monitor_service.process
+
+    stale_time = datetime.now(timezone.utc) - timedelta(seconds=600)
+    status_path.write_text(
+        json.dumps({"updated_at": stale_time.isoformat()}),
+        encoding="utf-8",
+    )
+
+    supervisor.check_once()
+
+    assert data_monitor_service.process is first_proc, "grace period should suppress the watchdog"
+    assert first_proc.terminated is False
+
+    supervisor.stop_all()
+
+
 def test_supervisor_lock_blocks_second_live_owner(monkeypatch) -> None:
     tmp_path = _workspace_tmp("lock-blocks")
     lock_path = tmp_path / "supervisor.lock"
