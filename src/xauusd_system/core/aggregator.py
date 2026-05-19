@@ -185,13 +185,27 @@ class SignalAggregator:
             confidence += agreement - conflict
             math["agreement_bonus_total"] += round(agreement, 2)
             math["conflict_penalty_total"] += round(conflict, 2)
-            # LONG fundamental penalty — apply ONLY when fundamental actively disagrees with technical.
-            # Silence (confidence < 25) and missing fundamental are NOT treated as conflict;
-            # otherwise quiet markets kill every valid LONG signal (root cause of SELL bias 70/6).
-            if fundamental and fundamental.bias != Bias.NEUTRAL and fundamental.bias != technical.bias:
-                confidence -= 12.0
-                components.append("long_penalty_active_fundamental_conflict")
-                math["long_fundamental_penalty"] = -12.0
+            # LONG fundamental penalty — confidence-scaled (Claude audit P1 #4).
+            # Old behavior: flat -12 whenever fundamental.bias disagreed, even at
+            # low fundamental confidence. That killed valid LONG signals when a
+            # weak macro factor whispered the wrong way. New: penalty only when
+            # fundamental confidence is meaningful (>=50) AND directionally opposed,
+            # and the magnitude is scaled to that confidence (× 0.20 per point of
+            # confidence, capped at -20). Maintains protection against strong macro
+            # conflict without nuking LONG signals on macro silence.
+            if (
+                fundamental
+                and fundamental.bias != Bias.NEUTRAL
+                and fundamental.bias != technical.bias
+                and int(getattr(fundamental, "confidence", 0) or 0) >= 50
+            ):
+                fund_conf = float(fundamental.confidence)
+                penalty = min(fund_conf * 0.20, 20.0)
+                confidence -= penalty
+                components.append(
+                    f"long_penalty_fundamental_conflict_conf={fund_conf:.0f}_pen={penalty:.1f}"
+                )
+                math["long_fundamental_penalty"] = round(-penalty, 2)
         elif technical and technical.bias == Bias.NEUTRAL and gold_regime and gold_regime.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(gold_regime.bias)
             confidence = float(gold_regime.confidence)
