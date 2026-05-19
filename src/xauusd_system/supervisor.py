@@ -64,6 +64,9 @@ class SupervisorConfig:
     basket_lock_at_r: float = 0.50
     basket_lock_profit_r: float = 0.05
     dry_run: bool = False
+    data_monitor_status_path: str = "data/runtime/data_monitor_status.json"
+    data_monitor_stale_seconds: int = 180
+    heartbeat_grace_seconds: int = 90
 
 
 class ProcessSupervisor:
@@ -258,6 +261,7 @@ class ProcessSupervisor:
         self.write_status()
 
     def check_once(self) -> None:
+        self._check_heartbeats()
         for service in self.services:
             if service.running:
                 continue
@@ -268,6 +272,82 @@ class ProcessSupervisor:
                 time.sleep(service.spec.restart_delay_seconds)
             self.start_service(service)
         self.write_status()
+
+    def _check_heartbeats(self) -> None:
+        """Kill services whose heartbeat file has gone stale.
+
+        Crash-loop protection is handled by `check_once` via `process.poll()`,
+        but a hung-but-alive process (MT5 deadlock, network wait) leaves the
+        OS-level state happy while jobs stop running. Heartbeat files surface
+        that drift, and we restart the offender so the live safety guard
+        does not block valid signals for hours.
+        """
+        self._heartbeat_check(
+            service_name="data_monitor",
+            status_path=Path(self.config.data_monitor_status_path),
+            stale_seconds=self.config.data_monitor_stale_seconds,
+        )
+
+    def _heartbeat_check(
+        self,
+        *,
+        service_name: str,
+        status_path: Path,
+        stale_seconds: int,
+    ) -> None:
+        if stale_seconds <= 0:
+            return
+        service = next((s for s in self.services if s.spec.name == service_name), None)
+        if service is None or not service.running:
+            return
+        if service.started_at:
+            try:
+                started = datetime.fromisoformat(service.started_at)
+            except ValueError:
+                started = None
+            if started is not None:
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - started).total_seconds() < self.config.heartbeat_grace_seconds:
+                    return
+        try:
+            payload = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        updated_at = payload.get("updated_at") if isinstance(payload, dict) else None
+        if not isinstance(updated_at, str):
+            return
+        try:
+            ts = datetime.fromisoformat(updated_at)
+        except ValueError:
+            return
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        if age < stale_seconds:
+            return
+        pid = service.process.pid if service.process is not None else None
+        print(
+            f"supervisor=heartbeat_stale service={service_name} age={age:.0f}s "
+            f"threshold={stale_seconds}s pid={pid} — killing",
+            flush=True,
+        )
+        self._kill_service(service)
+
+    def _kill_service(self, service: ServiceRuntime) -> None:
+        process = service.process
+        if process is None:
+            return
+        _terminate_process(process)
+        deadline = time.time() + 5
+        while process.poll() is None and time.time() < deadline:
+            time.sleep(0.2)
+        if process.poll() is None:
+            process.kill()
+        service.last_exit_code = process.poll()
+        service.last_error = "killed by heartbeat watchdog"
+        self._close_log(service)
+        service.process = None
 
     def start_service(self, service: ServiceRuntime) -> None:
         if service.running:
@@ -378,6 +458,23 @@ def main() -> None:
     parser.add_argument("--basket-lock-profit-r", type=float, default=0.05)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument(
+        "--data-monitor-status-path",
+        default="data/runtime/data_monitor_status.json",
+        help="Heartbeat file for the data_monitor watchdog.",
+    )
+    parser.add_argument(
+        "--data-monitor-stale-seconds",
+        type=int,
+        default=180,
+        help="Restart data_monitor if its heartbeat is older than this. 0 disables the watchdog.",
+    )
+    parser.add_argument(
+        "--heartbeat-grace-seconds",
+        type=int,
+        default=90,
+        help="Give a freshly started service this many seconds before the heartbeat watchdog can act.",
+    )
     args = parser.parse_args()
 
     supervisor = ProcessSupervisor(
@@ -407,6 +504,9 @@ def main() -> None:
             basket_lock_at_r=args.basket_lock_at_r,
             basket_lock_profit_r=args.basket_lock_profit_r,
             dry_run=args.dry_run,
+            data_monitor_status_path=args.data_monitor_status_path,
+            data_monitor_stale_seconds=args.data_monitor_stale_seconds,
+            heartbeat_grace_seconds=args.heartbeat_grace_seconds,
         )
     )
     if args.once:
