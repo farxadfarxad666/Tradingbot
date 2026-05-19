@@ -85,6 +85,39 @@ class RiskEngine:
         if abs(signal.score) < self.risk_config.min_signal_score:
             return RiskDecision(False, TradeAction.NO_TRADE, "signal score below threshold")
 
+        # Direction ensemble override: SPOF protection (Codex audit P0 + Claude
+        # audit #1). Final action must be echoed by at least N direction-emitting
+        # agents (technical, gold_regime, structure_fibonacci, ai_technical). If
+        # technical alone pushes the weighted score above min while the other
+        # direction-agents stay NEUTRAL or disagree, that is a single-agent vote
+        # masquerading as edge — reject.
+        min_agreement = int(getattr(self.risk_config, "min_direction_agreement", 0) or 0)
+        if min_agreement > 0 and signal.action in (TradeAction.BUY, TradeAction.SELL):
+            direction_emitters = {"technical", "gold_regime", "structure_fibonacci", "ai_technical"}
+            agree = 0
+            disagree = 0
+            for d in signal.agent_decisions or []:
+                if d.agent not in direction_emitters:
+                    continue
+                if d.agent == "ai_technical":
+                    provider = (d.metadata or {}).get("provider")
+                    if provider != "openai":
+                        continue
+                bias_action = TradeAction.BUY if d.bias.value == "BUY" else TradeAction.SELL if d.bias.value == "SELL" else None
+                if bias_action == signal.action and d.confidence > 0:
+                    agree += 1
+                elif bias_action is not None and bias_action != signal.action and d.confidence >= 50:
+                    disagree += 1
+            if agree < min_agreement:
+                return RiskDecision(
+                    False,
+                    TradeAction.NO_TRADE,
+                    (
+                        f"direction ensemble veto: {agree}/{min_agreement} direction-agents agree with "
+                        f"{signal.action.value} (disagreeing={disagree})"
+                    ),
+                )
+
         if account.open_positions >= self.risk_config.max_open_positions:
             return RiskDecision(False, TradeAction.NO_TRADE, "max open positions reached")
 

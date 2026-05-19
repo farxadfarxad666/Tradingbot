@@ -498,6 +498,103 @@ def test_risk_engine_max_single_loss_usd_rejects_when_floor_lot_exceeds_cap() ->
     assert "max single loss cap rejects 0.01 lot" in (risk.reason or "")
 
 
+def test_risk_engine_direction_ensemble_blocks_when_only_technical_agrees() -> None:
+    """SPOF protection: technical alone shouldn't drive a trade.
+
+    Signal action is SELL with score -95. Only `technical` agent emits SELL.
+    gold_regime, structure_fibonacci, ai_technical all NEUTRAL or disagree.
+    With min_direction_agreement=2, this must be rejected.
+    """
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, min_direction_agreement=2))
+    snapshot = MockMarketData().snapshot()
+    valid_until = snapshot.tick.time + timedelta(minutes=15)
+    decisions = [
+        AgentDecision(agent="technical", symbol=snapshot.symbol, bias=Bias.SELL, confidence=85,
+                      risk_level=RiskLevel.LOW, reason="bearish technical", valid_until=valid_until),
+        AgentDecision(agent="gold_regime", symbol=snapshot.symbol, bias=Bias.NEUTRAL, confidence=0,
+                      risk_level=RiskLevel.LOW, reason="mixed", valid_until=valid_until),
+        AgentDecision(agent="structure_fibonacci", symbol=snapshot.symbol, bias=Bias.NEUTRAL, confidence=0,
+                      risk_level=RiskLevel.LOW, reason="no level", valid_until=valid_until),
+        AgentDecision(agent="ai_technical", symbol=snapshot.symbol, bias=Bias.NEUTRAL, confidence=20,
+                      risk_level=RiskLevel.LOW, reason="weak", valid_until=valid_until,
+                      metadata={"provider": "openai"}),
+    ]
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["technical solo"],
+        agent_decisions=decisions,
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    assert not risk.allowed
+    assert "direction ensemble veto" in (risk.reason or "")
+    assert "1/2" in (risk.reason or "")
+
+
+def test_risk_engine_direction_ensemble_allows_when_quorum_agrees() -> None:
+    """Two direction-emitters agreeing = trade allowed by ensemble gate."""
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, min_direction_agreement=2))
+    snapshot = MockMarketData().snapshot()
+    valid_until = snapshot.tick.time + timedelta(minutes=15)
+    decisions = [
+        AgentDecision(agent="technical", symbol=snapshot.symbol, bias=Bias.SELL, confidence=85,
+                      risk_level=RiskLevel.LOW, reason="bearish tech", valid_until=valid_until),
+        AgentDecision(agent="gold_regime", symbol=snapshot.symbol, bias=Bias.SELL, confidence=70,
+                      risk_level=RiskLevel.LOW, reason="bear regime", valid_until=valid_until),
+        AgentDecision(agent="structure_fibonacci", symbol=snapshot.symbol, bias=Bias.NEUTRAL, confidence=0,
+                      risk_level=RiskLevel.LOW, reason="no level", valid_until=valid_until),
+    ]
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-92.0,
+        confidence=92,
+        risk_level=RiskLevel.LOW,
+        reasons=["confluence"],
+        agent_decisions=decisions,
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    # Direction ensemble gate must NOT reject; downstream gates may or may not allow.
+    assert "direction ensemble veto" not in (risk.reason or "")
+
+
+def test_risk_engine_direction_ensemble_disabled_by_default() -> None:
+    """min_direction_agreement=0 must not gate anything (back-compat)."""
+    config = AppConfig()
+    assert config.risk.min_direction_agreement == 0
+    snapshot = MockMarketData().snapshot()
+    valid_until = snapshot.tick.time + timedelta(minutes=15)
+    decisions = [
+        AgentDecision(agent="technical", symbol=snapshot.symbol, bias=Bias.SELL, confidence=85,
+                      risk_level=RiskLevel.LOW, reason="solo", valid_until=valid_until),
+    ]
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.SELL,
+        score=-95.0,
+        confidence=95,
+        risk_level=RiskLevel.LOW,
+        reasons=["solo"],
+        agent_decisions=decisions,
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+
+    assert "direction ensemble veto" not in (risk.reason or "")
+
+
 def test_risk_engine_blocks_when_daily_losing_positions_limit_reached() -> None:
     """Circuit breaker: once N losing positions close today, reject new trades."""
     config = AppConfig()
