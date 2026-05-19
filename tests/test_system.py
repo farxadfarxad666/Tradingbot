@@ -44,6 +44,9 @@ def test_engine_runs_one_mock_cycle() -> None:
     assert any(item.agent == "model_ranked_indicator" for item in result.signal.agent_decisions)
     assert any(item.agent == "structure_fibonacci" for item in result.signal.agent_decisions)
     assert any(item.agent == "rectangle_breakout" for item in result.signal.agent_decisions)
+    # Advisory agents wired in: previously tested but disconnected from live engine.
+    assert any(item.agent == "correlation_veto" for item in result.signal.agent_decisions)
+    assert any(item.agent == "volatility_regime" for item in result.signal.agent_decisions)
     assert result.horizon.horizon == TradingHorizon.LONG
     assert result.risk.reason
     assert result.knowledge.notes

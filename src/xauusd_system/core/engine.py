@@ -6,6 +6,7 @@ from xauusd_system.agents import (
     AIFundamentalAgent,
     AIMacroPoliticalAgent,
     AITechnicalAgent,
+    CorrelationVetoAgent,
     FundamentalAgent,
     GoldRegimeAgent,
     ModelRankedIndicatorAgent,
@@ -13,6 +14,7 @@ from xauusd_system.agents import (
     RectangleBreakoutAgent,
     StructureFibonacciAgent,
     TechnicalAgent,
+    VolatilityRegimeAgent,
 )
 from xauusd_system.ai.provider import build_llm_provider
 from xauusd_system.config import AppConfig
@@ -54,6 +56,10 @@ class TradingEngine:
             RectangleBreakoutAgent(),
             FundamentalAgent(),
             PoliticalAgent(),
+            # Advisory agents — bring DXY correlation + volatility regime
+            # into the live aggregator (previously tested but unwired).
+            CorrelationVetoAgent(),
+            VolatilityRegimeAgent(),
         ]
         provider = build_llm_provider(use_openai=True)
         self.ai_agents = {

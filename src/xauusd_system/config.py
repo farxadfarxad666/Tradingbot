@@ -134,6 +134,9 @@ class AgentWeights:
     ai_technical: float = 15.0
     ai_fundamental: float = 15.0
     ai_macro_political: float = 20.0
+    # Advisory agents — small weights, mostly feed conflict_penalty in aggregator.
+    correlation_veto: float = 10.0
+    volatility_regime: float = 0.0  # observation-only; surfaces regime in math_breakdown
 
 
 @dataclass(frozen=True)
