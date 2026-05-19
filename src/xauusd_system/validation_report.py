@@ -9,7 +9,7 @@ from xauusd_system.journal import TradeJournal
 
 def build_live_vs_backtest_report(journal: TradeJournal, *, limit: int = 2_000) -> dict[str, Any]:
     analytics = journal.journal_analytics(limit=limit)
-    deals = journal.deal_analytics(limit=500)
+    deals = journal.deal_analytics(limit=500, current_only=True)
     backtest = _read_json(Path("artifacts/backtest_report_approved_long_short.json"))
     walk_forward = _read_json(Path("artifacts/walk_forward_approved_long_short.json"))
     forward_2026 = walk_forward.get("forward_2026", {}) if isinstance(walk_forward, dict) else {}

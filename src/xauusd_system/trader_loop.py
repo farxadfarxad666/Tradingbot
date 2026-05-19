@@ -327,7 +327,7 @@ class AutonomousTraderLoop:
         return None
 
     def _live_quality_guard(self) -> ExecutionResult | None:
-        quality = self.journal.broker_reconciliation()
+        quality = self.journal.broker_reconciliation(current_only=True)
         if not isinstance(quality, dict):
             return None
         orphan_entries = int(quality.get("orphan_entry_count") or 0)

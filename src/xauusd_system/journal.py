@@ -194,13 +194,16 @@ class TradeJournal:
         magic: int | None = None,
         comment: str | None = None,
         raw_json: str | None = None,
+        last_seen_sync_at: str | None = None,
     ) -> int:
+        synced_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 INSERT OR REPLACE INTO deal_events (
                     ticket,
                     synced_at,
+                    last_seen_sync_at,
                     source,
                     order_id,
                     position_id,
@@ -216,11 +219,12 @@ class TradeJournal:
                     magic,
                     comment,
                     raw_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ticket,
-                    datetime.now(timezone.utc).isoformat(),
+                    synced_at,
+                    last_seen_sync_at,
                     source,
                     order_id,
                     position_id,
@@ -533,8 +537,8 @@ class TradeJournal:
             "agent_scorecard": _agent_scorecard(outcomes),
             "recent_blocked": blocked[:100],
             "recent_accepted": accepted[:100],
-            "deal_analytics": self.deal_analytics(limit=100),
-            "broker_reconciliation": self.broker_reconciliation(),
+            "deal_analytics": self.deal_analytics(limit=100, current_only=True),
+            "broker_reconciliation": self.broker_reconciliation(current_only=True),
         }
 
     def signal_quality_report(self, limit: int = 2000) -> dict[str, object]:
@@ -560,12 +564,12 @@ class TradeJournal:
             "agent_scorecard": analytics["agent_scorecard"][:10],
         }
 
-    def deal_analytics(self, limit: int = 100, *, bot_only: bool = True) -> dict[str, object]:
+    def deal_analytics(self, limit: int = 100, *, bot_only: bool = True, current_only: bool = False) -> dict[str, object]:
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             all_rows = connection.execute(
                 """
-                SELECT id, ticket, synced_at, source, order_id, position_id, deal_time,
+                SELECT id, ticket, synced_at, last_seen_sync_at, source, order_id, position_id, deal_time,
                        symbol, action, entry, volume, price, profit, commission,
                        swap, magic, comment
                 FROM deal_events
@@ -573,16 +577,27 @@ class TradeJournal:
                 """
             ).fetchall()
         all_items = [dict(row) for row in all_rows]
+        latest_sync_seen_at = _latest_deal_sync_marker(all_items)
+        current_items = _filter_current_deal_sync(all_items, latest_sync_seen_at) if current_only else all_items
         if bot_only:
-            bot_position_ids = _bot_position_ids(all_items)
-            filtered = [item for item in all_items if _is_bot_deal_row(item, bot_position_ids)]
+            all_bot_position_ids = _bot_position_ids(all_items)
+            all_filtered = [item for item in all_items if _is_bot_deal_row(item, all_bot_position_ids)]
+            bot_position_ids = _bot_position_ids(current_items)
+            filtered = [item for item in current_items if _is_bot_deal_row(item, bot_position_ids)]
         else:
-            filtered = all_items
+            all_filtered = all_items
+            filtered = current_items
+        current_tickets = {str(item.get("ticket")) for item in filtered if item.get("ticket") is not None}
+        stale_filtered = [
+            item
+            for item in all_filtered
+            if latest_sync_seen_at
+            and item.get("last_seen_sync_at") != latest_sync_seen_at
+            and str(item.get("ticket")) not in current_tickets
+        ]
         items = filtered[: max(1, limit)]
         realized = [
-            float(item["profit"] or 0.0)
-            + float(item["commission"] or 0.0)
-            + float(item["swap"] or 0.0)
+            _deal_cashflow(item)
             for item in filtered
         ]
         wins = [value for value in realized if value > 0]
@@ -590,9 +605,13 @@ class TradeJournal:
         return {
             "limit": max(1, limit),
             "bot_only": bot_only,
+            "current_only": current_only,
+            "latest_sync_seen_at": latest_sync_seen_at,
             "total": len(filtered),
             "all_deal_events": len(all_items),
             "skipped_manual": len(all_items) - len(filtered) if bot_only else 0,
+            "stale_deal_events": len(stale_filtered),
+            "stale_net_pnl": round(sum(_deal_cashflow(item) for item in stale_filtered), 2) if stale_filtered else 0.0,
             "returned": len(items),
             "net_pnl": round(sum(realized), 2) if realized else 0.0,
             "wins": len(wins),
@@ -603,12 +622,12 @@ class TradeJournal:
             "items": items,
         }
 
-    def broker_reconciliation(self) -> dict[str, object]:
+    def broker_reconciliation(self, *, current_only: bool = False) -> dict[str, object]:
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             deal_rows = connection.execute(
                 """
-                SELECT id, ticket, synced_at, source, order_id, position_id, deal_time,
+                SELECT id, ticket, synced_at, last_seen_sync_at, source, order_id, position_id, deal_time,
                        symbol, action, entry, volume, price, profit, commission,
                        swap, magic, comment
                 FROM deal_events
@@ -625,7 +644,9 @@ class TradeJournal:
                 """
             ).fetchall()
 
-        deals = [dict(row) for row in deal_rows]
+        all_deals = [dict(row) for row in deal_rows]
+        latest_sync_seen_at = _latest_deal_sync_marker(all_deals)
+        deals = _filter_current_deal_sync(all_deals, latest_sync_seen_at) if current_only else all_deals
         accepted = [dict(row) for row in accepted_rows]
         accepted_order_ids = {str(row["execution_order_id"]) for row in accepted if row.get("execution_order_id")}
         bot_entries = [
@@ -670,6 +691,11 @@ class TradeJournal:
         wins = [row for row in closed_positions if float(row["pnl"]) > 0.0]
         losses = [row for row in closed_positions if float(row["pnl"]) < 0.0]
         return {
+            "current_only": current_only,
+            "latest_sync_seen_at": latest_sync_seen_at,
+            "all_deal_events": len(all_deals),
+            "current_deal_events": len(deals),
+            "stale_deal_events": len(all_deals) - len(deals) if current_only and latest_sync_seen_at else 0,
             "accepted_decisions": len(accepted),
             "strict_bot_entries": len(bot_entries),
             "strict_bot_positions": len(positions),
@@ -1037,8 +1063,10 @@ class TradeJournal:
                 )
                 """
             )
+            _ensure_columns(connection, "deal_events", {"last_seen_sync_at": "TEXT"})
             connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_time ON deal_events(deal_time)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_symbol ON deal_events(symbol)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_last_seen ON deal_events(last_seen_sync_at)")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS outcomes (
@@ -1108,6 +1136,20 @@ def _deal_cashflow(row: dict[str, object]) -> float:
         + float(row.get("commission") or 0.0)
         + float(row.get("swap") or 0.0)
     )
+
+
+def _latest_deal_sync_marker(rows: list[dict[str, object]]) -> str | None:
+    markers = [str(row.get("last_seen_sync_at")) for row in rows if row.get("last_seen_sync_at")]
+    return max(markers) if markers else None
+
+
+def _filter_current_deal_sync(
+    rows: list[dict[str, object]],
+    latest_sync_seen_at: str | None,
+) -> list[dict[str, object]]:
+    if not latest_sync_seen_at:
+        return rows
+    return [row for row in rows if row.get("last_seen_sync_at") == latest_sync_seen_at]
 
 
 def _payload_dict(value: object) -> dict[str, Any]:
