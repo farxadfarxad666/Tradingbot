@@ -74,6 +74,8 @@ class RiskConfigPatchRequest(BaseModel):
     live_min_signal_score: float | None = Field(default=None, ge=1, le=100)
     max_single_loss_usd: float | None = Field(default=None, ge=0, le=100000)
     max_losing_positions_per_day: int | None = Field(default=None, ge=0, le=100)
+    require_profit_lab_promotion: bool | None = None
+    profit_lab_max_age_hours: int | None = Field(default=None, ge=0, le=8760)
 
 
 class RiskModeRequest(BaseModel):
