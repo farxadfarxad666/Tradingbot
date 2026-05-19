@@ -87,6 +87,14 @@ class RiskConfig:
     # artifact's `generated_at` must be within N hours or the gate fails
     # closed (treated as "no promotion proof").
     profit_lab_max_age_hours: int = 168
+    # Direction ensemble override. 0 = disabled. When > 0, the final signal
+    # action must be echoed by at least N direction-emitting agents
+    # (technical, gold_regime, structure_fibonacci, ai_technical when
+    # openai-provided). Removes the single-point-of-failure where
+    # `technical` alone drives the score above min_signal_score while
+    # other direction agents disagree. audit P0: SELL bias dominates
+    # — this is the architectural fix.
+    min_direction_agreement: int = 0
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]

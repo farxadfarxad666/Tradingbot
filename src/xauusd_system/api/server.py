@@ -674,6 +674,7 @@ def dashboard_ui() -> str:
           <label>Require SL/TP<input id="require-protected" type="checkbox" ${risk?.require_protected_positions === false ? '' : 'checked'}></label>
           <label>Require Profit Lab promo<input id="require-profit-lab" type="checkbox" ${risk?.require_profit_lab_promotion ? 'checked' : ''}></label>
           <label>Profit Lab max age (h)<input id="profit-lab-max-age" type="number" step="1" min="0" max="8760" value="${text(risk?.profit_lab_max_age_hours ?? 168)}"></label>
+          <label>Min direction agreement (0=off)<input id="min-direction-agreement" type="number" step="1" min="0" max="4" value="${text(risk?.min_direction_agreement ?? 0)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -731,6 +732,7 @@ def dashboard_ui() -> str:
         require_protected_positions: document.getElementById('require-protected').checked,
         require_profit_lab_promotion: document.getElementById('require-profit-lab').checked,
         profit_lab_max_age_hours: Number(document.getElementById('profit-lab-max-age').value),
+        min_direction_agreement: Number(document.getElementById('min-direction-agreement').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';
