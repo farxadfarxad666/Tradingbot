@@ -396,12 +396,18 @@ def status_verdict() -> dict[str, Any]:
 
     # Setup identity state — quick sample of last 200 decisions to surface
     # whether the supervisor is running Codex's setup_identity-aware
-    # aggregator. Operator-visible signal that the proof pipeline is alive.
+    # aggregator + promotion_gate summary.
     setup_state = {
         "decisions_with_setup_identity": 0,
         "distinct_setups": 0,
         "sample_size": 0,
         "supervisor_picked_up_setup_identity": False,
+        "promoted_count": 0,
+        "shadow_count": 0,
+        "candidate_count": 0,
+        "rejected_count": 0,
+        "quarantined_count": 0,
+        "live_allowed_count": 0,
     }
     try:
         import sqlite3 as _sqlite3
@@ -424,12 +430,25 @@ def status_verdict() -> dict[str, Any]:
                 if sid:
                     tagged += 1
                     setups_seen.add(sid)
-        setup_state = {
+        setup_state.update({
             "decisions_with_setup_identity": tagged,
             "distinct_setups": len(setups_seen),
             "sample_size": len(sample),
             "supervisor_picked_up_setup_identity": tagged > 0,
-        }
+        })
+    except Exception:
+        pass
+    # Promotion gate summary — counts come from Codex's promotion_gate
+    # report. Live entries should eventually require status in
+    # {promoted, shadow} when entry_quality.py lands.
+    try:
+        gate = build_promotion_gate_report()
+        summary = gate.get("summary") or {}
+        for key in ("promoted_count", "shadow_count", "candidate_count",
+                    "rejected_count", "quarantined_count", "live_allowed_count"):
+            value = summary.get(key)
+            if value is not None:
+                setup_state[key] = int(value)
     except Exception:
         pass
 
@@ -469,18 +488,25 @@ def status_verdict() -> dict[str, Any]:
 
 @app.get("/research/setups")
 def research_setups(limit: int = 2000) -> dict[str, Any]:
-    """Aggregate setup_identity occurrences from recent decisions.
+    """Aggregate setup_identity occurrences + merge promotion_gate statuses.
 
     Codex 17:04 P0 #1 (setup_id) + Claude P4 #8 ownership: read every
-    decision's `payload.signal.forecast.setup_identity` (added by Codex
-    in core/setup_identity.py), group by setup_id, compute occurrence
-    count + last_seen. Joins with trade_outcomes for realized stats
-    when available. Read-only.
-
-    Until the supervisor picks up the setup_identity-aware aggregator
-    code, decisions will be missing `setup_identity` and this report
-    will show zero setups (graceful).
+    decision's `payload.signal.forecast.setup_identity`, group by
+    setup_id, compute occurrence count + last_seen + outcomes. For each
+    setup_id, look up Codex's promotion_gate verdict (status, risk_tier,
+    rationale) and merge it in. When the gate has not seen the setup,
+    status defaults to 'candidate'. Read-only.
     """
+    # Pull the latest promotion_gate report once for the join.
+    gate_by_setup: dict[str, dict[str, Any]] = {}
+    try:
+        gate_report = build_promotion_gate_report()
+        for row in gate_report.get("setups", []) or []:
+            sid = row.get("setup_id")
+            if sid:
+                gate_by_setup[sid] = row
+    except Exception:
+        pass
     import sqlite3 as _sqlite3
     try:
         conn = _sqlite3.connect(str(_journal.path))
@@ -549,8 +575,10 @@ def research_setups(limit: int = 2000) -> dict[str, Any]:
     def _summarize(slot):
         n = slot["decisions"]
         decided = slot["wins"] + slot["losses"]
+        sid = slot["setup_id"]
+        gate_row = gate_by_setup.get(sid) or {}
         return {
-            "setup_id": slot["setup_id"],
+            "setup_id": sid,
             "setup_key": slot["setup_key"],
             "first_seen": slot["first_seen"],
             "last_seen": slot["last_seen"],
@@ -561,7 +589,9 @@ def research_setups(limit: int = 2000) -> dict[str, Any]:
             "winrate_pct": round(100.0 * slot["wins"] / decided, 2) if decided else None,
             "avg_score": round(slot["score_sum"] / n, 2) if n else None,
             "net_pnl": round(slot["pnl_sum"], 2),
-            "status": "candidate",  # promotion gate sets this later
+            "status": gate_row.get("status", "candidate"),
+            "risk_tier": gate_row.get("risk_tier"),
+            "rationale": gate_row.get("rationale"),
         }
 
     setups = sorted(
@@ -569,16 +599,21 @@ def research_setups(limit: int = 2000) -> dict[str, Any]:
         key=lambda x: (x["outcomes"], x["decisions"]),
         reverse=True,
     )
+    status_counts: dict[str, int] = {}
+    for s in setups:
+        status_counts[s["status"]] = status_counts.get(s["status"], 0) + 1
     return {
         "decisions_scanned": len(rows),
         "decisions_with_setup_identity": decisions_with_setup,
         "distinct_setups": len(setups),
+        "status_counts": status_counts,
+        "promotion_gate_setup_count": len(gate_by_setup),
         "setups": setups,
         "note": (
-            "Aggregates setup_identity payloads from decisions. status='candidate' "
-            "for every row until Codex promotion_gate marks promoted/shadow/quarantined. "
-            "If decisions_with_setup_identity=0 the supervisor still serves the pre-setup_id "
-            "aggregator — restart picks it up."
+            "Aggregates setup_identity payloads from decisions and merges Codex's "
+            "promotion_gate verdict per setup_id. status defaults to 'candidate' when "
+            "the gate has not yet seen the setup. Restart supervisor if "
+            "decisions_with_setup_identity=0 to pick up the setup_identity-aware aggregator."
         ),
     }
 
@@ -2323,10 +2358,13 @@ async function loadSetups(){
     tb.innerHTML='<tr><td colspan="6" class="muted">No setup_identity rows yet. Restart supervisor to pick up Codex aggregator change.</td></tr>';
     return;
   }
+  const pillClass = (st) => ({
+    'promoted':'prom','shadow':'shad','quarantined':'quar','rejected':'quar'
+  })[st] || 'cand';
   tb.innerHTML = j.setups.slice(0,30).map(s => `
     <tr>
       <td><code>${s.setup_id}</code></td>
-      <td><span class="pill cand">${s.status||'candidate'}</span></td>
+      <td><span class="pill ${pillClass(s.status)}">${s.status||'candidate'}</span>${s.risk_tier?' <span class="muted">'+s.risk_tier+'</span>':''}</td>
       <td>${s.decisions}</td>
       <td>${fmt(s.winrate_pct)}%</td>
       <td>${fmt(s.net_pnl)}</td>
