@@ -445,6 +445,87 @@ class TradeJournal:
             )
         return explanations
 
+    def setup_identity_payloads(self, limit: int = 200) -> list[str]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT payload_json
+                FROM decisions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [str(_row_value(row, "payload_json") or "") for row in rows]
+
+    def setup_research_rows(self, limit: int = 2000) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            decisions = connection.execute(
+                """
+                SELECT id, created_at, action, score, payload_json
+                FROM decisions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+            outcomes = connection.execute(
+                """
+                SELECT decision_id, net_pnl, outcome
+                FROM trade_outcomes
+                """
+            ).fetchall()
+        return [dict(row) for row in decisions], [dict(row) for row in outcomes]
+
+    def cost_benchmark_rows(self, limit: int = 1000) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT t.action, t.net_pnl, t.pnl, t.commission, t.swap, t.volume,
+                       t.entry_time, t.outcome,
+                       d.score, d.spread_at_send, d.spread, d.payload_json
+                FROM trade_outcomes t
+                LEFT JOIN decisions d ON d.id = t.decision_id
+                ORDER BY t.recorded_at DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def performance_breakdown_rows(self, limit: int = 1000) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT t.action, t.net_pnl, t.outcome, t.exit_reason, t.entry_time,
+                       d.score, d.payload_json
+                FROM trade_outcomes t
+                LEFT JOIN decisions d ON d.id = t.decision_id
+                ORDER BY t.recorded_at DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def ai_ab_decision_rows(self, limit: int = 2000) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT id, score, execution_accepted, payload_json
+                FROM decisions
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def session_block_summary(
         self,
         *,
@@ -1967,6 +2048,12 @@ def _value_counts(values: object) -> dict[str, int]:
         else:
             counts[str(value)] += 1
     return dict(counts)
+
+
+def _row_value(row: Any, key: str) -> Any:
+    if hasattr(row, "keys"):
+        return row[key]
+    return row[0]
 
 
 def _param_sql(query: str, backend: str) -> str:
