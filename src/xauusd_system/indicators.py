@@ -4,12 +4,47 @@ from .models import Candle
 
 
 def ema(values: list[float], period: int) -> list[float]:
+    """Exponential moving average seeded from the SMA of the first `period`
+    values, then smoothed exponentially.
+
+    Industry standard (TradingView, MetaTrader, most quant libraries):
+    EMA is seeded from a simple-moving-average of the first `period`
+    samples; only after the seed do values flow through the exponential
+    smoothing. Seeding from `values[0]` (the previous implementation)
+    biases EMA200 toward a single sample for the first ~200 bars and
+    yields values that differ from external sources by 10-20% during
+    the cold-start window. Round-3 audit #8.
+
+    For len(values) < period we fall back to a cumulative SMA so callers
+    that only ever read `result[-1]` still get something meaningful.
+    """
     if not values:
         return []
+    if period <= 1:
+        return list(values)
     alpha = 2.0 / (period + 1.0)
-    result = [values[0]]
-    for value in values[1:]:
-        result.append((value * alpha) + (result[-1] * (1.0 - alpha)))
+    n = len(values)
+    if n < period:
+        # Not enough history for a proper SMA seed; emit a running average
+        # of the available values so the sequence still has the right shape.
+        running_total = 0.0
+        result: list[float] = []
+        for idx, value in enumerate(values):
+            running_total += value
+            result.append(running_total / (idx + 1))
+        return result
+    seed = sum(values[:period]) / period
+    result = [values[0]]  # padding so output length matches input
+    # Replicate the seed for the first `period-1` slots so result[i] for
+    # i < period stays a reasonable approximation (a cumulative-SMA value)
+    # without making downstream `result[-1]` consumers see jumps.
+    for i in range(1, period):
+        result.append(sum(values[: i + 1]) / (i + 1))
+    result[period - 1] = seed
+    last = seed
+    for value in values[period:]:
+        last = (value * alpha) + (last * (1.0 - alpha))
+        result.append(last)
     return result
 
 

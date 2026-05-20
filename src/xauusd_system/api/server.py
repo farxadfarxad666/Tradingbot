@@ -422,6 +422,151 @@ def status_verdict() -> dict[str, Any]:
     }
 
 
+@app.get("/research/performance-breakdown")
+def research_performance_breakdown(limit: int = 1000) -> dict[str, Any]:
+    """Decompose closed trade performance by condition.
+
+    Round-3 audit #1 / diagnostic: we know overall WR = ~40%, but we don't
+    know WHERE the losses concentrate (mixed regime? Asia session? BUY vs
+    SELL? high-score signals failing?). This endpoint pivots `trade_outcomes`
+    against `decisions.payload_json` (for gold_regime) and computes WR + avg
+    net_pnl per condition slice. Read-only.
+    """
+    import sqlite3 as _sqlite3
+
+    breakdown: dict[str, list[dict[str, Any]]] = {
+        "by_direction": [],
+        "by_session": [],
+        "by_regime": [],
+        "by_score_bucket": [],
+        "by_exit_reason": [],
+    }
+    try:
+        conn = _sqlite3.connect(str(_journal.path))
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT t.action, t.net_pnl, t.outcome, t.exit_reason, t.entry_time,
+                       d.score, d.payload_json
+                FROM trade_outcomes t
+                LEFT JOIN decisions d ON d.id = t.decision_id
+                ORDER BY t.recorded_at DESC
+                LIMIT ?""",
+            (int(limit),),
+        )
+        rows = cur.fetchall()
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"query_failed:{type(exc).__name__}", "detail": str(exc)}
+
+    def _bucket() -> dict[str, Any]:
+        return {"trades": 0, "wins": 0, "losses": 0, "pnl_sum": 0.0}
+
+    def _summarize(name: str, b: dict[str, Any]) -> dict[str, Any]:
+        n = b["trades"]
+        decided = b["wins"] + b["losses"]
+        return {
+            "key": name,
+            "trades": n,
+            "wins": b["wins"],
+            "losses": b["losses"],
+            "winrate_pct": round(100.0 * b["wins"] / decided, 2) if decided else None,
+            "net_pnl": round(b["pnl_sum"], 2),
+            "avg_pnl": round(b["pnl_sum"] / n, 3) if n else None,
+        }
+
+    def _session_bucket(entry_time: str) -> str:
+        try:
+            ts = datetime.fromisoformat(str(entry_time).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            return "unknown"
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        hour = ts.hour
+        if 0 <= hour < 7:
+            return "asia"
+        if 7 <= hour < 12:
+            return "london"
+        if 12 <= hour < 17:
+            return "ny_overlap"
+        if 17 <= hour < 21:
+            return "ny_late"
+        return "off_hours"
+
+    def _score_bucket(score: Any) -> str:
+        try:
+            s = abs(float(score))
+        except (TypeError, ValueError):
+            return "unknown"
+        if s < 70:
+            return "<70"
+        if s < 80:
+            return "70-79"
+        if s < 90:
+            return "80-89"
+        return ">=90"
+
+    def _regime(payload_json: Any) -> str:
+        if not payload_json:
+            return "unknown"
+        try:
+            p = json.loads(payload_json)
+        except (json.JSONDecodeError, TypeError):
+            return "unknown"
+        sig = p.get("signal", {}) if isinstance(p, dict) else {}
+        for d in sig.get("agent_decisions", []) or []:
+            if isinstance(d, dict) and d.get("agent") == "gold_regime":
+                meta = d.get("metadata") or {}
+                regime = meta.get("regime")
+                if isinstance(regime, str):
+                    return regime
+        return "unknown"
+
+    buckets: dict[str, dict[str, dict[str, Any]]] = {
+        "by_direction": {},
+        "by_session": {},
+        "by_regime": {},
+        "by_score_bucket": {},
+        "by_exit_reason": {},
+    }
+
+    for action, net_pnl, outcome, exit_reason, entry_time, score, payload_json in rows:
+        pnl = float(net_pnl or 0.0)
+        win = pnl > 0
+        loss = pnl < 0
+        keys = {
+            "by_direction": str(action or "UNK"),
+            "by_session": _session_bucket(entry_time),
+            "by_regime": _regime(payload_json),
+            "by_score_bucket": _score_bucket(score),
+            "by_exit_reason": str(exit_reason or "unknown"),
+        }
+        for slice_name, key in keys.items():
+            slot = buckets[slice_name].setdefault(key, _bucket())
+            slot["trades"] += 1
+            slot["pnl_sum"] += pnl
+            if win:
+                slot["wins"] += 1
+            elif loss:
+                slot["losses"] += 1
+
+    for slice_name in breakdown:
+        items = [_summarize(k, b) for k, b in buckets[slice_name].items()]
+        items.sort(key=lambda x: x["trades"], reverse=True)
+        breakdown[slice_name] = items
+
+    return {
+        "sample": len(rows),
+        "limit": limit,
+        "breakdown": breakdown,
+        "note": (
+            "Pivot of trade_outcomes (closed bot trades) against decisions.payload_json "
+            "for gold_regime tagging. Slices: direction, session bucket (Asia/London/NY/overlap), "
+            "gold_regime, score bucket, exit_reason. Use to identify which conditions concentrate "
+            "losses so subsequent gates can target them."
+        ),
+    }
+
+
 @app.get("/research/ai-ab")
 def research_ai_ab(limit: int = 2000) -> dict[str, Any]:
     """A/B compare decisions where AI agents had weight vs where they didn't.
@@ -932,6 +1077,8 @@ def dashboard_ui() -> str:
           <label>Outside-preferred score penalty<input id="outside-penalty" type="number" step="1" min="0" max="50" value="${text(risk?.outside_preferred_score_penalty ?? 10)}"></label>
           <label>Max consecutive losses/day (0=off)<input id="max-streak" type="number" step="1" min="0" max="20" value="${text(risk?.max_consecutive_losses_per_day ?? 0)}"></label>
           <label>Streak lot reducer<input id="streak-reducer" type="number" step="0.05" min="0.05" max="1.0" value="${text(risk?.consecutive_loss_lot_reduction ?? 0.25)}"></label>
+          <label>Tick-vol breakout x (0=off)<input id="tick-vol-mult" type="number" step="0.1" min="0" max="10" value="${text(risk?.tick_volume_breakout_multiplier ?? 0)}"></label>
+          <label>Tick-vol lookback bars<input id="tick-vol-lookback" type="number" step="1" min="2" max="200" value="${text(risk?.tick_volume_lookback_bars ?? 20)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -999,6 +1146,8 @@ def dashboard_ui() -> str:
         outside_preferred_score_penalty: Number(document.getElementById('outside-penalty').value),
         max_consecutive_losses_per_day: Number(document.getElementById('max-streak').value),
         consecutive_loss_lot_reduction: Number(document.getElementById('streak-reducer').value),
+        tick_volume_breakout_multiplier: Number(document.getElementById('tick-vol-mult').value),
+        tick_volume_lookback_bars: Number(document.getElementById('tick-vol-lookback').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';

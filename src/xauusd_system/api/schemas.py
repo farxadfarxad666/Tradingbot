@@ -86,6 +86,8 @@ class RiskConfigPatchRequest(BaseModel):
     outside_preferred_score_penalty: float | None = Field(default=None, ge=0, le=50)
     max_consecutive_losses_per_day: int | None = Field(default=None, ge=0, le=20)
     consecutive_loss_lot_reduction: float | None = Field(default=None, ge=0.05, le=1.0)
+    tick_volume_breakout_multiplier: float | None = Field(default=None, ge=0.0, le=10.0)
+    tick_volume_lookback_bars: int | None = Field(default=None, ge=2, le=200)
 
 
 class RiskModeRequest(BaseModel):

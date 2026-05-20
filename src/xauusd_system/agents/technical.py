@@ -10,13 +10,26 @@ from xauusd_system.models import AgentDecision, Bias, MarketSnapshot, RiskLevel
 class TechnicalAgent(Agent):
     name = "technical"
 
-    def __init__(self, buy_threshold: float = 45.0, sell_threshold: float = -55.0) -> None:
+    def __init__(
+        self,
+        buy_threshold: float = 45.0,
+        sell_threshold: float = -55.0,
+        tick_volume_multiplier: float = 0.0,
+        tick_volume_lookback: int = 20,
+    ) -> None:
         # Asymmetric defaults: SELL needs deeper conviction because gold has
         # an overnight gap-up bias. TradingEngine overwrites these on each
         # evaluate_once call from runtime RiskConfig so dashboard edits land
         # without a restart.
         self.buy_threshold = buy_threshold
         self.sell_threshold = sell_threshold
+        # Tick-volume breakout filter (round-3 audit #6 / #8 — MISSING).
+        # When > 0, the current M15 bar's tick_volume must be at least
+        # `multiplier × SMA(tick_volume, lookback)` for `breakout_up` /
+        # `breakdown_down` to be honored; otherwise the breakout reason is
+        # demoted and no score bonus is awarded. 0 disables.
+        self.tick_volume_multiplier = tick_volume_multiplier
+        self.tick_volume_lookback = tick_volume_lookback
 
     def analyze(self, snapshot: MarketSnapshot) -> AgentDecision:
         candles_h1 = snapshot.candles_h1
@@ -50,6 +63,26 @@ class TechnicalAgent(Agent):
         previous_support = min((item.low for item in previous_24), default=support)
         breakout_up = current > previous_resistance
         breakdown_down = current < previous_support
+
+        # Tick-volume confirmation: require the entry bar's tick volume to
+        # exceed `multiplier × SMA(tick_volume, lookback)`. False breakouts
+        # often occur on quiet bars; volume-confirmed breakouts have a
+        # measurably better follow-through rate. Demotes breakout flags to
+        # False when volume is insufficient. 0 multiplier disables.
+        volume_confirmed = True
+        if self.tick_volume_multiplier > 0 and (breakout_up or breakdown_down):
+            lookback = max(2, int(self.tick_volume_lookback))
+            recent_vols = [int(getattr(c, "tick_volume", 0) or 0) for c in candles_m15[-lookback:]]
+            if recent_vols and any(v > 0 for v in recent_vols):
+                sma_vol = sum(recent_vols) / len(recent_vols)
+                current_vol = int(getattr(candles_m15[-1], "tick_volume", 0) or 0)
+                if current_vol < self.tick_volume_multiplier * sma_vol:
+                    volume_confirmed = False
+        if not volume_confirmed:
+            if breakout_up:
+                breakout_up = False
+            if breakdown_down:
+                breakdown_down = False
 
         score = 0
         reasons: list[str] = []
@@ -85,6 +118,11 @@ class TechnicalAgent(Agent):
             reasons.append("M15 breakout above previous 24-bar resistance observed")
         elif breakdown_down:
             reasons.append("M15 breakdown below previous 24-bar support observed")
+        elif self.tick_volume_multiplier > 0 and not volume_confirmed:
+            reasons.append(
+                f"M15 break filtered: tick volume below "
+                f"{self.tick_volume_multiplier:.2f}× SMA({self.tick_volume_lookback})"
+            )
 
         confidence = min(abs(score), 95)
         # Asymmetric thresholds: gold has structural overnight gap-up bias,
