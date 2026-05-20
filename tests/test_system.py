@@ -147,6 +147,43 @@ def test_gold_regime_agent_classifies_clean_bull_trend() -> None:
     assert decision.bias == Bias.BUY
     assert decision.confidence >= 60
     assert decision.metadata["regime"].startswith("gold_bull_trend")
+    assert decision.metadata["regime_strength_score"] >= 70
+    # First call: no previous regime → degradation cannot be true.
+    assert decision.metadata["regime_degraded_from_previous"] is False
+    assert decision.metadata["previous_regime"] is None
+
+
+def test_gold_regime_agent_flags_degradation_when_strength_drops(monkeypatch) -> None:
+    """Previous regime strength 100, current 70 → 30-point drop ≥ threshold."""
+    import xauusd_system.agents.gold_regime as gr_module
+    agent = GoldRegimeAgent()
+    agent._previous_regime = "gold_bull_trend_strong"
+    agent._previous_strength = 100
+
+    # Force the regime classifier to return a softer trend this tick.
+    monkeypatch.setattr(gr_module, "_gold_regime", lambda **kw: "gold_bull_trend_soft")
+    decision = agent.analyze(MockMarketData().snapshot())
+
+    assert decision.metadata["regime_degraded_from_previous"] is True
+    assert decision.metadata["previous_regime"] == "gold_bull_trend_strong"
+    assert decision.metadata["previous_regime_strength"] == 100
+    assert decision.metadata["regime_strength_score"] == 70
+
+
+def test_gold_regime_agent_does_not_flag_minor_strength_changes(monkeypatch) -> None:
+    """Drop within the 20-point threshold must not trigger degradation."""
+    import xauusd_system.agents.gold_regime as gr_module
+    agent = GoldRegimeAgent()
+    # Previous bull_trend_soft (70). Force current to bull_mixed_reclaim_strong (55).
+    # 70 -> 55 = 15-point drop, below the 20 threshold.
+    agent._previous_regime = "gold_bull_trend_soft"
+    agent._previous_strength = 70
+
+    monkeypatch.setattr(gr_module, "_gold_regime", lambda **kw: "gold_mixed_reclaim_strong")
+    decision = agent.analyze(MockMarketData().snapshot())
+
+    assert decision.metadata["regime_degraded_from_previous"] is False
+    assert decision.metadata["regime_strength_score"] == 55
 
 
 def test_volatility_regime_agent_is_advisory_only() -> None:
