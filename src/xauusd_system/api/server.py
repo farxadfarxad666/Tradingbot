@@ -58,6 +58,7 @@ from xauusd_system.research.auto_optimizer import optimize_live_profile, save_re
 from xauusd_system.research.combo_veto_simulator import build_combo_veto_simulator_report
 from xauusd_system.research.mean_reversion_replay import build_mean_reversion_replay_report
 from xauusd_system.research.profit_lab import build_profit_lab_report
+from xauusd_system.research.promotion_gate import build_promotion_gate_report
 from xauusd_system.research.strategy_lab_v2 import build_strategy_lab_v2_report
 from xauusd_system.research.strategy_miner import build_strategy_miner_report
 from xauusd_system.runtime_alerts import append_runtime_alert
@@ -393,6 +394,45 @@ def status_verdict() -> dict[str, Any]:
         elif profit_lab_state["promote_count"] <= 0:
             blockers.append("require_profit_lab_promotion=true but promote_count=0")
 
+    # Setup identity state — quick sample of last 200 decisions to surface
+    # whether the supervisor is running Codex's setup_identity-aware
+    # aggregator. Operator-visible signal that the proof pipeline is alive.
+    setup_state = {
+        "decisions_with_setup_identity": 0,
+        "distinct_setups": 0,
+        "sample_size": 0,
+        "supervisor_picked_up_setup_identity": False,
+    }
+    try:
+        import sqlite3 as _sqlite3
+        conn = _sqlite3.connect(str(_journal.path))
+        cur = conn.cursor()
+        cur.execute("SELECT payload_json FROM decisions ORDER BY rowid DESC LIMIT 200")
+        sample = cur.fetchall()
+        conn.close()
+        setups_seen: set[str] = set()
+        tagged = 0
+        for (pj,) in sample:
+            try:
+                payload = json.loads(pj) if pj else {}
+            except (json.JSONDecodeError, TypeError):
+                continue
+            forecast = (payload.get("signal", {}) or {}).get("forecast") or {}
+            identity = forecast.get("setup_identity")
+            if isinstance(identity, dict):
+                sid = identity.get("setup_id")
+                if sid:
+                    tagged += 1
+                    setups_seen.add(sid)
+        setup_state = {
+            "decisions_with_setup_identity": tagged,
+            "distinct_setups": len(setups_seen),
+            "sample_size": len(sample),
+            "supervisor_picked_up_setup_identity": tagged > 0,
+        }
+    except Exception:
+        pass
+
     can_open = effective_live_order_enabled and not blockers
 
     posture = "trading_with_caps" if not _config.risk.require_profit_lab_promotion else "fail_closed_until_proof"
@@ -413,6 +453,7 @@ def status_verdict() -> dict[str, Any]:
             "data_monitor_fresh": monitor_fresh,
             "profit_lab": profit_lab_state,
             "require_profit_lab_promotion": bool(_config.risk.require_profit_lab_promotion),
+            "setup_identity": setup_state,
         },
         "active_caps": {
             "min_signal_score": _config.risk.min_signal_score,
@@ -2076,6 +2117,12 @@ def agent_cluster_correlation(response: Response, limit: int = 5000) -> dict[str
 def strategy_lab_v2(response: Response, top_n: int = 5) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     return _to_json(build_strategy_lab_v2_report(top_n=max(1, min(top_n, 20))))
+
+
+@app.get("/research/promotion-gate")
+def promotion_gate(response: Response, top_n: int = 5) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_promotion_gate_report(top_n=max(1, min(top_n, 20))))
 
 
 @app.get("/research/combo-veto-simulator")
