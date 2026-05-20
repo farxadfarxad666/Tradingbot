@@ -188,6 +188,8 @@ Default scheduler intervals are: MT5 economic calendar every `300s`, political/n
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/data-monitor/status"
 ```
 
+For one shared market-data source across the VPS and local machines, run PostgreSQL on the VPS and set `DATABASE_URL` in both environments. `prices`, `fundamentals`, `political`, and `economic_calendar` then use the server database instead of local SQLite/CSV as the runtime source. See `docs/SERVER_DATABASE.md`.
+
 Run the process supervisor instead of starting API, monitor, and trader loops manually:
 
 ```powershell

@@ -1,14 +1,28 @@
 from __future__ import annotations
 
 import csv
+import os
 import sqlite3
 from pathlib import Path
+from typing import Any
+
+
+DEFAULT_SQLITE_PATH = Path("data/market/market.sqlite3")
+TABLES = ["prices", "fundamentals", "political", "economic_calendar"]
 
 
 class MarketDataStore:
-    def __init__(self, path: str | Path = "data/market/market.sqlite3") -> None:
+    def __init__(
+        self,
+        path: str | Path = DEFAULT_SQLITE_PATH,
+        *,
+        database_url: str | None = None,
+    ) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_url = database_url or _database_url_from_env(path)
+        self.backend = "postgres" if self.database_url else "sqlite"
+        if self.backend == "sqlite":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     def import_price_csv(self, path: str | Path, symbol: str = "GOLD", timeframe: str = "M15") -> int:
@@ -17,14 +31,19 @@ class MarketDataStore:
             return 0
         with source.open("r", encoding="utf-8", newline="") as handle:
             rows = list(csv.DictReader(handle))
-        with sqlite3.connect(self.path) as connection:
-            connection.execute("DELETE FROM prices WHERE symbol = ? AND timeframe = ?", (symbol, timeframe))
+        if not rows:
+            return 0
+        with self._connect() as connection:
+            connection.execute(
+                self._param_sql("DELETE FROM prices WHERE symbol = %s AND timeframe = %s"),
+                (symbol, timeframe),
+            )
             connection.executemany(
-                """
-                INSERT OR REPLACE INTO prices
+                self._param_sql("""
+                INSERT INTO prices
                 (symbol, timeframe, time, open, high, low, close, tick_volume)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """),
                 [
                     (
                         symbol,
@@ -39,21 +58,23 @@ class MarketDataStore:
                     for row in rows
                 ],
             )
-            connection.commit()
+            self._commit(connection)
         return len(rows)
 
     def import_fundamentals_csv(self, path: str | Path) -> int:
         if not Path(path).exists():
             return 0
         rows = self._read_csv_if_exists(path)
-        with sqlite3.connect(self.path) as connection:
+        if not rows:
+            return 0
+        with self._connect() as connection:
             connection.execute("DELETE FROM fundamentals")
             connection.executemany(
-                """
-                INSERT OR REPLACE INTO fundamentals
+                self._param_sql("""
+                INSERT INTO fundamentals
                 (time, dxy_trend, us10y_trend, real_yield_trend, fed_bias, inflation_surprise, jobs_surprise)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """),
                 [
                     (
                         row["time"],
@@ -67,21 +88,23 @@ class MarketDataStore:
                     for row in rows
                 ],
             )
-            connection.commit()
+            self._commit(connection)
         return len(rows)
 
     def import_political_csv(self, path: str | Path) -> int:
         if not Path(path).exists():
             return 0
         rows = self._read_csv_if_exists(path)
-        with sqlite3.connect(self.path) as connection:
+        if not rows:
+            return 0
+        with self._connect() as connection:
             connection.execute("DELETE FROM political")
             connection.executemany(
-                """
-                INSERT OR REPLACE INTO political
+                self._param_sql("""
+                INSERT INTO political
                 (time, regime, safe_haven_pressure, note)
-                VALUES (?, ?, ?, ?)
-                """,
+                VALUES (%s, %s, %s, %s)
+                """),
                 [
                     (
                         row["time"],
@@ -92,21 +115,23 @@ class MarketDataStore:
                     for row in rows
                 ],
             )
-            connection.commit()
+            self._commit(connection)
         return len(rows)
 
     def import_calendar_csv(self, path: str | Path) -> int:
         if not Path(path).exists():
             return 0
         rows = self._read_csv_if_exists(path)
-        with sqlite3.connect(self.path) as connection:
+        if not rows:
+            return 0
+        with self._connect() as connection:
             connection.execute("DELETE FROM economic_calendar")
             connection.executemany(
-                """
-                INSERT OR REPLACE INTO economic_calendar
+                self._param_sql("""
+                INSERT INTO economic_calendar
                 (time, currency, impact, event, actual, forecast, previous, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """),
                 [
                     (
                         row["time"],
@@ -121,15 +146,16 @@ class MarketDataStore:
                     for row in rows
                 ],
             )
-            connection.commit()
+            self._commit(connection)
         return len(rows)
 
     def counts(self) -> dict[str, int]:
-        with sqlite3.connect(self.path) as connection:
-            return {
-                table: int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-                for table in ["prices", "fundamentals", "political", "economic_calendar"]
-            }
+        with self._connect() as connection:
+            counts: dict[str, int] = {}
+            for table in TABLES:
+                row = connection.execute(f"SELECT COUNT(*) AS count FROM {table}").fetchone()
+                counts[table] = _count_value(row)
+            return counts
 
     def import_all_raw(self) -> dict[str, int]:
         return {
@@ -138,6 +164,45 @@ class MarketDataStore:
             "political": self.import_political_csv("data/raw/political.csv"),
             "economic_calendar": self.import_calendar_csv("data/raw/economic_calendar.csv"),
         }
+
+    def latest_fundamental(self) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT time, dxy_trend, us10y_trend, real_yield_trend,
+                       fed_bias, inflation_surprise, jobs_surprise
+                FROM fundamentals
+                ORDER BY time DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        return _row_to_dict(row) if row else None
+
+    def political_rows(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT time, regime, safe_haven_pressure, note
+                FROM political
+                ORDER BY time
+                """
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def calendar_rows(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT time, currency, impact, event, actual, forecast, previous, source
+                FROM economic_calendar
+                ORDER BY time
+                """
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    @classmethod
+    def central_configured(cls) -> bool:
+        return bool(os.getenv("DATABASE_URL"))
 
     @staticmethod
     def _read_csv_if_exists(path: str | Path) -> list[dict[str, str]]:
@@ -148,7 +213,7 @@ class MarketDataStore:
             return list(csv.DictReader(handle))
 
     def _init_db(self) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with self._connect() as connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS prices (
@@ -203,4 +268,44 @@ class MarketDataStore:
                 )
                 """
             )
-            connection.commit()
+            self._commit(connection)
+
+    def _connect(self):
+        if self.backend == "postgres":
+            try:
+                import psycopg
+                from psycopg.rows import dict_row
+            except ImportError as exc:  # pragma: no cover - depends on deployment env
+                raise RuntimeError("DATABASE_URL requires psycopg; install with: python -m pip install 'psycopg[binary]'") from exc
+            return psycopg.connect(str(self.database_url), row_factory=dict_row)
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def _param_sql(self, query: str) -> str:
+        return query.replace("%s", "?") if self.backend == "sqlite" else query
+
+    @staticmethod
+    def _commit(connection) -> None:
+        connection.commit()
+
+
+def _database_url_from_env(path: str | Path) -> str | None:
+    if Path(path) != DEFAULT_SQLITE_PATH:
+        return None
+    return os.getenv("DATABASE_URL") or None
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    if hasattr(row, "keys"):
+        return {key: row[key] for key in row.keys()}
+    columns = getattr(row, "_fields", None)
+    if columns:
+        return {key: getattr(row, key) for key in columns}
+    return dict(row)
+
+
+def _count_value(row: Any) -> int:
+    if hasattr(row, "keys"):
+        return int(row["count"])
+    return int(row[0])

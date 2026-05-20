@@ -7,8 +7,9 @@ from pathlib import Path
 from xauusd_system.config import AppConfig
 from xauusd_system.data.collector import MT5DataCollector
 from xauusd_system.data.economic_calendar import EconomicCalendar
+from xauusd_system.data.store import MarketDataStore
 from xauusd_system.models import MacroState, MarketSnapshot, PoliticalRegime, PoliticalState
-from xauusd_system.research.dataset import PoliticalRow, load_fundamental_csv, load_political_csv
+from xauusd_system.research.dataset import FundamentalRow, PoliticalRow, load_fundamental_csv, load_political_csv
 
 
 class LiveDataSource:
@@ -33,6 +34,7 @@ class LiveDataSource:
         self.fundamentals_path = Path(fundamentals_path)
         self.political_path = Path(political_path)
         self.calendar = EconomicCalendar(calendar_path)
+        self.store = MarketDataStore() if MarketDataStore.central_configured() else None
 
     def snapshot(self, symbol: str | None = None) -> MarketSnapshot:
         base = MT5DataCollector(self.config).live_snapshot(symbol=symbol)
@@ -69,25 +71,54 @@ class LiveDataSource:
             return 0.0
 
     def _latest_macro(self) -> MacroState:
+        latest = self._latest_fundamental_row()
+        if latest is not None:
+            event_now, event_soon = self.calendar.blackout_flags()
+            return MacroState(
+                dxy_trend=latest.dxy_trend,
+                us10y_trend=latest.us10y_trend,
+                real_yield_trend=latest.real_yield_trend,
+                fed_bias=latest.fed_bias,
+                inflation_surprise=latest.inflation_surprise,
+                jobs_surprise=latest.jobs_surprise,
+                high_impact_event_now=event_now,
+                high_impact_event_soon=event_soon,
+            )
+        return MacroState()
+
+    def _latest_fundamental_row(self) -> FundamentalRow | None:
+        if self.store is not None:
+            row = self.store.latest_fundamental()
+            if row:
+                return FundamentalRow(
+                    time=datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00")),
+                    dxy_trend=float(row.get("dxy_trend") or 0.0),
+                    us10y_trend=float(row.get("us10y_trend") or 0.0),
+                    real_yield_trend=float(row.get("real_yield_trend") or 0.0),
+                    fed_bias=float(row.get("fed_bias") or 0.0),
+                    inflation_surprise=float(row.get("inflation_surprise") or 0.0),
+                    jobs_surprise=float(row.get("jobs_surprise") or 0.0),
+                )
         if not self.fundamentals_path.exists():
-            return MacroState()
+            return None
         rows = load_fundamental_csv(self.fundamentals_path)
         if not rows:
-            return MacroState()
-        latest = rows[-1]
-        event_now, event_soon = self.calendar.blackout_flags()
-        return MacroState(
-            dxy_trend=latest.dxy_trend,
-            us10y_trend=latest.us10y_trend,
-            real_yield_trend=latest.real_yield_trend,
-            fed_bias=latest.fed_bias,
-            inflation_surprise=latest.inflation_surprise,
-            jobs_surprise=latest.jobs_surprise,
-            high_impact_event_now=event_now,
-            high_impact_event_soon=event_soon,
-        )
+            return None
+        return rows[-1]
 
     def _latest_political(self) -> PoliticalState:
+        if self.store is not None:
+            rows = [
+                PoliticalRow(
+                    time=datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00")),
+                    regime=PoliticalRegime(str(row.get("regime") or "NORMAL")),
+                    safe_haven_pressure=float(row.get("safe_haven_pressure") or 0.0),
+                    note=str(row.get("note") or ""),
+                )
+                for row in self.store.political_rows()
+            ]
+            if rows:
+                return decayed_political_state(rows, now=datetime.now(timezone.utc))
         if not self.political_path.exists():
             return PoliticalState()
         rows = load_political_csv(self.political_path)
