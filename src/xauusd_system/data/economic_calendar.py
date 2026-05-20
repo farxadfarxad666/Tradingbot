@@ -4,6 +4,7 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,9 @@ class EconomicCalendar:
         self.path = Path(path)
 
     def load(self) -> list[EconomicEvent]:
+        central_rows = self._central_rows()
+        if central_rows is not None:
+            return [self._parse(row) for row in central_rows if row.get("time")]
         if not self.path.exists():
             return []
         with self.path.open("r", encoding="utf-8", newline="") as handle:
@@ -103,17 +107,30 @@ class EconomicCalendar:
         return event_now, event_soon
 
     @staticmethod
-    def _parse(row: dict[str, str]) -> EconomicEvent:
+    def _parse(row: dict[str, Any]) -> EconomicEvent:
         return EconomicEvent(
-            time=datetime.fromisoformat(row["time"].replace("Z", "+00:00")),
-            currency=(row.get("currency") or "").upper(),
-            impact=(row.get("impact") or "").upper(),
-            event=row.get("event") or "",
-            actual=row.get("actual") or "",
-            forecast=row.get("forecast") or "",
-            previous=row.get("previous") or "",
-            source=row.get("source") or "manual",
+            time=datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00")),
+            currency=str(row.get("currency") or "").upper(),
+            impact=str(row.get("impact") or "").upper(),
+            event=str(row.get("event") or ""),
+            actual=str(row.get("actual") or ""),
+            forecast=str(row.get("forecast") or ""),
+            previous=str(row.get("previous") or ""),
+            source=str(row.get("source") or "manual"),
         )
+
+    def _central_rows(self) -> list[dict[str, Any]] | None:
+        if self.path != Path("data/raw/economic_calendar.csv"):
+            return None
+        try:
+            from xauusd_system.data.store import MarketDataStore
+
+            store = MarketDataStore()
+            if store.backend != "postgres":
+                return None
+            return store.calendar_rows()
+        except Exception:
+            return None
 
 
 def _impact_rank(value: str) -> int:
