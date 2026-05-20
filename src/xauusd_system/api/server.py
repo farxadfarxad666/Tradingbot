@@ -413,14 +413,19 @@ def status_verdict() -> dict[str, Any]:
     }
     try:
         import sqlite3 as _sqlite3
-        conn = _sqlite3.connect(str(_journal.path))
-        cur = conn.cursor()
-        cur.execute("SELECT payload_json FROM decisions ORDER BY rowid DESC LIMIT 200")
-        sample = cur.fetchall()
-        conn.close()
+        with _journal._connect() as conn:
+            if _journal.backend == "sqlite":
+                conn.row_factory = _sqlite3.Row
+            sample_rows = conn.execute(
+                "SELECT payload_json FROM decisions WHERE instance_id = ? "
+                "ORDER BY id DESC LIMIT 200",
+                (_journal.instance_id,),
+            ).fetchall()
         setups_seen: set[str] = set()
         tagged = 0
-        for (pj,) in sample:
+        for raw in sample_rows:
+            row = dict(raw)
+            pj = row.get("payload_json")
             try:
                 payload = json.loads(pj) if pj else {}
             except (json.JSONDecodeError, TypeError):
@@ -435,16 +440,17 @@ def status_verdict() -> dict[str, Any]:
         setup_state.update({
             "decisions_with_setup_identity": tagged,
             "distinct_setups": len(setups_seen),
-            "sample_size": len(sample),
+            "sample_size": len(sample_rows),
             "supervisor_picked_up_setup_identity": tagged > 0,
         })
     except Exception:
         pass
-    # Promotion gate summary — counts come from Codex's promotion_gate
-    # report. Live entries should eventually require status in
-    # {promoted, shadow} when entry_quality.py lands.
     try:
-        gate = build_promotion_gate_report()
+        gate_path = Path("artifacts/promotion_gate.json")
+        if gate_path.exists():
+            gate = json.loads(gate_path.read_text(encoding="utf-8"))
+        else:
+            gate = build_promotion_gate_report()
         summary = gate.get("summary") or {}
         for key in ("promoted_count", "shadow_count", "candidate_count",
                     "rejected_count", "quarantined_count", "live_allowed_count"):
@@ -511,31 +517,37 @@ def research_setups(limit: int = 2000) -> dict[str, Any]:
         pass
     import sqlite3 as _sqlite3
     try:
-        conn = _sqlite3.connect(str(_journal.path))
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id, created_at, action, score, payload_json "
-            "FROM decisions ORDER BY rowid DESC LIMIT ?",
-            (int(limit),),
-        )
-        rows = cur.fetchall()
-        # Outcomes per decision_id for stats
-        cur.execute(
-            "SELECT decision_id, net_pnl, outcome FROM trade_outcomes"
-        )
+        with _journal._connect() as conn:
+            if _journal.backend == "sqlite":
+                conn.row_factory = _sqlite3.Row
+            decision_rows = conn.execute(
+                "SELECT id, created_at, action, score, payload_json "
+                "FROM decisions ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            outcome_rows = conn.execute(
+                "SELECT decision_id, net_pnl, outcome FROM trade_outcomes"
+            ).fetchall()
         outcomes_by_decision: dict[int, list[tuple[float, str]]] = {}
-        for did, net_pnl, outcome in cur.fetchall():
+        for raw in outcome_rows:
+            r = dict(raw)
+            did = r.get("decision_id")
             if did is None: continue
             outcomes_by_decision.setdefault(int(did), []).append(
-                (float(net_pnl or 0.0), str(outcome or ""))
+                (float(r.get("net_pnl") or 0.0), str(r.get("outcome") or ""))
             )
-        conn.close()
     except Exception as exc:  # noqa: BLE001
         return {"error": f"query_failed:{type(exc).__name__}", "detail": str(exc)}
 
     by_setup: dict[str, dict[str, Any]] = {}
     decisions_with_setup = 0
-    for did, created_at, action, score, payload_json in rows:
+    for raw in decision_rows:
+        r = dict(raw)
+        did = r["id"]
+        created_at = r["created_at"]
+        action = r["action"]
+        score = r["score"]
+        payload_json = r.get("payload_json")
         try:
             p = json.loads(payload_json) if payload_json else {}
         except (json.JSONDecodeError, TypeError):
@@ -605,7 +617,7 @@ def research_setups(limit: int = 2000) -> dict[str, Any]:
     for s in setups:
         status_counts[s["status"]] = status_counts.get(s["status"], 0) + 1
     return {
-        "decisions_scanned": len(rows),
+        "decisions_scanned": len(decision_rows),
         "decisions_with_setup_identity": decisions_with_setup,
         "distinct_setups": len(setups),
         "status_counts": status_counts,
@@ -632,20 +644,19 @@ def research_cost_benchmark(limit: int = 1000) -> dict[str, Any]:
     import sqlite3 as _sqlite3
     contract_size = float(_config.symbol.contract_size or 100.0)
     try:
-        conn = _sqlite3.connect(str(_journal.path))
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT t.action, t.net_pnl, t.pnl, t.commission, t.swap, t.volume,
-                       t.entry_time, t.outcome,
-                       d.score, d.spread_at_send, d.spread, d.payload_json
-                FROM trade_outcomes t
-                LEFT JOIN decisions d ON d.id = t.decision_id
-                ORDER BY t.recorded_at DESC
-                LIMIT ?""",
-            (int(limit),),
-        )
-        rows = cur.fetchall()
-        conn.close()
+        with _journal._connect() as conn:
+            if _journal.backend == "sqlite":
+                conn.row_factory = _sqlite3.Row
+            rows = conn.execute(
+                """SELECT t.action, t.net_pnl, t.pnl, t.commission, t.swap, t.volume,
+                           t.entry_time, t.outcome,
+                           d.score, d.spread_at_send, d.spread, d.payload_json
+                    FROM trade_outcomes t
+                    LEFT JOIN decisions d ON d.id = t.decision_id
+                    ORDER BY t.recorded_at DESC
+                    LIMIT ?""",
+                (int(limit),),
+            ).fetchall()
     except Exception as exc:  # noqa: BLE001
         return {"error": f"query_failed:{type(exc).__name__}", "detail": str(exc)}
 
@@ -728,7 +739,19 @@ def research_cost_benchmark(limit: int = 1000) -> dict[str, Any]:
         "by_regime": {},
         "by_score_bucket": {},
     }
-    for action, net_pnl, gross_pnl, comm, swap, volume, entry_time, _outcome, score, spread_send, spread_dec, payload in rows:
+    for raw_row in rows:
+        r = dict(raw_row)
+        action = r.get("action")
+        net_pnl = r.get("net_pnl")
+        gross_pnl = r.get("pnl")
+        comm = r.get("commission")
+        swap = r.get("swap")
+        volume = r.get("volume")
+        entry_time = r.get("entry_time")
+        score = r.get("score")
+        spread_send = r.get("spread_at_send")
+        spread_dec = r.get("spread")
+        payload = r.get("payload_json")
         spread = float(spread_send if spread_send is not None else spread_dec or 0.0)
         vol = float(volume or 0)
         spread_cost = spread * vol * contract_size
@@ -799,19 +822,18 @@ def research_performance_breakdown(limit: int = 1000) -> dict[str, Any]:
         "by_exit_reason": [],
     }
     try:
-        conn = _sqlite3.connect(str(_journal.path))
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT t.action, t.net_pnl, t.outcome, t.exit_reason, t.entry_time,
-                       d.score, d.payload_json
-                FROM trade_outcomes t
-                LEFT JOIN decisions d ON d.id = t.decision_id
-                ORDER BY t.recorded_at DESC
-                LIMIT ?""",
-            (int(limit),),
-        )
-        rows = cur.fetchall()
-        conn.close()
+        with _journal._connect() as conn:
+            if _journal.backend == "sqlite":
+                conn.row_factory = _sqlite3.Row
+            rows = conn.execute(
+                """SELECT t.action, t.net_pnl, t.outcome, t.exit_reason, t.entry_time,
+                           d.score, d.payload_json
+                    FROM trade_outcomes t
+                    LEFT JOIN decisions d ON d.id = t.decision_id
+                    ORDER BY t.recorded_at DESC
+                    LIMIT ?""",
+                (int(limit),),
+            ).fetchall()
     except Exception as exc:  # noqa: BLE001
         return {"error": f"query_failed:{type(exc).__name__}", "detail": str(exc)}
 
@@ -886,7 +908,15 @@ def research_performance_breakdown(limit: int = 1000) -> dict[str, Any]:
         "by_exit_reason": {},
     }
 
-    for action, net_pnl, outcome, exit_reason, entry_time, score, payload_json in rows:
+    for raw_row in rows:
+        r = dict(raw_row)
+        action = r.get("action")
+        net_pnl = r.get("net_pnl")
+        outcome = r.get("outcome")
+        exit_reason = r.get("exit_reason")
+        entry_time = r.get("entry_time")
+        score = r.get("score")
+        payload_json = r.get("payload_json")
         pnl = float(net_pnl or 0.0)
         win = pnl > 0
         loss = pnl < 0
@@ -935,30 +965,29 @@ def research_ai_ab(limit: int = 2000) -> dict[str, Any]:
     — closed-position winrate and avg PnL. Lets the operator answer "is the
     LLM input actually helping or just adding noise + $$?"
     """
-    # `journal.latest()` strips payload_json — query the DB directly so we
-    # can inspect agent_decisions metadata for provider/openai tagging.
-    import sqlite3 as _sqlite3
     decisions = []
     try:
-        conn = _sqlite3.connect(str(_journal.path))
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id, score, execution_accepted, payload_json FROM decisions "
-            "ORDER BY rowid DESC LIMIT ?",
-            (int(limit),),
-        )
-        for row in cur.fetchall():
+        import sqlite3 as _sqlite3
+        with _journal._connect() as conn:
+            if _journal.backend == "sqlite":
+                conn.row_factory = _sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, score, execution_accepted, payload_json FROM decisions "
+                "ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        for row in rows:
+            row_dict = dict(row)
             try:
-                payload = json.loads(row[3]) if row[3] else {}
+                payload = json.loads(row_dict["payload_json"]) if row_dict.get("payload_json") else {}
             except (json.JSONDecodeError, TypeError):
                 payload = {}
             decisions.append({
-                "id": row[0],
-                "score": row[1],
-                "execution_accepted": row[2],
+                "id": row_dict["id"],
+                "score": row_dict["score"],
+                "execution_accepted": row_dict["execution_accepted"],
                 "payload": payload,
             })
-        conn.close()
     except Exception:
         decisions = []
 
