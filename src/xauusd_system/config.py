@@ -134,6 +134,13 @@ class RiskConfig:
     # + penalty 10.0 per audit.
     preferred_session_hours_utc: tuple[int, ...] = ()
     outside_preferred_score_penalty: float = 10.0
+    # Consecutive-loss circuit breaker (Kaminski-Lo SSRN 968338, arXiv
+    # 2604.27150). After N consecutive losing positions today, all entries
+    # are blocked until UTC midnight. At N-1 the next trade's lot is
+    # multiplied by `consecutive_loss_lot_reduction` (variance cut). 0
+    # disables. Default 0 (off, back-compat); recommend 3 + 0.25 reducer.
+    max_consecutive_losses_per_day: int = 0
+    consecutive_loss_lot_reduction: float = 0.25
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -179,6 +186,8 @@ class RiskConfig:
             news_blackout_minutes=self.news_blackout_minutes,
             preferred_session_hours_utc=self.preferred_session_hours_utc,
             outside_preferred_score_penalty=self.outside_preferred_score_penalty,
+            max_consecutive_losses_per_day=self.max_consecutive_losses_per_day,
+            consecutive_loss_lot_reduction=self.consecutive_loss_lot_reduction,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
