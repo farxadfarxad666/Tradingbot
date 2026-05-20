@@ -31,6 +31,67 @@ class MT5Connector:
         if self.mt5 is not None:
             self.mt5.shutdown()
 
+    def dxy_trend(
+        self,
+        *,
+        period_days: int = 10,
+    ) -> float:
+        """Live DXY trend signal from MT5, normalised to roughly [-1, 1].
+
+        Resolves the DXY symbol dynamically: first tries common spot names
+        (DXY/USDX/USDOLLAR), then scans for futures contracts (USDX-*)
+        which is what XM exposes (e.g. `USDX-JUN26`). The first symbol
+        that returns >=2 daily candles is used. Trend = (close_now -
+        close_{N}) / close_{N}, scaled by 50 so a 2% move ≈ ±1 (DXY
+        rarely moves more than ±2% per 10 trading days), clipped to
+        [-1, 1].
+
+        Returns 0.0 if no DXY symbol is available — caller falls back to
+        the CSV macro value (also 0.0 today), so no behaviour change in
+        that case.
+        """
+        mt5 = self._require_mt5()
+        # Build candidate list dynamically: explicit spot names first,
+        # then any USDX-* futures contract surfaced by the broker.
+        spot_candidates = ("DXY", "USDX", "USDOLLAR", "DX", "_DXY", "DXYL", "USDIDX")
+        candidates = list(spot_candidates)
+        try:
+            futures = mt5.symbols_get("USDX-*") or []
+            for sym in futures:
+                if getattr(sym, "name", None):
+                    candidates.append(sym.name)
+        except Exception:
+            pass
+        for sym in candidates:
+            try:
+                info = mt5.symbol_info(sym)
+            except Exception:
+                info = None
+            if info is None:
+                continue
+            if not info.visible:
+                try:
+                    mt5.symbol_select(sym, True)
+                except Exception:
+                    pass
+            try:
+                rows = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_D1, 0, period_days + 1)
+            except Exception:
+                rows = None
+            if rows is None or len(rows) < 2:
+                continue
+            try:
+                close_now = float(rows[-1]["close"])
+                close_then = float(rows[0]["close"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            if close_then <= 0:
+                continue
+            raw_pct = (close_now - close_then) / close_then
+            scaled = raw_pct * 50.0
+            return max(-1.0, min(1.0, scaled))
+        return 0.0
+
     def current_tick(self) -> Tick:
         mt5 = self._require_mt5()
         symbol = self._require_symbol()
