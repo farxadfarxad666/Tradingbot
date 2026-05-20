@@ -60,6 +60,7 @@ from xauusd_system.research.forward_m1_lab import build_forward_m1_lab_report
 from xauusd_system.research.mean_reversion_replay import build_mean_reversion_replay_report
 from xauusd_system.research.profit_lab import build_profit_lab_report
 from xauusd_system.research.promotion_gate import build_promotion_gate_report
+from xauusd_system.research.shadow_tracker import build_shadow_tracker_report
 from xauusd_system.research.strategy_lab_v2 import build_strategy_lab_v2_report
 from xauusd_system.research.strategy_miner import build_strategy_miner_report
 from xauusd_system.runtime_alerts import append_runtime_alert
@@ -2165,6 +2166,12 @@ def promotion_gate(response: Response, top_n: int = 5) -> dict[str, Any]:
 def forward_m1_lab(response: Response, top_n: int = 20) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     return _to_json(build_forward_m1_lab_report(top_n=max(1, min(top_n, 50))))
+
+
+@app.get("/research/shadow-tracker")
+def shadow_tracker(response: Response, top_n: int = 20, limit: int = 5000) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_shadow_tracker_report(top_n=max(1, min(top_n, 50)), limit=max(1, min(limit, 20_000))))
 
 
 @app.get("/research/combo-veto-simulator")

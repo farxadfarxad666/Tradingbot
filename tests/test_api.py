@@ -100,6 +100,11 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
         "build_forward_m1_lab_report",
         lambda **_: {"status": "forward-m1-lab-ready", "method": {"live_integration": "disabled"}},
     )
+    monkeypatch.setattr(
+        server,
+        "build_shadow_tracker_report",
+        lambda **_: {"status": "shadow-tracker-ready", "method": {"live_integration": "disabled"}},
+    )
 
     response = client.get("/journal-analytics")
     ui = client.get("/ui/journal-analytics")
@@ -115,6 +120,7 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     strategy_lab_v2 = client.get("/research/strategy-lab-v2")
     promotion_gate = client.get("/research/promotion-gate")
     forward_m1 = client.get("/research/forward-m1-lab")
+    shadow_tracker = client.get("/research/shadow-tracker")
     mean_reversion = client.get("/research/mean-reversion-replay")
     profit_lab = client.get("/research/profit-lab")
     profit_lab_ui = client.get("/ui/research/profit-lab")
@@ -158,6 +164,9 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     assert forward_m1.status_code == 200
     assert forward_m1.json()["status"] == "forward-m1-lab-ready"
     assert forward_m1.json()["method"]["live_integration"] == "disabled"
+    assert shadow_tracker.status_code == 200
+    assert shadow_tracker.json()["status"] == "shadow-tracker-ready"
+    assert shadow_tracker.json()["method"]["live_integration"] == "disabled"
     assert strategy_miner_ui.status_code == 200
     assert "Strategy Miner" in strategy_miner_ui.text
     assert "Self-development Queue" in strategy_miner_ui.text
