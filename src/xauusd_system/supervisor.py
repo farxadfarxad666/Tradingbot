@@ -67,6 +67,7 @@ class SupervisorConfig:
     data_monitor_status_path: str = "data/runtime/data_monitor_status.json"
     data_monitor_stale_seconds: int = 180
     heartbeat_grace_seconds: int = 90
+    skip_data_monitor: bool = False
 
 
 class ProcessSupervisor:
@@ -160,7 +161,7 @@ class ProcessSupervisor:
         if self.config.enable_ai:
             trader_long.append("--enable-ai")
             trader_short.append("--enable-ai")
-        return [
+        specs = [
             ServiceSpec(
                 "api",
                 [
@@ -174,29 +175,27 @@ class ProcessSupervisor:
                     str(self.config.api_port),
                 ],
             ),
-            ServiceSpec(
-                "data_monitor",
-                [
-                    sys.executable,
-                    "-m",
-                    "xauusd_system.monitor",
-                    "--symbol",
-                    self.config.symbol,
-                    "--from-date",
-                    self.config.from_date,
-                    "--tick-seconds",
-                    str(self.config.monitor_tick_seconds),
-                ],
-            ),
-            ServiceSpec(
-                "trader_long",
-                trader_long,
-            ),
-            ServiceSpec(
-                "trader_short",
-                trader_short,
-            ),
         ]
+        if not self.config.skip_data_monitor:
+            specs.append(
+                ServiceSpec(
+                    "data_monitor",
+                    [
+                        sys.executable,
+                        "-m",
+                        "xauusd_system.monitor",
+                        "--symbol",
+                        self.config.symbol,
+                        "--from-date",
+                        self.config.from_date,
+                        "--tick-seconds",
+                        str(self.config.monitor_tick_seconds),
+                    ],
+                )
+            )
+        specs.append(ServiceSpec("trader_long", trader_long))
+        specs.append(ServiceSpec("trader_short", trader_short))
+        return specs
 
     def run_forever(self, *, poll_seconds: int = 5) -> None:
         print("supervisor=started")
@@ -282,6 +281,8 @@ class ProcessSupervisor:
         that drift, and we restart the offender so the live safety guard
         does not block valid signals for hours.
         """
+        if self.config.skip_data_monitor:
+            return
         self._heartbeat_check(
             service_name="data_monitor",
             status_path=Path(self.config.data_monitor_status_path),
@@ -475,6 +476,11 @@ def main() -> None:
         default=90,
         help="Give a freshly started service this many seconds before the heartbeat watchdog can act.",
     )
+    parser.add_argument(
+        "--skip-data-monitor",
+        action="store_true",
+        help="Do not start the data_monitor child. Reader VMs read external data from the central Postgres written by the writer instance.",
+    )
     args = parser.parse_args()
 
     supervisor = ProcessSupervisor(
@@ -507,6 +513,7 @@ def main() -> None:
             data_monitor_status_path=args.data_monitor_status_path,
             data_monitor_stale_seconds=args.data_monitor_stale_seconds,
             heartbeat_grace_seconds=args.heartbeat_grace_seconds,
+            skip_data_monitor=args.skip_data_monitor,
         )
     )
     if args.once:
