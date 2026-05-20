@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from xauusd_system.models import Candle
 from xauusd_system.research.dataset import TrainingExample
 from xauusd_system.research.features import build_feature_row
+from xauusd_system.research.forward_m1_lab import build_forward_m1_lab_report
 from xauusd_system.research.labeling import label_future_return
 from xauusd_system.research.profit_lab import evaluate_promotions
 from xauusd_system.research.promotion_gate import build_promotion_gate_report
@@ -202,3 +203,12 @@ def test_promotion_gate_marks_unproven_setups_not_live_allowed() -> None:
     assert report["summary"]["live_allowed_count"] == 0
     assert report["setups"][0]["promotion_allowed_live"] is False
     assert "m1_or_tick_validation_missing" in report["setups"][0]["warnings"]
+
+
+def test_forward_m1_lab_ranks_without_promoting_live() -> None:
+    report = build_forward_m1_lab_report(output_path=None, top_n=1)
+
+    assert report["status"] == "forward-m1-lab-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["method"]["promotion_policy"] == "never promoted from forward-only report; candidate/watch only"
+    assert "setups" in report

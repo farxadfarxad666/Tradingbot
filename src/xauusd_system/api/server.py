@@ -56,6 +56,7 @@ from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
 from xauusd_system.research.agent_cluster_correlation import build_agent_cluster_correlation_report
 from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
 from xauusd_system.research.combo_veto_simulator import build_combo_veto_simulator_report
+from xauusd_system.research.forward_m1_lab import build_forward_m1_lab_report
 from xauusd_system.research.mean_reversion_replay import build_mean_reversion_replay_report
 from xauusd_system.research.profit_lab import build_profit_lab_report
 from xauusd_system.research.promotion_gate import build_promotion_gate_report
@@ -2158,6 +2159,12 @@ def strategy_lab_v2(response: Response, top_n: int = 5) -> dict[str, Any]:
 def promotion_gate(response: Response, top_n: int = 5) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     return _to_json(build_promotion_gate_report(top_n=max(1, min(top_n, 20))))
+
+
+@app.get("/research/forward-m1-lab")
+def forward_m1_lab(response: Response, top_n: int = 20) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_forward_m1_lab_report(top_n=max(1, min(top_n, 50))))
 
 
 @app.get("/research/combo-veto-simulator")
