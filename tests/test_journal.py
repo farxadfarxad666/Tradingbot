@@ -609,6 +609,70 @@ def test_broker_reconciliation_separates_matched_and_orphan_bot_entries(tmp_path
     assert report["net_pnl"] == -8.0
 
 
+def test_broker_reconciliation_can_filter_by_instance_id(tmp_path) -> None:
+    db = tmp_path / "journal.sqlite3"
+    snapshot = MockMarketData().snapshot()
+    base = TradingEngine(AppConfig()).evaluate_once(snapshot, AccountState(balance=10_000.0, equity=10_000.0))
+    accepted_a = replace(
+        base,
+        signal=replace(base.signal, action=TradeAction.BUY, score=90.0),
+        risk=RiskDecision(allowed=True, action=TradeAction.BUY, reason="risk checks passed"),
+        execution=ExecutionResult(True, "order-a", "order accepted"),
+    )
+    accepted_b = replace(
+        base,
+        signal=replace(base.signal, action=TradeAction.BUY, score=90.0),
+        risk=RiskDecision(allowed=True, action=TradeAction.BUY, reason="risk checks passed"),
+        execution=ExecutionResult(True, "order-b", "order accepted"),
+    )
+    journal_a = TradeJournal(db, instance_id="vm-a")
+    journal_b = TradeJournal(db, instance_id="vm-b")
+    journal_a.record_decision(snapshot, accepted_a, "test")
+    journal_b.record_decision(snapshot, accepted_b, "test")
+    now = datetime.now(timezone.utc)
+    journal_a.record_deal_event(
+        source="test",
+        ticket="a-entry",
+        order_id="order-a",
+        position_id="pos-a",
+        deal_time=now,
+        symbol="GOLD",
+        action="BUY",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        magic=260427,
+        comment="xauusd-system",
+    )
+    journal_b.record_deal_event(
+        source="test",
+        ticket="b-entry",
+        order_id="order-b",
+        position_id="pos-b",
+        deal_time=now,
+        symbol="GOLD",
+        action="BUY",
+        entry="IN",
+        volume=0.01,
+        price=2300.0,
+        profit=0.0,
+        magic=260427,
+        comment="xauusd-system",
+    )
+
+    all_report = journal_a.broker_reconciliation()
+    a_report = journal_a.broker_reconciliation(instance_id="vm-a")
+    b_report = journal_a.broker_reconciliation(instance_id="vm-b")
+
+    assert all_report["strict_bot_entries"] == 2
+    assert a_report["accepted_decisions"] == 1
+    assert a_report["strict_bot_entries"] == 1
+    assert a_report["matched_decision_positions"] == 1
+    assert b_report["accepted_decisions"] == 1
+    assert b_report["strict_bot_entries"] == 1
+
+
 def test_trade_journal_syncs_closed_trade_outcomes_to_decisions(tmp_path) -> None:
     journal = TradeJournal(tmp_path / "journal.sqlite3")
     snapshot = MockMarketData().snapshot()
