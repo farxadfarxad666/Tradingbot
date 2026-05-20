@@ -61,7 +61,7 @@ def build_profit_lab_report(
     use_cache: bool = True,
     horizon_bars: int = 16,
     step: int = 4,
-    cost_points: float = 60.0,
+    cost_points: float = 48.0,
     top_n: int = 40,
     target_winrate_pct: float = 65.0,
     from_date: str | None = "2026-01-01",
@@ -136,7 +136,7 @@ def evaluate_promotions(
     politics: list[PoliticalRow] | None = None,
     horizon_bars: int = 16,
     step: int = 4,
-    cost_points: float = 60.0,
+    cost_points: float = 48.0,
     top_n: int = 40,
     target_winrate_pct: float = 65.0,
 ) -> list[PromotionCandidate]:

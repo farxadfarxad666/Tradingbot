@@ -68,7 +68,7 @@ def build_strategy_miner_report(
     use_cache: bool = True,
     horizon_bars: int = 16,
     step: int = 4,
-    cost_points: float = 60.0,
+    cost_points: float = 48.0,
 ) -> dict[str, Any]:
     target = Path(output_path) if output_path else None
     if use_cache and target is not None:
@@ -101,7 +101,7 @@ def mine_strategy_candidates(
     politics: list[PoliticalRow] | None = None,
     horizon_bars: int = 16,
     step: int = 4,
-    cost_points: float = 60.0,
+    cost_points: float = 48.0,
     point: float = 0.01,
 ) -> list[StrategyCandidate]:
     if len(candles) <= horizon_bars + 220:
