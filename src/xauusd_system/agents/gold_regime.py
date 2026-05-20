@@ -13,9 +13,35 @@ class GoldRegimeAgent(Agent):
     This agent converts the Strategy Lab findings into a conservative live
     opinion. It does not force trades in mixed regimes; it gives direction only
     when gold structure is clean enough for the current approved logic.
+
+    Beyond the direction vote, every decision now also exposes:
+    - `regime_strength_score` (0–100): how clean the regime is right now.
+    - `regime_degraded_from_previous` (bool): True when the score dropped by
+      ≥ 20 vs the last call (clean trend → mixed). Lets PositionManager and
+      the upcoming meta_filter tighten exits when structure weakens instead
+      of waiting for a full reversal to register.
     """
 
     name = "gold_regime"
+
+    # Maps regime label → strength score. Clean trends are the only setups
+    # the strategy lab approves; mixed setups are advisory at best; the
+    # neutral fallback (anything else) is unstructured noise.
+    _REGIME_STRENGTH: dict[str, int] = {
+        "gold_bull_trend_strong": 100,
+        "gold_bear_trend_strong": 100,
+        "gold_bull_trend_soft": 70,
+        "gold_bear_trend_soft": 70,
+        "gold_mixed_reclaim_strong": 55,
+        "gold_mixed_reject_strong": 55,
+        "gold_mixed_reclaim_soft": 35,
+        "gold_mixed_reject_soft": 35,
+    }
+    _DEGRADATION_THRESHOLD: int = 20
+
+    def __init__(self) -> None:
+        self._previous_regime: str | None = None
+        self._previous_strength: int | None = None
 
     def analyze(self, snapshot: MarketSnapshot) -> AgentDecision:
         now = snapshot.tick.time
@@ -70,6 +96,17 @@ class GoldRegimeAgent(Agent):
             reason = "gold_mixed_reject_strong: SHORT-horizon SELL after confirmed M15 support breakdown"
 
         risk = RiskLevel.MEDIUM if adx_h1 >= 20 else RiskLevel.HIGH
+
+        regime_strength = self._REGIME_STRENGTH.get(regime, 0)
+        degraded = (
+            self._previous_strength is not None
+            and regime_strength + self._DEGRADATION_THRESHOLD <= self._previous_strength
+        )
+        previous_regime = self._previous_regime
+        previous_strength = self._previous_strength
+        self._previous_regime = regime
+        self._previous_strength = regime_strength
+
         return AgentDecision(
             agent=self.name,
             symbol=snapshot.symbol,
@@ -80,6 +117,10 @@ class GoldRegimeAgent(Agent):
             valid_until=valid_until,
             metadata={
                 "regime": regime,
+                "regime_strength_score": regime_strength,
+                "regime_degraded_from_previous": bool(degraded),
+                "previous_regime": previous_regime,
+                "previous_regime_strength": previous_strength,
                 "ema50_h1": ema50_h1,
                 "ema200_h1": ema200_h1,
                 "adx_h1": adx_h1,
