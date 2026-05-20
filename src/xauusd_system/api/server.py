@@ -927,6 +927,7 @@ def dashboard_ui() -> str:
           <label>Technical SELL threshold<input id="tech-sell-threshold" type="number" step="1" min="-100" max="-10" value="${text(risk?.technical_sell_threshold ?? -55)}"></label>
           <label>Mixed-regime TP factor<input id="tp-mixed-factor" type="number" step="0.05" min="0.2" max="2.0" value="${text(risk?.tp_multiplier_mixed_regime_factor ?? 0.8)}"></label>
           <label>Disable AI agents (A/B)<input id="disable-ai" type="checkbox" ${risk?.disable_ai_agents ? 'checked' : ''}></label>
+          <label>News blackout min (0=off)<input id="news-blackout" type="number" step="5" min="0" max="180" value="${text(risk?.news_blackout_minutes ?? 30)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -989,6 +990,7 @@ def dashboard_ui() -> str:
         technical_sell_threshold: Number(document.getElementById('tech-sell-threshold').value),
         tp_multiplier_mixed_regime_factor: Number(document.getElementById('tp-mixed-factor').value),
         disable_ai_agents: document.getElementById('disable-ai').checked,
+        news_blackout_minutes: Number(document.getElementById('news-blackout').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';

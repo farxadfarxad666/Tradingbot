@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from xauusd_system.config import RiskConfig, SymbolConfig
+from xauusd_system.core.news_window import NewsWindow, default as _default_news_window
 from xauusd_system.models import (
     AccountState,
     CompositeSignal,
@@ -16,9 +17,18 @@ from xauusd_system.models import (
 
 
 class RiskEngine:
-    def __init__(self, symbol_config: SymbolConfig, risk_config: RiskConfig) -> None:
+    def __init__(
+        self,
+        symbol_config: SymbolConfig,
+        risk_config: RiskConfig,
+        *,
+        news_window: NewsWindow | None = None,
+    ) -> None:
         self.symbol_config = symbol_config
         self.risk_config = risk_config
+        # Singleton-cached calendar reader; tests inject deterministic
+        # NewsWindow instances via the kw-arg.
+        self._news_window = news_window if news_window is not None else _default_news_window()
 
     def evaluate(self, signal: CompositeSignal, snapshot: MarketSnapshot, account: AccountState) -> RiskDecision:
         if signal.action == TradeAction.NO_TRADE:
@@ -32,6 +42,26 @@ class RiskEngine:
         # Removed rectangle-breakout exception: a single advisor agent must NOT be able to
         # bypass FOMC/NFP/CPI safety. Rectangle setups can still inform position management
         # of already-open trades via separate logic, but never override entry-level news block.
+
+        # First: hard ±N min window around scheduled USD release time. Calendar-driven,
+        # independent of the boolean MacroState flags (which can lag the actual release
+        # by several minutes due to refresh cadence). Reads economic_calendar.csv via the
+        # singleton NewsWindow with mtime-cached events. Round-2 audit P0.
+        if self.risk_config.block_high_impact_news:
+            blackout = int(getattr(self.risk_config, "news_blackout_minutes", 0) or 0)
+            if blackout > 0:
+                hit = self._news_window.check_blackout(snapshot.tick.time, blackout)
+                if hit is not None:
+                    return RiskDecision(
+                        False,
+                        TradeAction.NO_TRADE,
+                        (
+                            f"news blackout: {hit.event.event} ({hit.event.currency} HIGH) "
+                            f"in {hit.minutes_to_event:+.1f}min — window ±{blackout}min"
+                        ),
+                        controls=[f"news_blackout: {hit.event.event} {hit.minutes_to_event:+.1f}min"],
+                    )
+
         if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_now:
             return RiskDecision(
                 False,

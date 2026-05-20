@@ -539,6 +539,7 @@ class TradeJournal:
             "recent_accepted": accepted[:100],
             "deal_analytics": self.deal_analytics(limit=100, current_only=True),
             "broker_reconciliation": self.broker_reconciliation(current_only=True),
+            "trade_outcomes": self.trade_outcome_analytics(limit=100),
         }
 
     def signal_quality_report(self, limit: int = 2000) -> dict[str, object]:
@@ -712,6 +713,218 @@ class TradeJournal:
             "winrate_closed_pct": round(len(wins) / len(closed_positions) * 100.0, 2) if closed_positions else None,
             "avg_closed_pnl": _avg([float(row["pnl"]) for row in closed_positions]),
             "recent_orphan_entries": orphan_positions[-10:],
+        }
+
+    def sync_trade_outcomes_from_deals(self, *, symbol: str | None = None, current_only: bool = False) -> dict[str, object]:
+        """Persist realized closed-position PnL linked back to decisions.
+
+        This is the production truth layer for research labels: strict bot entry
+        deal -> decision execution_order_id -> position_id -> closed PnL.
+        Orphan/manual/open positions are reported but not inserted.
+        """
+
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            deal_rows = connection.execute(
+                """
+                SELECT id, ticket, synced_at, last_seen_sync_at, source, order_id, position_id, deal_time,
+                       symbol, action, entry, volume, price, profit, commission,
+                       swap, magic, comment
+                FROM deal_events
+                ORDER BY deal_time ASC, id ASC
+                """
+            ).fetchall()
+            decision_rows = connection.execute(
+                """
+                SELECT id, created_at, source, symbol, action, score, execution_order_id
+                FROM decisions
+                WHERE execution_accepted = 1
+                  AND action IN ('BUY', 'SELL')
+                  AND execution_order_id IS NOT NULL
+                ORDER BY created_at ASC, id ASC
+                """
+            ).fetchall()
+
+        all_deals = [dict(row) for row in deal_rows]
+        latest_sync_seen_at = _latest_deal_sync_marker(all_deals)
+        deals = _filter_current_deal_sync(all_deals, latest_sync_seen_at) if current_only else all_deals
+        if symbol:
+            deals = [row for row in deals if str(row.get("symbol") or "") == symbol]
+        decisions = [dict(row) for row in decision_rows]
+        decisions_by_order = {
+            str(row["execution_order_id"]): row
+            for row in decisions
+            if row.get("execution_order_id") and (symbol is None or str(row.get("symbol") or "") == symbol)
+        }
+        bot_entries = [
+            row
+            for row in deals
+            if _is_entry_row(row) and _has_strict_bot_identity(row) and row.get("position_id")
+        ]
+        bot_position_ids = {str(row["position_id"]) for row in bot_entries}
+        deals_by_position: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for row in deals:
+            position_id = row.get("position_id")
+            if position_id and str(position_id) in bot_position_ids:
+                deals_by_position[str(position_id)].append(row)
+
+        rows_to_insert: list[dict[str, object]] = []
+        orphan_entries = 0
+        open_positions = 0
+        for entry in bot_entries:
+            order_id = str(entry.get("order_id") or "")
+            decision = decisions_by_order.get(order_id)
+            if decision is None:
+                orphan_entries += 1
+                continue
+            position_id = str(entry["position_id"])
+            position_deals = sorted(deals_by_position.get(position_id, []), key=lambda row: str(row.get("deal_time") or ""))
+            close_deals = [row for row in position_deals if not _is_entry_row(row)]
+            if not close_deals:
+                open_positions += 1
+                continue
+            final_close = close_deals[-1]
+            pnl = round(sum(float(row.get("profit") or 0.0) for row in position_deals), 2)
+            commission = round(sum(float(row.get("commission") or 0.0) for row in position_deals), 2)
+            swap = round(sum(float(row.get("swap") or 0.0) for row in position_deals), 2)
+            net_pnl = round(sum(_deal_cashflow(row) for row in position_deals), 2)
+            rows_to_insert.append(
+                {
+                    "decision_id": int(decision["id"]),
+                    "position_id": position_id,
+                    "entry_order_id": order_id,
+                    "entry_ticket": str(entry.get("ticket") or ""),
+                    "entry_time": str(entry.get("deal_time") or ""),
+                    "entry_price": float(entry.get("price") or 0.0),
+                    "exit_time": str(final_close.get("deal_time") or ""),
+                    "exit_price": float(final_close.get("price") or 0.0),
+                    "action": str(entry.get("action") or ""),
+                    "symbol": str(entry.get("symbol") or ""),
+                    "volume": float(entry.get("volume") or 0.0),
+                    "pnl": pnl,
+                    "commission": commission,
+                    "swap": swap,
+                    "net_pnl": net_pnl,
+                    "outcome": "win" if net_pnl > 0.0 else "loss" if net_pnl < 0.0 else "breakeven",
+                    "exit_reason": _exit_reason(final_close),
+                    "link_method": "entry_order_id",
+                }
+            )
+
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            for row in rows_to_insert:
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO trade_outcomes (
+                        decision_id,
+                        position_id,
+                        entry_order_id,
+                        entry_ticket,
+                        entry_time,
+                        entry_price,
+                        exit_time,
+                        exit_price,
+                        action,
+                        symbol,
+                        volume,
+                        pnl,
+                        commission,
+                        swap,
+                        net_pnl,
+                        outcome,
+                        exit_reason,
+                        link_method,
+                        recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        row["decision_id"],
+                        row["position_id"],
+                        row["entry_order_id"],
+                        row["entry_ticket"],
+                        row["entry_time"],
+                        row["entry_price"],
+                        row["exit_time"],
+                        row["exit_price"],
+                        row["action"],
+                        row["symbol"],
+                        row["volume"],
+                        row["pnl"],
+                        row["commission"],
+                        row["swap"],
+                        row["net_pnl"],
+                        row["outcome"],
+                        row["exit_reason"],
+                        row["link_method"],
+                        recorded_at,
+                    ),
+                )
+            connection.commit()
+
+        analytics = self.trade_outcome_analytics(limit=100, symbol=symbol)
+        return {
+            "status": "trade-outcomes-synced",
+            "symbol": symbol,
+            "current_only": current_only,
+            "latest_sync_seen_at": latest_sync_seen_at,
+            "strict_bot_entries": len(bot_entries),
+            "linked_closed_positions": len(rows_to_insert),
+            "orphan_entries": orphan_entries,
+            "open_positions": open_positions,
+            "analytics": analytics,
+        }
+
+    def trade_outcome_analytics(self, limit: int = 100, *, symbol: str | None = None) -> dict[str, object]:
+        limit = max(1, min(limit, 10_000))
+        where = "WHERE t.symbol = ?" if symbol else ""
+        params: tuple[object, ...] = (symbol,) if symbol else ()
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            summary = connection.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END) AS wins,
+                    SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+                    SUM(net_pnl) AS net_pnl,
+                    AVG(net_pnl) AS avg_net_pnl,
+                    AVG(CASE WHEN outcome = 'win' THEN net_pnl END) AS avg_win,
+                    AVG(CASE WHEN outcome = 'loss' THEN net_pnl END) AS avg_loss
+                FROM trade_outcomes t
+                {where}
+                """,
+                params,
+            ).fetchone()
+            rows = connection.execute(
+                f"""
+                SELECT t.*, d.created_at AS decision_created_at, d.source AS decision_source,
+                       d.score AS decision_score, d.risk_level AS decision_risk_level
+                FROM trade_outcomes t
+                JOIN decisions d ON d.id = t.decision_id
+                {where}
+                ORDER BY t.exit_time DESC, t.id DESC
+                LIMIT ?
+                """,
+                (*params, limit),
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        total = int(summary["total"] or 0) if summary else 0
+        wins = int(summary["wins"] or 0) if summary else 0
+        losses = int(summary["losses"] or 0) if summary else 0
+        return {
+            "limit": limit,
+            "symbol": symbol,
+            "total": total,
+            "returned": len(items),
+            "wins": wins,
+            "losses": losses,
+            "winrate_pct": round(wins / (wins + losses) * 100.0, 2) if wins or losses else None,
+            "net_pnl": round(float(summary["net_pnl"] or 0.0), 2) if summary else 0.0,
+            "avg_net_pnl": round(float(summary["avg_net_pnl"]), 5) if summary and summary["avg_net_pnl"] is not None else None,
+            "avg_win": round(float(summary["avg_win"]), 5) if summary and summary["avg_win"] is not None else None,
+            "avg_loss": round(float(summary["avg_loss"]), 5) if summary and summary["avg_loss"] is not None else None,
+            "items": items,
         }
 
     def _analytics_decision(self, row: dict[str, object]) -> dict[str, object]:
@@ -1082,6 +1295,35 @@ class TradeJournal:
                 """
             )
             connection.execute("CREATE INDEX IF NOT EXISTS idx_outcomes_decision ON outcomes(decision_id)")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trade_outcomes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    decision_id INTEGER NOT NULL UNIQUE,
+                    position_id TEXT NOT NULL,
+                    entry_order_id TEXT,
+                    entry_ticket TEXT,
+                    entry_time TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    exit_time TEXT NOT NULL,
+                    exit_price REAL NOT NULL,
+                    action TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    volume REAL NOT NULL,
+                    pnl REAL NOT NULL,
+                    commission REAL NOT NULL,
+                    swap REAL NOT NULL,
+                    net_pnl REAL NOT NULL,
+                    outcome TEXT NOT NULL,
+                    exit_reason TEXT NOT NULL,
+                    link_method TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_decision ON trade_outcomes(decision_id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_position ON trade_outcomes(position_id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_exit_time ON trade_outcomes(exit_time)")
             connection.commit()
 
 
@@ -1136,6 +1378,17 @@ def _deal_cashflow(row: dict[str, object]) -> float:
         + float(row.get("commission") or 0.0)
         + float(row.get("swap") or 0.0)
     )
+
+
+def _exit_reason(row: dict[str, object] | None) -> str:
+    if row is None:
+        return "open"
+    comment = str(row.get("comment") or "").lower()
+    if "tp" in comment:
+        return "take_profit"
+    if "sl" in comment or "stop" in comment:
+        return "stop_loss"
+    return "closed"
 
 
 def _latest_deal_sync_marker(rows: list[dict[str, object]]) -> str | None:

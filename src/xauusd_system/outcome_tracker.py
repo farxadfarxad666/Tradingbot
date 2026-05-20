@@ -37,6 +37,7 @@ class OutcomeTracker:
                     direction_correct=direction_correct,
                 )
                 count += 1
+        self.journal.sync_trade_outcomes_from_deals(symbol=symbol)
         return count
 
 
