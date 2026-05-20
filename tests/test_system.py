@@ -658,6 +658,39 @@ def test_risk_engine_consecutive_loss_breaker_disabled_by_default() -> None:
     assert "consecutive-loss circuit breaker" not in (risk.reason or "")
 
 
+def test_mean_reversion_agent_neutral_in_trend_regime() -> None:
+    """Outside range regime (ADX too high) → NEUTRAL."""
+    from xauusd_system.agents.mean_reversion import MeanReversionAgent
+    snapshot = MockMarketData().snapshot()  # mock has strong trend / high ADX
+    agent = MeanReversionAgent(adx_max=10.0)  # force regime mismatch
+    decision = agent.analyze(snapshot)
+    assert decision.bias == Bias.NEUTRAL
+    assert decision.confidence == 0
+    assert "regime not range" in (decision.reason or "")
+    assert decision.metadata.get("in_range_regime") is False
+
+
+def test_mean_reversion_agent_emits_metadata_in_range_regime() -> None:
+    """Range regime (adx_max=99) → agent activates and surfaces metadata."""
+    from xauusd_system.agents.mean_reversion import MeanReversionAgent
+    snapshot = MockMarketData().snapshot()
+    # Force range-regime gate to pass by setting adx_max very high.
+    agent = MeanReversionAgent(adx_max=999.0, atr_ratio_min=0.0, atr_ratio_max=999.0)
+    decision = agent.analyze(snapshot)
+    assert decision.metadata.get("in_range_regime") is True
+    assert "vwap" in decision.metadata
+    assert "z_score" in decision.metadata
+
+
+def test_mean_reversion_agent_in_engine_base_agents() -> None:
+    """Engine has MeanReversionAgent registered + zero weight by default."""
+    from xauusd_system.agents.mean_reversion import MeanReversionAgent
+    config = AppConfig()
+    engine = TradingEngine(config)
+    assert any(isinstance(a, MeanReversionAgent) for a in engine.base_agents)
+    assert config.weights.mean_reversion == 0.0
+
+
 def test_mtf_d1_filter_blocks_buy_below_d1_ema() -> None:
     """BUY rejected when D1 close < D1 EMA(period)."""
     from xauusd_system.models import Candle

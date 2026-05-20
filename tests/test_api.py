@@ -75,6 +75,11 @@ def test_business_agents_endpoints_and_ui() -> None:
 
 def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(server, "_journal", TradeJournal(tmp_path / "journal.sqlite3"))
+    monkeypatch.setattr(
+        server,
+        "build_mean_reversion_replay_report",
+        lambda: {"status": "mean-reversion-replay-ready", "method": {"live_integration": "disabled"}},
+    )
 
     response = client.get("/journal-analytics")
     ui = client.get("/ui/journal-analytics")
@@ -86,6 +91,7 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     indicators_ui = client.get("/ui/research/indicator-discovery")
     strategy_miner = client.get("/research/strategy-miner")
     strategy_miner_ui = client.get("/ui/research/strategy-miner")
+    mean_reversion = client.get("/research/mean-reversion-replay")
     profit_lab = client.get("/research/profit-lab")
     profit_lab_ui = client.get("/ui/research/profit-lab")
 
@@ -119,6 +125,9 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     assert strategy_miner_ui.status_code == 200
     assert "Strategy Miner" in strategy_miner_ui.text
     assert "Self-development Queue" in strategy_miner_ui.text
+    assert mean_reversion.status_code == 200
+    assert mean_reversion.json()["status"] == "mean-reversion-replay-ready"
+    assert mean_reversion.json()["method"]["live_integration"] == "disabled"
     assert profit_lab.status_code == 200
     assert profit_lab.json()["status"] == "profit-lab-ready"
     assert "no_trade_gates" in profit_lab.json()

@@ -55,6 +55,7 @@ from xauusd_system.research.indicator_discovery import build_indicator_discovery
 from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
 from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
 from xauusd_system.research.combo_veto_simulator import build_combo_veto_simulator_report
+from xauusd_system.research.mean_reversion_replay import build_mean_reversion_replay_report
 from xauusd_system.research.profit_lab import build_profit_lab_report
 from xauusd_system.research.strategy_miner import build_strategy_miner_report
 from xauusd_system.runtime_alerts import append_runtime_alert
@@ -1797,6 +1798,12 @@ def combo_veto_simulator(response: Response, min_combo_sample: int = 5, bad_winr
             bad_winrate_pct=max(0.0, min(bad_winrate_pct, 100.0)),
         )
     )
+
+
+@app.get("/research/mean-reversion-replay")
+def mean_reversion_replay(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_mean_reversion_replay_report())
 
 
 @app.get("/ui/research/strategy-miner", response_class=HTMLResponse)

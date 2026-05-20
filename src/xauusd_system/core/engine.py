@@ -9,6 +9,7 @@ from xauusd_system.agents import (
     CorrelationVetoAgent,
     FundamentalAgent,
     GoldRegimeAgent,
+    MeanReversionAgent,
     ModelRankedIndicatorAgent,
     PoliticalAgent,
     RectangleBreakoutAgent,
@@ -60,6 +61,10 @@ class TradingEngine:
             # into the live aggregator (previously tested but unwired).
             CorrelationVetoAgent(),
             VolatilityRegimeAgent(),
+            # Range-regime mean-reversion agent. Default weight=0 in
+            # AgentWeights — observation only until walk-forward proves
+            # edge; operator bumps weight in dashboard to bring it live.
+            MeanReversionAgent(),
         ]
         provider = build_llm_provider(use_openai=True)
         self.ai_agents = {
