@@ -80,6 +80,16 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
         "build_mean_reversion_replay_report",
         lambda: {"status": "mean-reversion-replay-ready", "method": {"live_integration": "disabled"}},
     )
+    monkeypatch.setattr(
+        server,
+        "build_agent_cluster_correlation_report",
+        lambda **_: {"status": "agent-cluster-correlation-ready", "method": {"live_integration": "disabled"}},
+    )
+    monkeypatch.setattr(
+        server,
+        "build_strategy_lab_v2_report",
+        lambda **_: {"status": "strategy-lab-v2-ready", "method": {"live_integration": "disabled"}},
+    )
 
     response = client.get("/journal-analytics")
     ui = client.get("/ui/journal-analytics")
@@ -91,6 +101,8 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     indicators_ui = client.get("/ui/research/indicator-discovery")
     strategy_miner = client.get("/research/strategy-miner")
     strategy_miner_ui = client.get("/ui/research/strategy-miner")
+    agent_cluster = client.get("/research/agent-cluster-correlation")
+    strategy_lab_v2 = client.get("/research/strategy-lab-v2")
     mean_reversion = client.get("/research/mean-reversion-replay")
     profit_lab = client.get("/research/profit-lab")
     profit_lab_ui = client.get("/ui/research/profit-lab")
@@ -122,6 +134,12 @@ def test_journal_analytics_endpoint_and_ui(monkeypatch, tmp_path) -> None:
     assert strategy_miner.status_code == 200
     assert strategy_miner.json()["status"] == "strategy-miner-ready"
     assert "top_candidates" in strategy_miner.json()
+    assert agent_cluster.status_code == 200
+    assert agent_cluster.json()["status"] == "agent-cluster-correlation-ready"
+    assert agent_cluster.json()["method"]["live_integration"] == "disabled"
+    assert strategy_lab_v2.status_code == 200
+    assert strategy_lab_v2.json()["status"] == "strategy-lab-v2-ready"
+    assert strategy_lab_v2.json()["method"]["live_integration"] == "disabled"
     assert strategy_miner_ui.status_code == 200
     assert "Strategy Miner" in strategy_miner_ui.text
     assert "Self-development Queue" in strategy_miner_ui.text

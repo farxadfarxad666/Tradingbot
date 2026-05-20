@@ -53,10 +53,12 @@ from xauusd_system.mt5_deals import sync_mt5_deals
 from xauusd_system.research.gold_strategy_lab import build_gold_strategy_blueprint
 from xauusd_system.research.indicator_discovery import build_indicator_discovery_report
 from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
+from xauusd_system.research.agent_cluster_correlation import build_agent_cluster_correlation_report
 from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
 from xauusd_system.research.combo_veto_simulator import build_combo_veto_simulator_report
 from xauusd_system.research.mean_reversion_replay import build_mean_reversion_replay_report
 from xauusd_system.research.profit_lab import build_profit_lab_report
+from xauusd_system.research.strategy_lab_v2 import build_strategy_lab_v2_report
 from xauusd_system.research.strategy_miner import build_strategy_miner_report
 from xauusd_system.runtime_alerts import append_runtime_alert
 from xauusd_system.validation_report import build_live_vs_backtest_report
@@ -421,6 +423,281 @@ def status_verdict() -> dict[str, Any]:
             "max_lot_size": _config.risk.max_lot_size,
             "max_total_open_lot_size": _config.risk.max_total_open_lot_size,
         },
+    }
+
+
+@app.get("/research/setups")
+def research_setups(limit: int = 2000) -> dict[str, Any]:
+    """Aggregate setup_identity occurrences from recent decisions.
+
+    Codex 17:04 P0 #1 (setup_id) + Claude P4 #8 ownership: read every
+    decision's `payload.signal.forecast.setup_identity` (added by Codex
+    in core/setup_identity.py), group by setup_id, compute occurrence
+    count + last_seen. Joins with trade_outcomes for realized stats
+    when available. Read-only.
+
+    Until the supervisor picks up the setup_identity-aware aggregator
+    code, decisions will be missing `setup_identity` and this report
+    will show zero setups (graceful).
+    """
+    import sqlite3 as _sqlite3
+    try:
+        conn = _sqlite3.connect(str(_journal.path))
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, created_at, action, score, payload_json "
+            "FROM decisions ORDER BY rowid DESC LIMIT ?",
+            (int(limit),),
+        )
+        rows = cur.fetchall()
+        # Outcomes per decision_id for stats
+        cur.execute(
+            "SELECT decision_id, net_pnl, outcome FROM trade_outcomes"
+        )
+        outcomes_by_decision: dict[int, list[tuple[float, str]]] = {}
+        for did, net_pnl, outcome in cur.fetchall():
+            if did is None: continue
+            outcomes_by_decision.setdefault(int(did), []).append(
+                (float(net_pnl or 0.0), str(outcome or ""))
+            )
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"query_failed:{type(exc).__name__}", "detail": str(exc)}
+
+    by_setup: dict[str, dict[str, Any]] = {}
+    decisions_with_setup = 0
+    for did, created_at, action, score, payload_json in rows:
+        try:
+            p = json.loads(payload_json) if payload_json else {}
+        except (json.JSONDecodeError, TypeError):
+            continue
+        forecast = (p.get("signal", {}) or {}).get("forecast") or {}
+        identity = forecast.get("setup_identity")
+        if not isinstance(identity, dict):
+            continue
+        sid = identity.get("setup_id")
+        if not sid:
+            continue
+        decisions_with_setup += 1
+        slot = by_setup.setdefault(sid, {
+            "setup_id": sid,
+            "first_seen": created_at,
+            "last_seen": created_at,
+            "decisions": 0,
+            "accepted": 0,
+            "outcomes": 0,
+            "wins": 0,
+            "losses": 0,
+            "pnl_sum": 0.0,
+            "score_sum": 0.0,
+            "setup_key": identity.get("setup_key") or {},
+        })
+        slot["decisions"] += 1
+        slot["score_sum"] += abs(float(score or 0))
+        if created_at > slot["last_seen"]:
+            slot["last_seen"] = created_at
+        if created_at < slot["first_seen"]:
+            slot["first_seen"] = created_at
+        outs = outcomes_by_decision.get(int(did)) or []
+        for pnl, _outcome in outs:
+            slot["outcomes"] += 1
+            slot["pnl_sum"] += pnl
+            if pnl > 0: slot["wins"] += 1
+            elif pnl < 0: slot["losses"] += 1
+
+    def _summarize(slot):
+        n = slot["decisions"]
+        decided = slot["wins"] + slot["losses"]
+        return {
+            "setup_id": slot["setup_id"],
+            "setup_key": slot["setup_key"],
+            "first_seen": slot["first_seen"],
+            "last_seen": slot["last_seen"],
+            "decisions": n,
+            "outcomes": slot["outcomes"],
+            "wins": slot["wins"],
+            "losses": slot["losses"],
+            "winrate_pct": round(100.0 * slot["wins"] / decided, 2) if decided else None,
+            "avg_score": round(slot["score_sum"] / n, 2) if n else None,
+            "net_pnl": round(slot["pnl_sum"], 2),
+            "status": "candidate",  # promotion gate sets this later
+        }
+
+    setups = sorted(
+        [_summarize(s) for s in by_setup.values()],
+        key=lambda x: (x["outcomes"], x["decisions"]),
+        reverse=True,
+    )
+    return {
+        "decisions_scanned": len(rows),
+        "decisions_with_setup_identity": decisions_with_setup,
+        "distinct_setups": len(setups),
+        "setups": setups,
+        "note": (
+            "Aggregates setup_identity payloads from decisions. status='candidate' "
+            "for every row until Codex promotion_gate marks promoted/shadow/quarantined. "
+            "If decisions_with_setup_identity=0 the supervisor still serves the pre-setup_id "
+            "aggregator — restart picks it up."
+        ),
+    }
+
+
+@app.get("/research/cost-benchmark")
+def research_cost_benchmark(limit: int = 1000) -> dict[str, Any]:
+    """Per-trade realized cost report — XM-vs-ECN comparison preparation.
+
+    Codex 17:04 P4 #9: "не принимать внешние broker claims как доказательство".
+    Computes realized spread + commission + swap per trade from our own
+    journal (decisions.spread_at_send + trade_outcomes.commission/swap/pnl)
+    so a parallel ECN demo can be compared like-for-like. Read-only.
+    """
+    import sqlite3 as _sqlite3
+    contract_size = float(_config.symbol.contract_size or 100.0)
+    try:
+        conn = _sqlite3.connect(str(_journal.path))
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT t.action, t.net_pnl, t.pnl, t.commission, t.swap, t.volume,
+                       t.entry_time, t.outcome,
+                       d.score, d.spread_at_send, d.spread, d.payload_json
+                FROM trade_outcomes t
+                LEFT JOIN decisions d ON d.id = t.decision_id
+                ORDER BY t.recorded_at DESC
+                LIMIT ?""",
+            (int(limit),),
+        )
+        rows = cur.fetchall()
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"query_failed:{type(exc).__name__}", "detail": str(exc)}
+
+    def _session_bucket(entry_time):
+        try:
+            ts = datetime.fromisoformat(str(entry_time).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            return "unknown"
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        h = ts.hour
+        if 0 <= h < 7: return "asia"
+        if 7 <= h < 12: return "london"
+        if 12 <= h < 17: return "ny_overlap"
+        if 17 <= h < 21: return "ny_late"
+        return "off_hours"
+
+    def _score_bucket(score):
+        try:
+            s = abs(float(score))
+        except (TypeError, ValueError):
+            return "unknown"
+        if s < 70: return "<70"
+        if s < 80: return "70-79"
+        if s < 90: return "80-89"
+        return ">=90"
+
+    def _regime(payload_json):
+        if not payload_json:
+            return "unknown"
+        try:
+            p = json.loads(payload_json)
+        except (json.JSONDecodeError, TypeError):
+            return "unknown"
+        sig = p.get("signal", {}) if isinstance(p, dict) else {}
+        for d in sig.get("agent_decisions", []) or []:
+            if isinstance(d, dict) and d.get("agent") == "gold_regime":
+                meta = d.get("metadata") or {}
+                if isinstance(meta.get("regime"), str):
+                    return meta["regime"]
+        return "unknown"
+
+    def _empty_slot() -> dict[str, Any]:
+        return {
+            "trades": 0,
+            "spread_cost_sum": 0.0,
+            "commission_sum": 0.0,
+            "swap_sum": 0.0,
+            "gross_pnl_sum": 0.0,
+            "net_pnl_sum": 0.0,
+            "spread_at_send_sum": 0.0,
+            "volume_sum": 0.0,
+        }
+
+    def _summarize(slot: dict[str, Any]) -> dict[str, Any]:
+        n = slot["trades"]
+        total_cost = slot["spread_cost_sum"] + abs(slot["commission_sum"]) + abs(slot["swap_sum"])
+        return {
+            "trades": n,
+            "spread_cost": round(slot["spread_cost_sum"], 2),
+            "commission": round(slot["commission_sum"], 2),
+            "swap": round(slot["swap_sum"], 2),
+            "total_cost": round(total_cost, 2),
+            "avg_cost_per_trade": round(total_cost / n, 3) if n else None,
+            "avg_spread_at_send": round(slot["spread_at_send_sum"] / n, 5) if n else None,
+            "avg_volume": round(slot["volume_sum"] / n, 3) if n else None,
+            "net_pnl": round(slot["net_pnl_sum"], 2),
+            "gross_pnl": round(slot["gross_pnl_sum"], 2),
+            "cost_drag_pct_of_gross": (
+                round(100.0 * (slot["spread_cost_sum"] + abs(slot["commission_sum"])) /
+                      abs(slot["gross_pnl_sum"]), 2)
+                if abs(slot["gross_pnl_sum"]) > 0 else None
+            ),
+        }
+
+    buckets = {
+        "all": _empty_slot(),
+        "by_session": {},
+        "by_direction": {},
+        "by_regime": {},
+        "by_score_bucket": {},
+    }
+    for action, net_pnl, gross_pnl, comm, swap, volume, entry_time, _outcome, score, spread_send, spread_dec, payload in rows:
+        spread = float(spread_send if spread_send is not None else spread_dec or 0.0)
+        vol = float(volume or 0)
+        spread_cost = spread * vol * contract_size
+        c = float(comm or 0.0)
+        sw = float(swap or 0.0)
+        net = float(net_pnl or 0.0)
+        gross = float(gross_pnl or 0.0)
+
+        def _add(slot):
+            slot["trades"] += 1
+            slot["spread_cost_sum"] += spread_cost
+            slot["commission_sum"] += c
+            slot["swap_sum"] += sw
+            slot["gross_pnl_sum"] += gross
+            slot["net_pnl_sum"] += net
+            slot["spread_at_send_sum"] += spread
+            slot["volume_sum"] += vol
+
+        _add(buckets["all"])
+        for slice_name, key in (
+            ("by_session", _session_bucket(entry_time)),
+            ("by_direction", str(action or "UNK")),
+            ("by_regime", _regime(payload)),
+            ("by_score_bucket", _score_bucket(score)),
+        ):
+            slot = buckets[slice_name].setdefault(key, _empty_slot())
+            _add(slot)
+
+    def _sorted(d):
+        return sorted(
+            [{"key": k, **_summarize(v)} for k, v in d.items()],
+            key=lambda x: x["trades"], reverse=True,
+        )
+
+    return {
+        "sample_trades": len(rows),
+        "contract_size_oz": contract_size,
+        "all": _summarize(buckets["all"]),
+        "by_session": _sorted(buckets["by_session"]),
+        "by_direction": _sorted(buckets["by_direction"]),
+        "by_regime": _sorted(buckets["by_regime"]),
+        "by_score_bucket": _sorted(buckets["by_score_bucket"]),
+        "note": (
+            "Local realized-cost benchmark per trade. spread_cost = spread × volume × contract_size. "
+            "Use against the same fields from a parallel ECN demo to validate broker-switch "
+            "claim without taking vendor benchmarks as proof (Codex 17:04 P4 #9)."
+        ),
     }
 
 
@@ -1789,6 +2066,18 @@ def strategy_miner(response: Response) -> dict[str, Any]:
     return _to_json(build_strategy_miner_report(use_cache=False))
 
 
+@app.get("/research/agent-cluster-correlation")
+def agent_cluster_correlation(response: Response, limit: int = 5000) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_agent_cluster_correlation_report(limit=max(1, min(limit, 20_000))))
+
+
+@app.get("/research/strategy-lab-v2")
+def strategy_lab_v2(response: Response, top_n: int = 5) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(build_strategy_lab_v2_report(top_n=max(1, min(top_n, 20))))
+
+
 @app.get("/research/combo-veto-simulator")
 def combo_veto_simulator(response: Response, min_combo_sample: int = 5, bad_winrate_pct: float = 45.0) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -1897,6 +2186,127 @@ def strategy_miner_ui() -> str:
 def profit_lab(response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     return _to_json(build_profit_lab_report(use_cache=False))
+
+
+@app.get("/ui/setups", response_class=HTMLResponse)
+def setups_ui() -> str:
+    """Setup Evidence dashboard — Codex 17:04 P4 #8 ownership.
+
+    Shows live setup_identity inventory + per-trade cost benchmark.
+    Placeholder banner when supervisor has not yet picked up the
+    setup_identity-aware aggregator (decisions_with_setup_identity = 0).
+    """
+    return """
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Setup Evidence — XAUUSD</title>
+  <style>
+    body { margin:0; font-family:Arial,sans-serif; background:#f4f6f8; color:#18212f; }
+    header { background:#172033; color:#fff; padding:14px 22px; display:flex; gap:12px; align-items:center; }
+    header a { color:#fff; text-decoration:none; font-size:13px; margin-right:12px; }
+    main { padding:18px; display:grid; gap:14px; grid-template-columns:repeat(12,1fr); }
+    section { grid-column:span 12; background:#fff; border:1px solid #d9e0e8; border-radius:8px; padding:14px; }
+    .span-6 { grid-column:span 6; }
+    h1 { font-size:18px; margin:0 12px 0 0; }
+    h2 { font-size:14px; margin:0 0 10px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th,td { padding:7px 9px; border-bottom:1px solid #e8edf3; text-align:left; vertical-align:top; }
+    th { font-size:11px; text-transform:uppercase; color:#667085; }
+    .muted { color:#667085; font-size:12px; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:10px; font-size:11px; }
+    .pill.cand { background:#fef3c7; color:#854d0e; }
+    .pill.prom { background:#dcfce7; color:#166534; }
+    .pill.shad { background:#dbeafe; color:#1e40af; }
+    .pill.quar { background:#fee2e2; color:#b91c1c; }
+    .banner { padding:10px 14px; border-radius:6px; margin-bottom:10px; background:#fef3c7; color:#854d0e; font-size:13px; }
+    .banner.ok { background:#dcfce7; color:#166534; }
+    code { font-family:ui-monospace,monospace; font-size:12px; background:#f1f5f9; padding:1px 5px; border-radius:3px; }
+    @media(max-width:900px){.span-6{grid-column:span 12;}}
+  </style>
+</head>
+<body>
+<header>
+  <h1>Setup Evidence</h1>
+  <a href="/ui">← Dashboard</a>
+  <a href="/ui/research/profit-lab">Profit Lab</a>
+  <a href="/ui/research/strategy-miner">Strategy Miner</a>
+</header>
+<main>
+  <section>
+    <div id="status-banner" class="banner">Loading…</div>
+    <p class="muted">Codex 17:04 P0 #1: каждый live signal получает <code>setup_id</code>. Promotion статусы (candidate → shadow → promoted → quarantined) выставляются Codex <code>promotion_gate.py</code> когда тот landed.</p>
+  </section>
+  <section class="span-6">
+    <h2>Setup library</h2>
+    <div class="muted" id="setup-meta">—</div>
+    <table id="setup-table">
+      <thead><tr><th>Setup id</th><th>Status</th><th>Decisions</th><th>WR</th><th>Net PnL</th><th>Last seen</th></tr></thead>
+      <tbody><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+    </table>
+  </section>
+  <section class="span-6">
+    <h2>Cost benchmark (local XM vs future ECN baseline)</h2>
+    <div class="muted" id="cost-meta">—</div>
+    <table id="cost-table">
+      <thead><tr><th>Slice</th><th>Trades</th><th>Avg cost</th><th>Spread</th><th>Drag %</th></tr></thead>
+      <tbody><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const fmt = x => (x===null||x===undefined)?'—':(typeof x === 'number' ? (Math.abs(x)>=1?x.toFixed(2):x.toFixed(4)) : String(x));
+async function loadSetups(){
+  const r = await fetch('/research/setups?limit=2000');
+  if(!r.ok){ document.getElementById('status-banner').textContent='setup endpoint error '+r.status; return; }
+  const j = await r.json();
+  const banner = document.getElementById('status-banner');
+  if((j.decisions_with_setup_identity||0)===0){
+    banner.className='banner';
+    banner.innerHTML='<b>Waiting for setup_identity in journal.</b> Codex shipped <code>core/setup_identity.py</code>; supervisor restart picks it up. '+j.decisions_scanned+' decisions предшествуют этому коду.';
+  } else {
+    banner.className='banner ok';
+    banner.textContent='setup_identity active — '+j.decisions_with_setup_identity+'/'+j.decisions_scanned+' decisions tagged, '+j.distinct_setups+' distinct setups.';
+  }
+  document.getElementById('setup-meta').textContent='Distinct setups: '+j.distinct_setups+' • Decisions scanned: '+j.decisions_scanned;
+  const tb = document.querySelector('#setup-table tbody');
+  if(!(j.setups||[]).length){
+    tb.innerHTML='<tr><td colspan="6" class="muted">No setup_identity rows yet. Restart supervisor to pick up Codex aggregator change.</td></tr>';
+    return;
+  }
+  tb.innerHTML = j.setups.slice(0,30).map(s => `
+    <tr>
+      <td><code>${s.setup_id}</code></td>
+      <td><span class="pill cand">${s.status||'candidate'}</span></td>
+      <td>${s.decisions}</td>
+      <td>${fmt(s.winrate_pct)}%</td>
+      <td>${fmt(s.net_pnl)}</td>
+      <td class="muted">${s.last_seen||'—'}</td>
+    </tr>
+  `).join('');
+}
+async function loadCost(){
+  const r = await fetch('/research/cost-benchmark?limit=500');
+  if(!r.ok){ return; }
+  const j = await r.json();
+  document.getElementById('cost-meta').textContent='Total trades: '+j.sample_trades+' • Avg cost/trade: $'+fmt(j.all.avg_cost_per_trade)+' • Drag: '+fmt(j.all.cost_drag_pct_of_gross)+'%';
+  const rows = [{key:'ALL',...j.all}, ...(j.by_session||[]).map(r=>({...r,key:'session: '+r.key})), ...(j.by_direction||[]).map(r=>({...r,key:'dir: '+r.key}))];
+  document.querySelector('#cost-table tbody').innerHTML = rows.map(r => `
+    <tr>
+      <td>${r.key}</td>
+      <td>${r.trades}</td>
+      <td>$${fmt(r.avg_cost_per_trade)}</td>
+      <td>${fmt(r.avg_spread_at_send)}</td>
+      <td>${fmt(r.cost_drag_pct_of_gross)}%</td>
+    </tr>
+  `).join('');
+}
+loadSetups(); loadCost();
+</script>
+</body></html>
+"""
 
 
 @app.get("/ui/research/profit-lab", response_class=HTMLResponse)

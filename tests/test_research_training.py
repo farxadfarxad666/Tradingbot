@@ -7,6 +7,7 @@ from xauusd_system.research.dataset import TrainingExample
 from xauusd_system.research.features import build_feature_row
 from xauusd_system.research.labeling import label_future_return
 from xauusd_system.research.profit_lab import evaluate_promotions
+from xauusd_system.research.strategy_lab_v2 import build_strategy_lab_v2_report
 from xauusd_system.research.strategy_miner import mine_strategy_candidates
 from xauusd_system.research.training import build_training_profile
 
@@ -84,3 +85,21 @@ def test_profit_lab_builds_trade_and_no_trade_verdicts() -> None:
     assert promotions[0].promotion_verdict in {"promote", "shadow", "reject"}
     assert promotions[0].avg_window_winrate_pct >= 0.0
     assert promotions[0].tested_windows >= 1
+
+
+def test_strategy_lab_v2_validates_mined_candidates_report_only() -> None:
+    report = build_strategy_lab_v2_report(
+        candles=_candles(420),
+        output_path=None,
+        top_n=1,
+        stride_bars=4,
+        min_forward_sample=1,
+        min_profit_factor=0.0,
+        min_avg_points=-999.0,
+    )
+
+    assert report["status"] == "strategy-lab-v2-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["strategy_miner_candidates_checked"] == 1
+    assert report["candidates"]
+    assert report["candidates"][0]["grid"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from xauusd_system.core.setup_identity import build_setup_identity
 from xauusd_system.config import AgentWeights
 from xauusd_system.models import AgentDecision, Bias, CompositeSignal, RiskLevel, TradeAction, TradingHorizon
 
@@ -56,6 +57,14 @@ class SignalAggregator:
         forecast = self._forecast(valid_decisions, round(score, 2), horizon)
         action = TradeAction(str(forecast["action"]))
         forecast_score = float(forecast["score"])
+        forecast["setup_identity"] = build_setup_identity(
+            symbol=symbol,
+            action=action,
+            score=forecast_score,
+            forecast=forecast,
+            decisions=valid_decisions,
+            observed_at=now,
+        )
         return CompositeSignal(
             symbol=symbol,
             action=action,
