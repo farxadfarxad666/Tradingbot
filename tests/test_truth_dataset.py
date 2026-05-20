@@ -19,6 +19,7 @@ from xauusd_system.research.historical_replay import (
     build_historical_replay_report,
     build_historical_replay_walk_forward_report,
 )
+from xauusd_system.research.mean_reversion_replay import build_mean_reversion_replay_report
 from xauusd_system.research.realized_meta_filter import build_realized_meta_filter_report
 from xauusd_system.research.score_calibration import build_score_calibration_report
 from xauusd_system.research.state_overlay import build_state_overlay_report
@@ -47,6 +48,34 @@ def _meta_candles(count: int = 80) -> list[Candle]:
                 close - 0.1,
                 close + 1.2,
                 close - 0.2,
+                close,
+                1000,
+            )
+        )
+    return rows
+
+
+def _range_reversion_candles(count: int = 420) -> list[Candle]:
+    start = datetime(2026, 5, 19, 0, 0, tzinfo=timezone.utc)
+    rows: list[Candle] = []
+    for index in range(count):
+        phase = index % 24
+        offset = 0.0
+        if phase in {8, 9}:
+            offset = -1.8
+        elif phase in {10, 11}:
+            offset = 1.0
+        elif phase in {18, 19}:
+            offset = 1.8
+        elif phase in {20, 21}:
+            offset = -1.0
+        close = 100.0 + offset
+        rows.append(
+            Candle(
+                start + timedelta(minutes=15 * index),
+                close + 0.05,
+                close + 0.18,
+                close - 0.18,
                 close,
                 1000,
             )
@@ -651,6 +680,32 @@ def test_combo_veto_simulator_is_report_only_and_uses_train_split(tmp_path) -> N
     assert report["candidate_vetoes"][0]["combo"]["action"] == "SELL"
     assert report["candidate_vetoes"][0]["combo"]["score_bucket"] == "90+"
     assert report["simulation"]["top_1"]["all"]["after_veto"]["net_pnl"] > report["baseline"]["all"]["net_pnl"]
+
+
+def test_mean_reversion_replay_reports_vwap_zscore_candidates() -> None:
+    report = build_mean_reversion_replay_report(
+        candles=_range_reversion_candles(),
+        output_path=None,
+        warmup_bars=120,
+        stride_bars=1,
+        cooldown_bars=2,
+        horizon_bars=8,
+        tp_points=60,
+        sl_points=80,
+        z_window=40,
+        entry_z=1.5,
+        vwap_sigma=1.0,
+        min_session_bars=4,
+        min_promotion_sample=5,
+    )
+
+    assert report["status"] == "mean-reversion-replay-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["candidate_votes"] > 0
+    assert "baseline" in report
+    assert report["by_action"]
+    assert report["by_session"]
+    assert report["parameter_sweep"]
 
 
 def test_state_overlay_reports_regime_performance_without_live_integration() -> None:

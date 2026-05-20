@@ -4,6 +4,7 @@ from .ai_technical import AITechnicalAgent
 from .business import BusinessAgentReport, business_agent_manifest, build_business_agents
 from .fundamental import FundamentalAgent
 from .gold_regime import GoldRegimeAgent
+from .mean_reversion import MeanReversionAgent
 from .model_ranked_indicators import ModelRankedIndicatorAgent
 from .political import PoliticalAgent
 from .rectangle_breakout import RectangleBreakoutAgent
@@ -22,6 +23,7 @@ __all__ = [
     "RectangleBreakoutAgent",
     "VolatilityRegimeAgent",
     "CorrelationVetoAgent",
+    "MeanReversionAgent",
     "AITechnicalAgent",
     "AIFundamentalAgent",
     "AIMacroPoliticalAgent",
