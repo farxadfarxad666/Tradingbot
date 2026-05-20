@@ -512,7 +512,13 @@ class AutonomousTraderLoop:
         connector = MT5Connector(self.app_config.symbol.symbol_candidates)
         try:
             connector.connect()
-            return connector.send_order(trade_request)
+            return connector.send_order(
+                trade_request,
+                max_retries=int(getattr(self.app_config.risk, "mt5_send_max_retries", 0) or 0),
+                deviation_step_points=int(
+                    getattr(self.app_config.risk, "mt5_retry_deviation_step_points", 5) or 5
+                ),
+            )
         except Exception as exc:
             message = f"mt5 execution exception: {type(exc).__name__}: {exc}"
             append_runtime_alert("mt5_execution_exception", message, severity="error", symbol=self.loop_config.symbol)

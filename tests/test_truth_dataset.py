@@ -13,6 +13,7 @@ from xauusd_system.research.meta_filter import (
     build_meta_filter_walk_forward_report,
     score_meta_candidate,
 )
+from xauusd_system.research.combo_veto_simulator import build_combo_veto_simulator_report
 from xauusd_system.research.historical_replay import (
     build_historical_replay_grid_report,
     build_historical_replay_report,
@@ -59,13 +60,17 @@ def _insert_decision(
     decision_id: int = 1,
     order_id: str = "order-1",
     created_at: str = "2026-05-19T10:00:10+00:00",
+    action: str = "BUY",
+    score: float = 80.0,
+    confidence: float = 80.0,
+    regime: str = "gold_bull_trend_soft",
 ) -> None:
     payload = {
         "signal": {
             "agent_decisions": [
                 {
                     "agent": "technical",
-                    "bias": "BUY",
+                    "bias": action,
                     "confidence": 70,
                     "risk_level": "MEDIUM",
                     "reason": "test technical",
@@ -73,11 +78,11 @@ def _insert_decision(
                 },
                 {
                     "agent": "gold_regime",
-                    "bias": "BUY",
+                    "bias": action,
                     "confidence": 64,
                     "risk_level": "MEDIUM",
                     "reason": "test regime",
-                    "metadata": {"regime": "gold_bull_trend_soft"},
+                    "metadata": {"regime": regime},
                 },
             ]
         },
@@ -99,9 +104,9 @@ def _insert_decision(
             "GOLD",
             100.0,
             0.2,
-            "BUY",
-            80.0,
-            80,
+            action,
+            score,
+            confidence,
             "MEDIUM",
             1,
             0.01,
@@ -580,6 +585,72 @@ def test_score_calibration_reports_score_vs_realized_pnl(tmp_path) -> None:
     assert report["score_buckets"]
     assert report["calibration_curve"]
     assert report["isotonic"]["available"] is False
+
+
+def test_combo_veto_simulator_is_report_only_and_uses_train_split(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    samples = [
+        (1, "2026-05-19T10:00:10+00:00", "SELL", 95.0, "gold_bear_trend_strong", -10.0),
+        (2, "2026-05-19T10:15:10+00:00", "SELL", 95.0, "gold_bear_trend_strong", -12.0),
+        (3, "2026-05-19T12:00:10+00:00", "BUY", 75.0, "gold_bull_trend_soft", 20.0),
+        (4, "2026-05-19T10:30:10+00:00", "SELL", 95.0, "gold_bear_trend_strong", -8.0),
+        (5, "2026-05-19T12:30:10+00:00", "BUY", 75.0, "gold_bull_trend_soft", 15.0),
+    ]
+    with journal._connect() as conn:
+        for decision_id, created_at, action, score, regime, profit in samples:
+            order_id = f"order-{decision_id}"
+            position_id = f"pos-{decision_id}"
+            _insert_decision(
+                conn,
+                decision_id=decision_id,
+                order_id=order_id,
+                created_at=created_at,
+                action=action,
+                score=score,
+                regime=regime,
+            )
+            _insert_deal(
+                conn,
+                ticket=f"entry-{decision_id}",
+                order_id=order_id,
+                position_id=position_id,
+                deal_time=created_at.replace(":10+00:00", ":20+00:00"),
+                action=action,
+                entry="IN",
+                price=100.0,
+            )
+            _insert_deal(
+                conn,
+                ticket=f"exit-{decision_id}",
+                order_id=f"exit-{decision_id}",
+                position_id=position_id,
+                deal_time=created_at.replace(":10+00:00", ":50+00:00"),
+                action="BUY" if action == "SELL" else "SELL",
+                entry="OUT",
+                price=99.0 if profit > 0 else 101.0,
+                profit=profit,
+                magic=0,
+                comment="[tp]" if profit > 0 else "[sl]",
+            )
+        conn.commit()
+    journal.sync_trade_outcomes_from_deals(symbol="GOLD")
+
+    report = build_combo_veto_simulator_report(
+        journal_path=journal.path,
+        output_path=None,
+        min_combo_sample=2,
+        bad_winrate_pct=45.0,
+        train_fraction=0.6,
+    )
+
+    assert report["status"] == "combo-veto-simulator-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["trade_outcomes"] == 5
+    assert report["candidate_vetoes"]
+    assert report["candidate_vetoes"][0]["combo"]["session"] == "london"
+    assert report["candidate_vetoes"][0]["combo"]["action"] == "SELL"
+    assert report["candidate_vetoes"][0]["combo"]["score_bucket"] == "90+"
+    assert report["simulation"]["top_1"]["all"]["after_veto"]["net_pnl"] > report["baseline"]["all"]["net_pnl"]
 
 
 def test_state_overlay_reports_regime_performance_without_live_integration() -> None:

@@ -658,6 +658,57 @@ def test_risk_engine_consecutive_loss_breaker_disabled_by_default() -> None:
     assert "consecutive-loss circuit breaker" not in (risk.reason or "")
 
 
+def test_execution_guard_baseline_uses_median(monkeypatch, tmp_path) -> None:
+    """Rolling baseline = median of recent decision spreads in journal."""
+    import sqlite3
+    from xauusd_system.core import execution_guard
+
+    db = tmp_path / "trades.sqlite3"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE decisions (id INTEGER PRIMARY KEY, spread REAL)")
+    spreads = [0.4, 0.5, 0.5, 0.6, 0.5, 2.5]  # 2.5 is the shock; median = 0.5
+    conn.executemany("INSERT INTO decisions(spread) VALUES (?)", [(s,) for s in spreads])
+    conn.commit()
+    conn.close()
+
+    baseline = execution_guard.rolling_spread_baseline(lookback=10, journal_path=db)
+    assert baseline == 0.5
+
+
+def test_execution_guard_records_and_reads_shock(tmp_path) -> None:
+    from datetime import datetime, timezone
+    from xauusd_system.core.execution_guard import ShockRecord, load_recent_shock, record_shock
+
+    p = tmp_path / "shock.json"
+    rec = ShockRecord(
+        occurred_at=datetime(2026, 5, 20, 10, 0, tzinfo=timezone.utc),
+        baseline_spread=0.5, observed_spread=1.5, multiplier=3.0,
+    )
+    record_shock(rec, p)
+    loaded = load_recent_shock(p)
+    assert loaded is not None
+    assert loaded.observed_spread == 1.5
+    assert loaded.multiplier == 3.0
+
+
+def test_execution_guard_cooldown_window() -> None:
+    from datetime import datetime, timezone, timedelta
+    from xauusd_system.core.execution_guard import ShockRecord, is_in_cooldown
+
+    now = datetime(2026, 5, 20, 12, 0, tzinfo=timezone.utc)
+    fresh = ShockRecord(occurred_at=now - timedelta(seconds=60),
+                        baseline_spread=0.5, observed_spread=1.5, multiplier=3.0)
+    old = ShockRecord(occurred_at=now - timedelta(seconds=1000),
+                      baseline_spread=0.5, observed_spread=1.5, multiplier=3.0)
+    in_cd, remaining = is_in_cooldown(fresh, cooldown_seconds=900, now=now)
+    assert in_cd is True
+    assert remaining > 0
+    in_cd2, _ = is_in_cooldown(old, cooldown_seconds=900, now=now)
+    assert in_cd2 is False
+    in_cd3, _ = is_in_cooldown(None, cooldown_seconds=900)
+    assert in_cd3 is False
+
+
 def test_risk_engine_news_blackout_window_blocks_entry_around_release() -> None:
     """Hard ±N-minute blackout around USD HIGH-impact release blocks entries.
 

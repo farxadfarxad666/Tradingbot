@@ -4,6 +4,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from xauusd_system.config import RiskConfig, SymbolConfig
+from xauusd_system.core.execution_guard import (
+    ShockRecord,
+    is_in_cooldown,
+    load_recent_shock,
+    record_shock,
+    rolling_spread_baseline,
+)
 from xauusd_system.core.news_window import NewsWindow, default as _default_news_window
 from xauusd_system.models import (
     AccountState,
@@ -61,6 +68,51 @@ class RiskEngine:
                         ),
                         controls=[f"news_blackout: {hit.event.event} {hit.minutes_to_event:+.1f}min"],
                     )
+
+        # Execution circuit breaker — spread shock detection + cooldown.
+        # If the current tick spread is `multiplier × rolling baseline` over
+        # the last N journal decisions, record the shock and reject new
+        # entries for `cooldown_seconds`. Reads/writes a small state file
+        # so cooldown persists across trader_loop iterations and process
+        # restarts. 0 multiplier disables.
+        shock_multiplier = float(getattr(self.risk_config, "spread_shock_multiplier", 0.0) or 0.0)
+        if shock_multiplier > 0:
+            existing_shock = load_recent_shock()
+            cooldown_s = int(getattr(self.risk_config, "spread_shock_cooldown_seconds", 0) or 0)
+            in_cooldown, remaining = is_in_cooldown(existing_shock, cooldown_s)
+            if in_cooldown:
+                return RiskDecision(
+                    False,
+                    TradeAction.NO_TRADE,
+                    (
+                        f"spread-shock cooldown: {remaining:.0f}s remaining "
+                        f"(last shock {existing_shock.observed_spread:.5f} vs baseline "
+                        f"{existing_shock.baseline_spread:.5f} at "
+                        f"{existing_shock.occurred_at.isoformat()})"
+                    ),
+                    controls=["spread_shock_cooldown"],
+                )
+            lookback = int(getattr(self.risk_config, "spread_shock_lookback", 100) or 100)
+            baseline = rolling_spread_baseline(lookback)
+            current_spread = float(snapshot.tick.spread or 0.0)
+            if baseline and baseline > 0 and current_spread > shock_multiplier * baseline:
+                shock = ShockRecord(
+                    occurred_at=datetime.now(timezone.utc),
+                    baseline_spread=baseline,
+                    observed_spread=current_spread,
+                    multiplier=current_spread / baseline,
+                )
+                record_shock(shock)
+                return RiskDecision(
+                    False,
+                    TradeAction.NO_TRADE,
+                    (
+                        f"spread shock detected: current={current_spread:.5f} "
+                        f"baseline={baseline:.5f} (×{current_spread / baseline:.2f}, "
+                        f"trigger ×{shock_multiplier:.2f}) — cooldown {cooldown_s}s"
+                    ),
+                    controls=[f"spread_shock_trigger: x{current_spread / baseline:.2f}"],
+                )
 
         if self.risk_config.block_high_impact_news and snapshot.macro.high_impact_event_now:
             return RiskDecision(

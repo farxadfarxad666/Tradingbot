@@ -57,7 +57,19 @@ class MT5Connector:
             for row in rows
         ]
 
-    def send_order(self, request: TradeRequest) -> ExecutionResult:
+    def send_order(
+        self,
+        request: TradeRequest,
+        *,
+        max_retries: int = 0,
+        deviation_step_points: int = 5,
+    ) -> ExecutionResult:
+        """Send a TradeRequest with optional REQUOTE/RESEND retry.
+
+        `max_retries=0` keeps legacy fail-fast behaviour. Each retry bumps
+        `deviation` by `deviation_step_points` to absorb the price move
+        and re-quotes the live tick before retrying. Round-3 audit #7.
+        """
         mt5 = self._require_mt5()
         symbol = self._require_symbol()
         preflight_error = _trade_preflight_error(mt5)
@@ -70,6 +82,7 @@ class MT5Connector:
         order_type = mt5.ORDER_TYPE_BUY if request.action.value == "BUY" else mt5.ORDER_TYPE_SELL
         price = tick.ask if request.action.value == "BUY" else tick.bid
         spread_at_send = float(tick.ask) - float(tick.bid)
+        base_deviation = 20
         trade_request = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
@@ -78,7 +91,7 @@ class MT5Connector:
             "price": price,
             "sl": request.stop_loss,
             "tp": request.take_profit,
-            "deviation": 20,
+            "deviation": base_deviation,
             "magic": 260427,
             "comment": request.comment,
             "type_time": mt5.ORDER_TIME_GTC,
@@ -109,28 +122,59 @@ class MT5Connector:
                 order_check_retcode=check_retcode,
                 order_check_comment=check_comment,
             )
-        try:
-            result = mt5.order_send(trade_request)
-        except Exception as exc:
-            return ExecutionResult(
-                False,
-                None,
-                f"order_send exception: {type(exc).__name__}: {exc}",
-                requested_price=float(price),
-                latency_ms=_latency_ms(started),
-                spread_at_send=spread_at_send,
-                order_check_retcode=check_retcode,
-                order_check_comment=check_comment,
+        # Retry-capable send loop. On REQUOTE/PRICE_OFF/PRICE_CHANGED we
+        # re-quote the live tick, bump deviation, and retry up to
+        # max_retries times. Other retcodes fail fast as before.
+        retryable_codes = {
+            getattr(mt5, "TRADE_RETCODE_REQUOTE", 10004),
+            getattr(mt5, "TRADE_RETCODE_PRICE_OFF", 10021),
+            getattr(mt5, "TRADE_RETCODE_PRICE_CHANGED", 10020),
+        }
+        attempts_max = max(0, int(max_retries))
+        result = None
+        retry_notes: list[str] = []
+        last_send_comment = ""
+        last_send_retcode = 0
+        for attempt in range(attempts_max + 1):
+            try:
+                result = mt5.order_send(trade_request)
+            except Exception as exc:
+                return ExecutionResult(
+                    False,
+                    None,
+                    f"order_send exception: {type(exc).__name__}: {exc}",
+                    requested_price=float(price),
+                    latency_ms=_latency_ms(started),
+                    spread_at_send=spread_at_send,
+                    order_check_retcode=check_retcode,
+                    order_check_comment=check_comment,
+                )
+            last_send_retcode = _retcode(result)
+            last_send_comment = _comment(result)
+            if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
+                break
+            if attempt >= attempts_max or last_send_retcode not in retryable_codes:
+                break
+            # Retry: re-quote, bump deviation, refresh price.
+            refreshed_tick = mt5.symbol_info_tick(symbol)
+            if refreshed_tick is None:
+                break
+            price = refreshed_tick.ask if request.action.value == "BUY" else refreshed_tick.bid
+            trade_request["price"] = price
+            trade_request["deviation"] = int(trade_request["deviation"]) + max(1, int(deviation_step_points))
+            retry_notes.append(
+                f"retry#{attempt+1} after rc={last_send_retcode} dev->{trade_request['deviation']}"
             )
         latency_ms = _latency_ms(started)
-        send_retcode = _retcode(result)
-        send_comment = _comment(result)
+        send_retcode = last_send_retcode
+        send_comment = last_send_comment
         filled_price = _filled_price(result)
+        retry_suffix = (" | " + "; ".join(retry_notes)) if retry_notes else ""
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
             return ExecutionResult(
                 False,
                 None,
-                f"order_send failed: {result}",
+                f"order_send failed: {result}{retry_suffix}",
                 requested_price=float(price),
                 filled_price=filled_price,
                 slippage=_slippage(request.action.value, float(price), filled_price),
@@ -144,7 +188,7 @@ class MT5Connector:
         return ExecutionResult(
             True,
             str(result.order),
-            "order accepted",
+            "order accepted" + retry_suffix,
             requested_price=float(price),
             filled_price=filled_price,
             slippage=_slippage(request.action.value, float(price), filled_price),

@@ -88,6 +88,11 @@ class RiskConfigPatchRequest(BaseModel):
     consecutive_loss_lot_reduction: float | None = Field(default=None, ge=0.05, le=1.0)
     tick_volume_breakout_multiplier: float | None = Field(default=None, ge=0.0, le=10.0)
     tick_volume_lookback_bars: int | None = Field(default=None, ge=2, le=200)
+    spread_shock_multiplier: float | None = Field(default=None, ge=0.0, le=10.0)
+    spread_shock_lookback: int | None = Field(default=None, ge=10, le=2000)
+    spread_shock_cooldown_seconds: int | None = Field(default=None, ge=0, le=86400)
+    mt5_send_max_retries: int | None = Field(default=None, ge=0, le=5)
+    mt5_retry_deviation_step_points: int | None = Field(default=None, ge=1, le=200)
 
 
 class RiskModeRequest(BaseModel):
