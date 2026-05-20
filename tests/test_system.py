@@ -606,6 +606,97 @@ def test_risk_engine_direction_ensemble_allows_when_quorum_agrees() -> None:
     assert "direction ensemble veto" not in (risk.reason or "")
 
 
+def test_risk_engine_news_blackout_window_blocks_entry_around_release() -> None:
+    """Hard ±N-minute blackout around USD HIGH-impact release blocks entries.
+
+    Independent of the boolean MacroState flags (which can lag).
+    """
+    from datetime import datetime, timezone
+    from xauusd_system.core.news_window import NewsWindow, NewsEvent
+
+    snapshot = MockMarketData().snapshot()
+    tick_time = snapshot.tick.time
+    if tick_time.tzinfo is None:
+        tick_time = tick_time.replace(tzinfo=timezone.utc)
+    nfp_time = tick_time + timedelta(minutes=10)  # release in 10 min
+    fake_window = NewsWindow(events=[
+        NewsEvent(time=nfp_time, currency="USD", impact="HIGH", event="NFP / Employment Situation")
+    ])
+
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            news_blackout_minutes=30,
+            block_high_impact_news=True,
+        ),
+    )
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["test"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    engine = RiskEngine(config.symbol, config.risk, news_window=fake_window)
+    risk = engine.evaluate(signal, snapshot, account)
+
+    assert not risk.allowed, f"news blackout must reject: {risk.reason}"
+    assert "news blackout" in (risk.reason or "")
+    assert "NFP" in (risk.reason or "")
+
+
+def test_risk_engine_news_blackout_disabled_when_zero_minutes() -> None:
+    """news_blackout_minutes=0 disables the gate entirely."""
+    from datetime import timezone
+    from xauusd_system.core.news_window import NewsWindow, NewsEvent
+
+    snapshot = MockMarketData().snapshot()
+    nfp_time = snapshot.tick.time + timedelta(minutes=1)
+    if nfp_time.tzinfo is None:
+        nfp_time = nfp_time.replace(tzinfo=timezone.utc)
+    fake_window = NewsWindow(events=[
+        NewsEvent(time=nfp_time, currency="USD", impact="HIGH", event="CPI")
+    ])
+
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, news_blackout_minutes=0))
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["test"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    engine = RiskEngine(config.symbol, config.risk, news_window=fake_window)
+    risk = engine.evaluate(signal, snapshot, account)
+
+    assert "news blackout" not in (risk.reason or "")
+
+
+def test_risk_engine_news_blackout_allows_when_far_from_event() -> None:
+    """Outside ±N minutes the gate is silent."""
+    from datetime import timezone
+    from xauusd_system.core.news_window import NewsWindow, NewsEvent
+
+    snapshot = MockMarketData().snapshot()
+    far_event = snapshot.tick.time + timedelta(hours=6)
+    if far_event.tzinfo is None:
+        far_event = far_event.replace(tzinfo=timezone.utc)
+    fake_window = NewsWindow(events=[
+        NewsEvent(time=far_event, currency="USD", impact="HIGH", event="FOMC")
+    ])
+
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, news_blackout_minutes=30))
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["test"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    engine = RiskEngine(config.symbol, config.risk, news_window=fake_window)
+    risk = engine.evaluate(signal, snapshot, account)
+
+    assert "news blackout" not in (risk.reason or "")
+
+
 def test_risk_engine_regime_adaptive_tp_scales_down_in_mixed_regime() -> None:
     """gold_regime NEUTRAL or low-confidence → TP multiplier × mixed_factor."""
     config = AppConfig()

@@ -35,6 +35,24 @@ def test_order_send_lock_reclaims_stale_lock(tmp_path) -> None:
     lock.release()
 
 
+def test_order_send_lock_release_does_not_delete_new_owner(tmp_path) -> None:
+    path = tmp_path / "order_send.lock"
+    first = _OrderSendLock(path, stale_seconds=1)
+    second = _OrderSendLock(path, stale_seconds=1)
+
+    assert first.acquire() is True
+    stale_payload = json.loads(path.read_text(encoding="utf-8"))
+    stale_payload["created_at"] = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    path.write_text(json.dumps(stale_payload), encoding="utf-8")
+    assert second.acquire() is True
+
+    first.release()
+    assert path.exists()
+
+    second.release()
+    assert not path.exists()
+
+
 def test_live_safety_blocks_dangerous_real_account_risk(monkeypatch) -> None:
     alerts = []
     monkeypatch.setattr("xauusd_system.trader_loop.append_runtime_alert", lambda *args, **kwargs: alerts.append((args, kwargs)))

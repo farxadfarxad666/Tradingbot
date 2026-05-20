@@ -604,6 +604,66 @@ def test_broker_reconciliation_separates_matched_and_orphan_bot_entries(tmp_path
     assert report["net_pnl"] == -8.0
 
 
+def test_trade_journal_syncs_closed_trade_outcomes_to_decisions(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    base = TradingEngine(AppConfig()).evaluate_once(snapshot, AccountState(balance=10_000.0, equity=10_000.0))
+    accepted = replace(
+        base,
+        signal=replace(base.signal, action=TradeAction.BUY, score=90.0),
+        risk=RiskDecision(
+            allowed=True,
+            action=TradeAction.BUY,
+            reason="risk checks passed",
+            lot_size=0.01,
+            stop_loss=snapshot.tick.ask - 5.0,
+            take_profit=snapshot.tick.ask + 5.0,
+            risk_amount=5.0,
+        ),
+        execution=ExecutionResult(True, "order-linked", "order accepted"),
+    )
+    decision_id = journal.record_decision(snapshot, accepted, "test")
+    now = datetime.now(timezone.utc)
+    for ticket, order_id, position_id, entry, profit, commission, comment in (
+        ("linked-entry", "order-linked", "pos-linked", "IN", 0.0, -0.1, "xauusd-system"),
+        ("linked-exit", "exit-linked", "pos-linked", "OUT", 12.0, -0.2, "[tp]"),
+        ("orphan-entry", "order-orphan", "pos-orphan", "IN", 0.0, -0.1, "xauusd-system"),
+        ("orphan-exit", "exit-orphan", "pos-orphan", "OUT", -20.0, -0.2, "[sl]"),
+        ("open-entry", "order-open", "pos-open", "IN", 0.0, -0.1, "xauusd-system"),
+    ):
+        journal.record_deal_event(
+            source="test",
+            ticket=ticket,
+            order_id=order_id,
+            position_id=position_id,
+            deal_time=now,
+            symbol="GOLD",
+            action="BUY" if entry == "IN" else "SELL",
+            entry=entry,
+            volume=0.01,
+            price=2300.0,
+            profit=profit,
+            commission=commission,
+            magic=260427 if entry == "IN" else 0,
+            comment=comment,
+        )
+
+    sync = journal.sync_trade_outcomes_from_deals(symbol="GOLD")
+    analytics = journal.trade_outcome_analytics(symbol="GOLD")
+
+    assert sync["linked_closed_positions"] == 1
+    assert sync["orphan_entries"] == 2
+    assert sync["open_positions"] == 0
+    assert analytics["total"] == 1
+    assert analytics["wins"] == 1
+    item = analytics["items"][0]
+    assert item["decision_id"] == decision_id
+    assert item["position_id"] == "pos-linked"
+    assert item["entry_order_id"] == "order-linked"
+    assert item["net_pnl"] == 11.7
+    assert item["exit_reason"] == "take_profit"
+
+
 def test_broker_reconciliation_current_only_ignores_stale_sync_positions(tmp_path) -> None:
     journal = TradeJournal(tmp_path / "journal.sqlite3")
     now = datetime.now(timezone.utc)

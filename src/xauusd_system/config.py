@@ -113,6 +113,15 @@ class RiskConfig:
     # journal behavior with and without LLM input without changing keys or
     # restarting. Default False = legacy behavior (provider-tag gated).
     disable_ai_agents: bool = False
+    # Hard news blackout window in minutes around high-impact USD releases
+    # (CPI / NFP / FOMC / PCE / PPI / GDP). 0 = disabled. When > 0,
+    # trader_loop rejects entries within ±N minutes of any matching event
+    # in the loaded economic calendar regardless of the boolean
+    # `high_impact_event_now/_soon` flags, which can lag the actual release
+    # time by several minutes. FundingPips-style 10 min minimum is the
+    # baseline; 30 min mirrors the spread/slippage spike empirically
+    # observed for XAUUSD in published prop-firm case studies.
+    news_blackout_minutes: int = 30
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -155,6 +164,7 @@ class RiskConfig:
             technical_sell_threshold=self.technical_sell_threshold,
             tp_multiplier_mixed_regime_factor=self.tp_multiplier_mixed_regime_factor,
             disable_ai_agents=self.disable_ai_agents,
+            news_blackout_minutes=self.news_blackout_minutes,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

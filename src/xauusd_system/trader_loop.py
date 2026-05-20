@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -621,10 +622,15 @@ class _OrderSendLock:
         self.path = path
         self.stale_seconds = stale_seconds
         self.acquired = False
+        self.lock_id = uuid.uuid4().hex
 
     def acquire(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"pid": os.getpid(), "created_at": datetime.now(timezone.utc).isoformat()}
+        payload = {
+            "pid": os.getpid(),
+            "lock_id": self.lock_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
         while True:
             try:
                 descriptor = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -645,8 +651,12 @@ class _OrderSendLock:
         if not self.acquired:
             return
         try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or payload.get("lock_id") != self.lock_id:
+                self.acquired = False
+                return
             self.path.unlink(missing_ok=True)
-        except OSError:
+        except (OSError, json.JSONDecodeError):
             pass
         self.acquired = False
 

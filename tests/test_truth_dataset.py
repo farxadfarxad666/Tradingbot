@@ -7,6 +7,17 @@ from datetime import datetime, timedelta, timezone
 from xauusd_system.journal import TradeJournal
 from xauusd_system.models import Candle
 from xauusd_system.research.daily_replay import build_daily_replay_report
+from xauusd_system.research.meta_filter import (
+    MetaFilterFeatures,
+    build_meta_filter_report,
+    build_meta_filter_walk_forward_report,
+    score_meta_candidate,
+)
+from xauusd_system.research.historical_replay import (
+    build_historical_replay_report,
+    build_historical_replay_walk_forward_report,
+)
+from xauusd_system.research.realized_meta_filter import build_realized_meta_filter_report
 from xauusd_system.research.triple_barrier_replay import label_triple_barrier
 from xauusd_system.research.truth_dataset import build_truth_dataset
 
@@ -21,7 +32,31 @@ def _candles() -> list[Candle]:
     ]
 
 
-def _insert_decision(conn: sqlite3.Connection, *, decision_id: int = 1, order_id: str = "order-1") -> None:
+def _meta_candles(count: int = 80) -> list[Candle]:
+    start = datetime(2026, 5, 19, 9, 0, tzinfo=timezone.utc)
+    rows: list[Candle] = []
+    for index in range(count):
+        close = 100.0 + index * 0.05
+        rows.append(
+            Candle(
+                start + timedelta(minutes=15 * index),
+                close - 0.1,
+                close + 1.2,
+                close - 0.2,
+                close,
+                1000,
+            )
+        )
+    return rows
+
+
+def _insert_decision(
+    conn: sqlite3.Connection,
+    *,
+    decision_id: int = 1,
+    order_id: str = "order-1",
+    created_at: str = "2026-05-19T10:00:10+00:00",
+) -> None:
     payload = {
         "signal": {
             "agent_decisions": [
@@ -56,7 +91,7 @@ def _insert_decision(conn: sqlite3.Connection, *, decision_id: int = 1, order_id
         """,
         (
             decision_id,
-            "2026-05-19T10:00:10+00:00",
+            created_at,
             "test",
             "GOLD",
             100.0,
@@ -254,3 +289,197 @@ def test_daily_replay_deduplicates_repeated_agent_votes_per_candle(tmp_path) -> 
     assert dedup["technical"]["total"] == 1
     assert dedup["technical"]["wins"] == 1
     assert raw["technical"]["total"] == 2
+
+
+def test_meta_filter_takes_clean_aligned_signal_and_skips_mixed() -> None:
+    clean = MetaFilterFeatures(
+        agent="technical",
+        action="BUY",
+        confidence=80,
+        agreement_count=2,
+        conflict_count=0,
+        gold_regime="gold_bull_trend_soft",
+        gold_regime_bias="BUY",
+        gold_regime_confidence=64,
+        session="overlap",
+        atr_percentile=50,
+        support_distance_points=120,
+        resistance_distance_points=140,
+        news_state="none",
+        spread_points=25,
+    )
+    mixed = MetaFilterFeatures(
+        agent="technical",
+        action="BUY",
+        confidence=55,
+        agreement_count=0,
+        conflict_count=1,
+        gold_regime="gold_mixed_reclaim_soft",
+        gold_regime_bias="NEUTRAL",
+        gold_regime_confidence=0,
+        session="rollover",
+        atr_percentile=90,
+        support_distance_points=20,
+        resistance_distance_points=25,
+        news_state="soon",
+        spread_points=60,
+    )
+
+    assert score_meta_candidate(clean).decision == "TAKE"
+    skipped = score_meta_candidate(mixed)
+    assert skipped.decision == "SKIP"
+    assert any("mixed_or_weak_gold_regime" in reason for reason in skipped.reasons)
+
+
+def test_meta_filter_report_keeps_ambiguous_out_of_winrate_and_rejects_low_sample(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    with journal._connect() as conn:
+        _insert_decision(conn, decision_id=1, order_id="order-1", created_at="2026-05-19T10:00:10+00:00")
+        conn.commit()
+
+    report = build_meta_filter_report(
+        day="2026-05-19",
+        journal_path=journal.path,
+        candles=_candles(),
+        output_path=None,
+        horizon_bars=3,
+        tp_points=100,
+        sl_points=20,
+        min_confidence=50,
+        take_threshold=0.0,
+        min_promotion_sample=80,
+    )
+
+    assert report["promotion_verdict"] == "reject"
+    assert "sample too small" in report["promotion_rationale"]
+    assert report["baseline"]["ambiguous"] >= 1
+    assert report["baseline"]["wins"] == 0
+    assert report["baseline"]["winrate_ex_ambiguous_pct"] is None
+
+
+def test_meta_filter_report_builds_baseline_and_filtered_metrics(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    with journal._connect() as conn:
+        _insert_decision(conn, decision_id=1, order_id="order-1", created_at="2026-05-19T10:00:10+00:00")
+        _insert_decision(conn, decision_id=2, order_id="order-2", created_at="2026-05-19T10:15:10+00:00")
+        conn.commit()
+
+    report = build_meta_filter_report(
+        day="2026-05-19",
+        journal_path=journal.path,
+        candles=_meta_candles(),
+        output_path=None,
+        horizon_bars=8,
+        tp_points=80,
+        sl_points=80,
+        min_confidence=50,
+        take_threshold=0.60,
+    )
+
+    assert report["status"] == "meta-filter-ready"
+    assert report["data_coverage"]["candidate_votes"] >= 2
+    assert "baseline" in report
+    assert "filtered" in report
+    assert report["method"]["live_integration"] == "disabled"
+
+
+def test_meta_filter_walk_forward_reports_period_failures(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    with journal._connect() as conn:
+        _insert_decision(conn, decision_id=1, order_id="order-1", created_at="2026-05-19T10:00:10+00:00")
+        conn.commit()
+
+    report = build_meta_filter_walk_forward_report(
+        journal_path=journal.path,
+        candles=_meta_candles(),
+        output_path=None,
+        periods={"forward": ("2026-05-19T00:00:00+00:00", "2026-05-20T00:00:00+00:00")},
+        horizon_bars=8,
+        min_promotion_sample=80,
+    )
+
+    assert report["status"] == "meta-filter-walk-forward-ready"
+    assert report["promotion_verdict"] == "reject"
+    assert "forward" in report["periods"]
+    assert report["method"]["live_integration"] == "disabled"
+
+
+def test_historical_replay_builds_report_only_proxy_samples() -> None:
+    report = build_historical_replay_report(
+        candles=_meta_candles(340),
+        output_path=None,
+        warmup_bars=220,
+        horizon_bars=8,
+        tp_points=80,
+        sl_points=80,
+        min_promotion_sample=20,
+    )
+
+    assert report["status"] == "historical-replay-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["method"]["candidate_source"] == "synthetic_proxy_votes_from_closed_candles"
+    assert report["data_coverage"]["candidate_votes"] > 0
+    assert "baseline" in report
+    assert "filtered" in report
+    assert report["examples"][0]["agent"] == "historical_technical_proxy"
+
+
+def test_historical_replay_walk_forward_stays_report_only() -> None:
+    report = build_historical_replay_walk_forward_report(
+        candles=_meta_candles(340),
+        output_path=None,
+        periods={"forward": ("2026-05-19T00:00:00+00:00", "2026-05-23T00:00:00+00:00")},
+        warmup_bars=220,
+        horizon_bars=8,
+        tp_points=80,
+        sl_points=80,
+        min_promotion_sample=20,
+    )
+
+    assert report["status"] == "historical-replay-walk-forward-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert "forward" in report["periods"]
+
+
+def test_realized_meta_filter_uses_trade_outcomes_not_triple_barrier(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    with journal._connect() as conn:
+        _insert_decision(conn, decision_id=1, order_id="order-1", created_at="2026-05-19T10:00:10+00:00")
+        _insert_deal(
+            conn,
+            ticket="entry-linked",
+            order_id="order-1",
+            position_id="pos-1",
+            deal_time="2026-05-19T10:15:00+00:00",
+            action="BUY",
+            entry="IN",
+            price=100.0,
+        )
+        _insert_deal(
+            conn,
+            ticket="exit-linked",
+            order_id="order-exit",
+            position_id="pos-1",
+            deal_time="2026-05-19T10:45:00+00:00",
+            action="SELL",
+            entry="OUT",
+            price=101.0,
+            profit=10.0,
+            magic=0,
+            comment="[tp]",
+        )
+        conn.commit()
+    journal.sync_trade_outcomes_from_deals(symbol="GOLD")
+
+    report = build_realized_meta_filter_report(
+        journal_path=journal.path,
+        output_path=None,
+        min_promotion_sample=1,
+        target_winrate_pct=60,
+    )
+
+    assert report["status"] == "realized-meta-filter-ready"
+    assert report["method"]["source"] == "trade_outcomes joined to decisions.payload_json"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["source_trades"] == 1
+    assert report["baseline"]["net_pnl"] == 19.6
