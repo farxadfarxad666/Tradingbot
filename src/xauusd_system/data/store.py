@@ -33,12 +33,16 @@ class MarketDataStore:
             rows = list(csv.DictReader(handle))
         if not rows:
             return 0
+        existing = self._price_count(symbol, timeframe)
+        if self.backend == "postgres" and existing > len(rows):
+            return existing
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.cursor()
+            cursor.execute(
                 self._param_sql("DELETE FROM prices WHERE symbol = %s AND timeframe = %s"),
                 (symbol, timeframe),
             )
-            connection.executemany(
+            cursor.executemany(
                 self._param_sql("""
                 INSERT INTO prices
                 (symbol, timeframe, time, open, high, low, close, tick_volume)
@@ -67,9 +71,13 @@ class MarketDataStore:
         rows = self._read_csv_if_exists(path)
         if not rows:
             return 0
+        existing = self._table_count("fundamentals")
+        if self.backend == "postgres" and existing > len(rows):
+            return existing
         with self._connect() as connection:
-            connection.execute("DELETE FROM fundamentals")
-            connection.executemany(
+            cursor = connection.cursor()
+            cursor.execute("DELETE FROM fundamentals")
+            cursor.executemany(
                 self._param_sql("""
                 INSERT INTO fundamentals
                 (time, dxy_trend, us10y_trend, real_yield_trend, fed_bias, inflation_surprise, jobs_surprise)
@@ -97,9 +105,13 @@ class MarketDataStore:
         rows = self._read_csv_if_exists(path)
         if not rows:
             return 0
+        existing = self._table_count("political")
+        if self.backend == "postgres" and existing > len(rows):
+            return existing
         with self._connect() as connection:
-            connection.execute("DELETE FROM political")
-            connection.executemany(
+            cursor = connection.cursor()
+            cursor.execute("DELETE FROM political")
+            cursor.executemany(
                 self._param_sql("""
                 INSERT INTO political
                 (time, regime, safe_haven_pressure, note)
@@ -124,9 +136,13 @@ class MarketDataStore:
         rows = self._read_csv_if_exists(path)
         if not rows:
             return 0
+        existing = self._table_count("economic_calendar")
+        if self.backend == "postgres" and existing > len(rows):
+            return existing
         with self._connect() as connection:
-            connection.execute("DELETE FROM economic_calendar")
-            connection.executemany(
+            cursor = connection.cursor()
+            cursor.execute("DELETE FROM economic_calendar")
+            cursor.executemany(
                 self._param_sql("""
                 INSERT INTO economic_calendar
                 (time, currency, impact, event, actual, forecast, previous, source)
@@ -151,9 +167,11 @@ class MarketDataStore:
 
     def counts(self) -> dict[str, int]:
         with self._connect() as connection:
+            cursor = connection.cursor()
             counts: dict[str, int] = {}
             for table in TABLES:
-                row = connection.execute(f"SELECT COUNT(*) AS count FROM {table}").fetchone()
+                cursor.execute(f"SELECT COUNT(*) AS count FROM {table}")
+                row = cursor.fetchone()
                 counts[table] = _count_value(row)
             return counts
 
@@ -167,7 +185,8 @@ class MarketDataStore:
 
     def latest_fundamental(self) -> dict[str, Any] | None:
         with self._connect() as connection:
-            row = connection.execute(
+            cursor = connection.cursor()
+            cursor.execute(
                 """
                 SELECT time, dxy_trend, us10y_trend, real_yield_trend,
                        fed_bias, inflation_surprise, jobs_surprise
@@ -175,34 +194,39 @@ class MarketDataStore:
                 ORDER BY time DESC
                 LIMIT 1
                 """
-            ).fetchone()
+            )
+            row = cursor.fetchone()
         return _row_to_dict(row) if row else None
 
     def political_rows(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
-            rows = connection.execute(
+            cursor = connection.cursor()
+            cursor.execute(
                 """
                 SELECT time, regime, safe_haven_pressure, note
                 FROM political
                 ORDER BY time
                 """
-            ).fetchall()
+            )
+            rows = cursor.fetchall()
         return [_row_to_dict(row) for row in rows]
 
     def calendar_rows(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
-            rows = connection.execute(
+            cursor = connection.cursor()
+            cursor.execute(
                 """
                 SELECT time, currency, impact, event, actual, forecast, previous, source
                 FROM economic_calendar
                 ORDER BY time
                 """
-            ).fetchall()
+            )
+            rows = cursor.fetchall()
         return [_row_to_dict(row) for row in rows]
 
     @classmethod
     def central_configured(cls) -> bool:
-        return bool(os.getenv("DATABASE_URL"))
+        return bool(_database_url_from_env(DEFAULT_SQLITE_PATH))
 
     @staticmethod
     def _read_csv_if_exists(path: str | Path) -> list[dict[str, str]]:
@@ -214,7 +238,8 @@ class MarketDataStore:
 
     def _init_db(self) -> None:
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.cursor()
+            cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS prices (
                     symbol TEXT NOT NULL,
@@ -229,7 +254,7 @@ class MarketDataStore:
                 )
                 """
             )
-            connection.execute(
+            cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS fundamentals (
                     time TEXT PRIMARY KEY,
@@ -242,7 +267,7 @@ class MarketDataStore:
                 )
                 """
             )
-            connection.execute(
+            cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS political (
                     time TEXT NOT NULL,
@@ -253,7 +278,7 @@ class MarketDataStore:
                 )
                 """
             )
-            connection.execute(
+            cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS economic_calendar (
                     time TEXT NOT NULL,
@@ -282,6 +307,23 @@ class MarketDataStore:
         connection.row_factory = sqlite3.Row
         return connection
 
+    def _price_count(self, symbol: str, timeframe: str) -> int:
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            cursor.execute(
+                self._param_sql("SELECT COUNT(*) AS count FROM prices WHERE symbol = %s AND timeframe = %s"),
+                (symbol, timeframe),
+            )
+            return _count_value(cursor.fetchone())
+
+    def _table_count(self, table: str) -> int:
+        if table not in TABLES:
+            raise ValueError(f"unknown market data table: {table}")
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            cursor.execute(f"SELECT COUNT(*) AS count FROM {table}")
+            return _count_value(cursor.fetchone())
+
     def _param_sql(self, query: str) -> str:
         return query.replace("%s", "?") if self.backend == "sqlite" else query
 
@@ -293,7 +335,28 @@ class MarketDataStore:
 def _database_url_from_env(path: str | Path) -> str | None:
     if Path(path) != DEFAULT_SQLITE_PATH:
         return None
-    return os.getenv("DATABASE_URL") or None
+    return os.getenv("DATABASE_URL") or _database_url_from_dotenv()
+
+
+def _database_url_from_dotenv() -> str | None:
+    for directory in (Path.cwd(), *Path.cwd().parents):
+        env_path = directory / ".env"
+        if not env_path.exists():
+            continue
+        try:
+            lines = env_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            name, value = stripped.split("=", 1)
+            if name.strip() != "DATABASE_URL":
+                continue
+            value = value.strip().strip('"').strip("'")
+            return value or None
+    return None
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
