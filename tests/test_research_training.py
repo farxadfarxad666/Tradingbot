@@ -31,6 +31,24 @@ def _candles(count: int = 240) -> list[Candle]:
     return rows
 
 
+def _m1_from(candles: list[Candle], minutes_per_bar: int = 60) -> list[Candle]:
+    rows: list[Candle] = []
+    for candle in candles:
+        for minute in range(minutes_per_bar):
+            close = candle.close + minute * 0.01
+            rows.append(
+                Candle(
+                    time=candle.time + timedelta(minutes=minute),
+                    open=close - 0.01,
+                    high=close + 0.05,
+                    low=close - 0.05,
+                    close=close,
+                    tick_volume=100,
+                )
+            )
+    return rows
+
+
 def test_feature_builder_creates_technical_macro_political_features() -> None:
     candles = _candles()
 
@@ -104,6 +122,48 @@ def test_strategy_lab_v2_validates_mined_candidates_report_only() -> None:
     assert report["data_coverage"]["strategy_miner_candidates_checked"] == 1
     assert report["candidates"]
     assert report["candidates"][0]["grid"]
+
+
+def test_strategy_lab_v2_uses_m1_labels_when_available() -> None:
+    candles = _candles(420)
+    report = build_strategy_lab_v2_report(
+        candles=candles,
+        m1_candles=_m1_from(candles),
+        output_path=None,
+        top_n=1,
+        stride_bars=16,
+        min_forward_sample=1,
+        min_profit_factor=0.0,
+        min_avg_points=-999.0,
+    )
+
+    assert report["method"]["label_timeframe"] == "M1"
+    assert report["method"]["m1_or_tick_data"] == "m1_csv"
+    assert report["data_coverage"]["m1_candles"] > report["data_coverage"]["candles"]
+    examples = report["candidates"][0]["grid"][0]["examples"]
+    assert examples
+    assert examples[0]["label_timeframe"] == "M1"
+
+
+def test_strategy_lab_v2_excludes_entries_outside_m1_coverage() -> None:
+    candles = _candles(420)
+    report = build_strategy_lab_v2_report(
+        candles=candles,
+        m1_candles=_m1_from(candles[-20:]),
+        output_path=None,
+        top_n=1,
+        stride_bars=16,
+        min_forward_sample=1,
+        min_profit_factor=0.0,
+        min_avg_points=-999.0,
+    )
+
+    assert report["method"]["label_timeframe"] == "M1"
+    assert report["data_coverage"]["m1_coverage_note"]
+    examples = report["candidates"][0]["grid"][0]["examples"]
+    assert all(item["label_timeframe"] == "M1" for item in examples)
+    if examples:
+        assert examples[0]["time"] >= candles[-20].time.isoformat()
 
 
 def test_promotion_gate_marks_unproven_setups_not_live_allowed() -> None:

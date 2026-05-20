@@ -117,7 +117,7 @@ class GoldStrategyLabRequest(BaseModel):
     from_date: str = "2021-04-27"
     to_date: str = "2026-04-30"
     refresh_mt5_prices: bool = True
-    timeframe: Literal["M5", "M15", "H1", "H4", "D1"] = "M15"
+    timeframe: Literal["M1", "M5", "M15", "H1", "H4", "D1"] = "M15"
     prices_output: str = "data/raw/xauusd_prices.csv"
     output_path: str = "artifacts/gold_strategy_blueprint.json"
 

@@ -40,7 +40,9 @@ def build_strategy_lab_v2_report(
     prices_path: str | Path = "data/raw/xauusd_prices.csv",
     fundamentals_path: str | Path = "data/raw/fundamentals.csv",
     political_path: str | Path = "data/raw/political.csv",
+    m1_prices_path: str | Path = "data/raw/xauusd_prices_m1.csv",
     candles: list[Candle] | None = None,
+    m1_candles: list[Candle] | None = None,
     output_path: str | Path | None = "artifacts/strategy_lab_v2.json",
     top_n: int = 5,
     stride_bars: int = 1,
@@ -59,6 +61,8 @@ def build_strategy_lab_v2_report(
     """
 
     price_rows = candles if candles is not None else load_price_csv(prices_path)
+    m1_rows = _load_optional_m1_candles(m1_prices_path, m1_candles)
+    label_coverage = _label_coverage(m1_rows)
     fundamentals = load_fundamental_csv(fundamentals_path) if Path(fundamentals_path).exists() else []
     politics = load_political_csv(political_path) if Path(political_path).exists() else []
     candidates = mine_strategy_candidates(
@@ -88,9 +92,13 @@ def build_strategy_lab_v2_report(
             min_profit_factor=min_profit_factor,
             min_avg_points=min_avg_points,
             point=point,
+            label_candles=m1_rows if m1_rows else price_rows,
+            label_horizon_multiplier=15 if m1_rows else 1,
+            label_coverage=label_coverage,
         )
         for candidate in candidates
     ]
+    label_timeframe = "M1" if m1_rows else "M15"
     report = {
         "status": "strategy-lab-v2-ready",
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -98,7 +106,9 @@ def build_strategy_lab_v2_report(
             "mode": "report_only_strict_triple_barrier_candidate_validation",
             "source": "Strategy Miner top candidates",
             "timeframe": "M15",
-            "m1_or_tick_data": "not_used",
+            "label_timeframe": label_timeframe,
+            "m1_or_tick_data": "m1_csv" if m1_rows else "not_available",
+            "m1_prices_path": str(m1_prices_path),
             "warmup_bars": warmup_bars,
             "stride_bars": stride_bars,
             "tp_sl_horizon_grid": [
@@ -115,6 +125,10 @@ def build_strategy_lab_v2_report(
             "candles": len(price_rows),
             "price_start": price_rows[0].time.isoformat() if price_rows else None,
             "price_end": price_rows[-1].time.isoformat() if price_rows else None,
+            "m1_candles": len(m1_rows),
+            "m1_price_start": m1_rows[0].time.isoformat() if m1_rows else None,
+            "m1_price_end": m1_rows[-1].time.isoformat() if m1_rows else None,
+            "m1_coverage_note": _m1_coverage_note(price_rows, m1_rows),
             "strategy_miner_candidates_checked": len(candidates),
         },
         "promotion_summary": {
@@ -146,6 +160,9 @@ def _candidate_report(
     min_profit_factor: float,
     min_avg_points: float,
     point: float,
+    label_candles: list[Candle],
+    label_horizon_multiplier: int,
+    label_coverage: tuple[datetime, datetime] | None,
 ) -> dict[str, Any]:
     if rule is None or cache is None:
         return {
@@ -171,6 +188,9 @@ def _candidate_report(
             tp_points=tp_points,
             sl_points=sl_points,
             point=point,
+            label_candles=label_candles,
+            label_horizon_multiplier=label_horizon_multiplier,
+            label_coverage=label_coverage,
         )
         split_metrics = {
             split: _metrics([row for row in rows if row["split"] == split])
@@ -235,6 +255,9 @@ def _candidate_rows(
     tp_points: float,
     sl_points: float,
     point: float,
+    label_candles: list[Candle],
+    label_horizon_multiplier: int,
+    label_coverage: tuple[datetime, datetime] | None,
 ) -> list[dict[str, Any]]:
     if len(candles) <= warmup_bars + horizon_bars:
         return []
@@ -243,6 +266,8 @@ def _candidate_rows(
     split_by_date = _has_calendar_splits(candles)
     for index in range(warmup_bars, stop, max(1, stride_bars)):
         candle = candles[index]
+        if label_coverage is not None and not _inside_label_coverage(candle.time, label_coverage):
+            continue
         features = build_feature_row(candles, index, fundamentals, politics, cache)
         features["hour_utc"] = float(candle.time.hour)
         features["trend_bull"] = 1.0 if features["ema50_distance"] > 0 and features["ema50_ema200_gap"] > 0 else 0.0
@@ -259,13 +284,13 @@ def _candidate_rows(
             point=point,
         )
         label = label_triple_barrier(
-            candles,
+            label_candles,
             entry_time=candle.time,
             action=direction,
             entry_price=candle.close,
             stop_loss=stop_loss,
             take_profit=take_profit,
-            horizon_bars=horizon_bars,
+            horizon_bars=horizon_bars * max(1, label_horizon_multiplier),
             point=point,
         )
         rows.append(
@@ -276,6 +301,7 @@ def _candidate_rows(
                 "setup": rule.key,
                 "action": direction,
                 "session": _session(candle.time),
+                "label_timeframe": "M1" if label_horizon_multiplier > 1 else "M15",
                 "entry_price": round(candle.close, 5),
                 "label": label.to_dict(),
                 "outcome": label.outcome,
@@ -326,3 +352,41 @@ def _promotion_verdict(
 
 def _setup_id(candidate: StrategyCandidate) -> str:
     return f"setup:v2:gold:{candidate.direction.lower()}:{candidate.rule_key}"
+
+
+def _load_optional_m1_candles(path: str | Path, candles: list[Candle] | None) -> list[Candle]:
+    if candles is not None:
+        return candles
+    target = Path(path)
+    if not target.exists():
+        return []
+    return _dedupe_candles(load_price_csv(target))
+
+
+def _dedupe_candles(candles: list[Candle]) -> list[Candle]:
+    by_time: dict[datetime, Candle] = {}
+    for candle in candles:
+        by_time[candle.time] = candle
+    return [by_time[key] for key in sorted(by_time)]
+
+
+def _label_coverage(m1_rows: list[Candle]) -> tuple[datetime, datetime] | None:
+    if not m1_rows:
+        return None
+    return m1_rows[0].time, m1_rows[-1].time
+
+
+def _inside_label_coverage(moment: datetime, coverage: tuple[datetime, datetime]) -> bool:
+    start, end = coverage
+    return start <= moment <= end
+
+
+def _m1_coverage_note(price_rows: list[Candle], m1_rows: list[Candle]) -> str | None:
+    if not m1_rows:
+        return "M1 CSV not found; labels use M15 scouting candles."
+    if price_rows and m1_rows[0].time > price_rows[0].time:
+        return (
+            f"M1 coverage starts at {m1_rows[0].time.isoformat()}, after M15 start "
+            f"{price_rows[0].time.isoformat()}; older setup candidates are excluded from M1 label metrics."
+        )
+    return None

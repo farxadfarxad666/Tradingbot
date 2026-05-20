@@ -20,6 +20,7 @@ class CollectionResult:
 
 
 TIMEFRAMES = {
+    "M1": "TIMEFRAME_M1",
     "M5": "TIMEFRAME_M5",
     "M15": "TIMEFRAME_M15",
     "H1": "TIMEFRAME_H1",
@@ -60,6 +61,9 @@ class MT5DataCollector:
                     )
                 rows.extend(chunk_rows)
                 chunk_start = chunk_end
+
+            rows_by_time = {int(row["time"]): row for row in rows}
+            rows = [rows_by_time[key] for key in sorted(rows_by_time)]
 
             output_path = Path(output)
             output_path.parent.mkdir(parents=True, exist_ok=True)
