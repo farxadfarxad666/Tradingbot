@@ -7,6 +7,7 @@ from xauusd_system.research.dataset import TrainingExample
 from xauusd_system.research.features import build_feature_row
 from xauusd_system.research.labeling import label_future_return
 from xauusd_system.research.profit_lab import evaluate_promotions
+from xauusd_system.research.promotion_gate import build_promotion_gate_report
 from xauusd_system.research.strategy_lab_v2 import build_strategy_lab_v2_report
 from xauusd_system.research.strategy_miner import mine_strategy_candidates
 from xauusd_system.research.training import build_training_profile
@@ -103,3 +104,41 @@ def test_strategy_lab_v2_validates_mined_candidates_report_only() -> None:
     assert report["data_coverage"]["strategy_miner_candidates_checked"] == 1
     assert report["candidates"]
     assert report["candidates"][0]["grid"]
+
+
+def test_promotion_gate_marks_unproven_setups_not_live_allowed() -> None:
+    strategy_lab = {
+        "status": "strategy-lab-v2-ready",
+        "generated_at": "2026-05-20T00:00:00Z",
+        "method": {"m1_or_tick_data": "not_used"},
+        "data_coverage": {"candles": 100},
+        "candidates": [
+            {
+                "setup_id": "setup:v2:gold:buy:test",
+                "rule_key": "test",
+                "direction": "BUY",
+                "description": "test setup",
+                "promotion_verdict": "shadow",
+                "promotion_rationale": "candidate passed strict report-only gate",
+                "best_config": {"tp_points": 100, "sl_points": 100, "horizon_bars": 16},
+                "grid": [
+                    {
+                        "splits": {
+                            "train": {"matured_count": 100, "winrate_ex_ambiguous_pct": 62.0},
+                            "validation": {"matured_count": 80, "winrate_ex_ambiguous_pct": 61.0},
+                            "forward": {"matured_count": 60, "winrate_ex_ambiguous_pct": 60.5},
+                        }
+                    }
+                ],
+            }
+        ],
+    }
+
+    report = build_promotion_gate_report(strategy_lab_report=strategy_lab, output_path=None)
+
+    assert report["status"] == "promotion-gate-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["summary"]["shadow_count"] == 1
+    assert report["summary"]["live_allowed_count"] == 0
+    assert report["setups"][0]["promotion_allowed_live"] is False
+    assert "m1_or_tick_validation_missing" in report["setups"][0]["warnings"]
