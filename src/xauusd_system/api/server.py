@@ -1085,6 +1085,8 @@ def dashboard_ui() -> str:
           <label>Shock cooldown sec<input id="shock-cooldown" type="number" step="60" min="0" max="86400" value="${text(risk?.spread_shock_cooldown_seconds ?? 900)}"></label>
           <label>MT5 send retries<input id="mt5-retries" type="number" step="1" min="0" max="5" value="${text(risk?.mt5_send_max_retries ?? 0)}"></label>
           <label>MT5 retry dev step pts<input id="mt5-dev-step" type="number" step="1" min="1" max="200" value="${text(risk?.mt5_retry_deviation_step_points ?? 5)}"></label>
+          <label>MTF D1 trend filter<input id="mtf-d1-enabled" type="checkbox" ${risk?.enable_mtf_d1_trend_filter ? 'checked' : ''}></label>
+          <label>MTF D1 EMA period<input id="mtf-d1-period" type="number" step="10" min="20" max="500" value="${text(risk?.mtf_d1_ema_period ?? 200)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -1159,6 +1161,8 @@ def dashboard_ui() -> str:
         spread_shock_cooldown_seconds: Number(document.getElementById('shock-cooldown').value),
         mt5_send_max_retries: Number(document.getElementById('mt5-retries').value),
         mt5_retry_deviation_step_points: Number(document.getElementById('mt5-dev-step').value),
+        enable_mtf_d1_trend_filter: document.getElementById('mtf-d1-enabled').checked,
+        mtf_d1_ema_period: Number(document.getElementById('mtf-d1-period').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';

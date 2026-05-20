@@ -93,6 +93,8 @@ class RiskConfigPatchRequest(BaseModel):
     spread_shock_cooldown_seconds: int | None = Field(default=None, ge=0, le=86400)
     mt5_send_max_retries: int | None = Field(default=None, ge=0, le=5)
     mt5_retry_deviation_step_points: int | None = Field(default=None, ge=1, le=200)
+    enable_mtf_d1_trend_filter: bool | None = None
+    mtf_d1_ema_period: int | None = Field(default=None, ge=20, le=500)
 
 
 class RiskModeRequest(BaseModel):

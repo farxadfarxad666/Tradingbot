@@ -161,6 +161,13 @@ class RiskConfig:
     # deviation by `mt5_retry_deviation_step_points` to absorb the move.
     mt5_send_max_retries: int = 0
     mt5_retry_deviation_step_points: int = 5
+    # MTF D1 trend filter (round-3 #4 + research MQL5 ICT Golden Confluence
+    # 2025: COMEX gold WR 54→67% with D1 alignment). When True, BUY entries
+    # are rejected when D1 close is below D1 EMA200; SELL entries rejected
+    # when D1 close is above D1 EMA200. Requires `candles_d1` in snapshot
+    # (LiveDataSource provides). Disabled by default to preserve back-compat.
+    enable_mtf_d1_trend_filter: bool = False
+    mtf_d1_ema_period: int = 200
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -215,6 +222,8 @@ class RiskConfig:
             spread_shock_cooldown_seconds=self.spread_shock_cooldown_seconds,
             mt5_send_max_retries=self.mt5_send_max_retries,
             mt5_retry_deviation_step_points=self.mt5_retry_deviation_step_points,
+            enable_mtf_d1_trend_filter=self.enable_mtf_d1_trend_filter,
+            mtf_d1_ema_period=self.mtf_d1_ema_period,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
