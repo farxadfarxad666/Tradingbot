@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -35,6 +36,14 @@ class LiveDataSource:
 
     def snapshot(self, symbol: str | None = None) -> MarketSnapshot:
         base = MT5DataCollector(self.config).live_snapshot(symbol=symbol)
+        macro = self._latest_macro()
+        # Inject live DXY trend from MT5. The CSV-backed macro path
+        # historically hardcoded dxy_trend=0.0 because FRED doesn't ship
+        # DXY directly, so CorrelationVetoAgent and the AI macro agents
+        # always saw zero. Live MT5 fetch is real-time and broker-aligned.
+        live_dxy = self._live_dxy_trend()
+        if live_dxy != 0.0:
+            macro = replace(macro, dxy_trend=live_dxy)
         return MarketSnapshot(
             symbol=base.symbol,
             tick=base.tick,
@@ -43,9 +52,21 @@ class LiveDataSource:
             candles_h1=base.candles_h1,
             candles_h4=getattr(base, "candles_h4", []),
             candles_d1=getattr(base, "candles_d1", []),
-            macro=self._latest_macro(),
+            macro=macro,
             political=self._latest_political(),
         )
+
+    def _live_dxy_trend(self) -> float:
+        try:
+            from xauusd_system.mt5_connector import MT5Connector
+            connector = MT5Connector(self.config.symbol.symbol_candidates)
+            try:
+                connector.connect()
+                return float(connector.dxy_trend())
+            finally:
+                connector.shutdown()
+        except Exception:
+            return 0.0
 
     def _latest_macro(self) -> MacroState:
         if not self.fundamentals_path.exists():

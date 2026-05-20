@@ -28,6 +28,9 @@ class FundamentalDataCollector:
         "inflation_surprise": "CPIAUCSL",
         "jobs_surprise": "PAYEMS",
     }
+    # NOTE: dxy_trend is NOT fetched from FRED. Real-time DXY is pulled
+    # directly from MT5 (live_source.py inject) — see comment on
+    # `dxy_trend=0.0` in _merge_points below.
 
     def collect(
         self,
