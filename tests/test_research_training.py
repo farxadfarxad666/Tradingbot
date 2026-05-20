@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from xauusd_system.models import Candle
@@ -9,6 +11,7 @@ from xauusd_system.research.forward_m1_lab import build_forward_m1_lab_report
 from xauusd_system.research.labeling import label_future_return
 from xauusd_system.research.profit_lab import evaluate_promotions
 from xauusd_system.research.promotion_gate import build_promotion_gate_report
+from xauusd_system.research.shadow_tracker import build_shadow_tracker_report
 from xauusd_system.research.strategy_lab_v2 import build_strategy_lab_v2_report
 from xauusd_system.research.strategy_miner import mine_strategy_candidates
 from xauusd_system.research.training import build_training_profile
@@ -212,3 +215,87 @@ def test_forward_m1_lab_ranks_without_promoting_live() -> None:
     assert report["method"]["live_integration"] == "disabled"
     assert report["method"]["promotion_policy"] == "never promoted from forward-only report; candidate/watch only"
     assert "setups" in report
+
+
+def test_shadow_tracker_labels_candidate_setup_decisions(tmp_path) -> None:
+    journal_path = tmp_path / "journal.sqlite3"
+    setup_id = "setup:v2:gold:buy:test"
+    entry_time = datetime(2026, 5, 20, 8, 0, tzinfo=timezone.utc)
+    with sqlite3.connect(journal_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE decisions (
+                id INTEGER PRIMARY KEY,
+                created_at TEXT,
+                source TEXT,
+                symbol TEXT,
+                price REAL,
+                action TEXT,
+                score REAL,
+                confidence REAL,
+                risk_allowed INTEGER,
+                stop_loss REAL,
+                take_profit REAL,
+                payload_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO decisions (
+                id, created_at, source, symbol, price, action, score, confidence,
+                risk_allowed, stop_loss, take_profit, payload_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                1,
+                entry_time.isoformat(),
+                "test",
+                "GOLD",
+                1800.0,
+                "BUY",
+                91.0,
+                0.82,
+                1,
+                1799.0,
+                1801.0,
+                json.dumps(
+                    {
+                        "signal": {
+                            "forecast": {
+                                "setup_identity": {
+                                    "setup_id": setup_id,
+                                }
+                            }
+                        },
+                        "risk": {"stop_loss": 1799.0, "take_profit": 1801.0},
+                    }
+                ),
+            ),
+        )
+
+    report = build_shadow_tracker_report(
+        journal_path=journal_path,
+        output_path=None,
+        candidate_setups=[
+            {
+                "setup_id": setup_id,
+                "status": "candidate",
+                "direction": "BUY",
+                "best_config": {"tp_points": 100, "sl_points": 100, "horizon_bars": 1},
+            }
+        ],
+        m1_candles=[
+            Candle(time=entry_time, open=1800.0, high=1800.1, low=1799.9, close=1800.0, tick_volume=100),
+            Candle(time=entry_time + timedelta(minutes=1), open=1800.0, high=1801.2, low=1799.9, close=1801.0, tick_volume=100),
+        ],
+        limit=10,
+    )
+
+    assert report["status"] == "shadow-tracker-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["matched_decisions"] == 1
+    assert report["summary"]["sample_count"] == 1
+    assert report["summary"]["wins"] == 1
+    assert report["by_setup"][0]["setup_id"] == setup_id
