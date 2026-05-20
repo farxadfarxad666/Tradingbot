@@ -112,7 +112,37 @@ class RiskEngine:
             if block_reason is not None:
                 return RiskDecision(False, TradeAction.NO_TRADE, block_reason, controls=[block_tag])
 
-        if abs(signal.score) < self.risk_config.min_signal_score:
+        # Preferred-session active gate: outside published high-WR windows
+        # (London open + NY overlap), require a higher score. Codex audit
+        # P1 + round-2 research #2 (MQL5 #770149: 62-72% WR in window vs
+        # 48-54% outside). When `preferred_session_hours_utc` is non-empty
+        # and current hour is outside, the effective min_signal_score is
+        # bumped by `outside_preferred_score_penalty`.
+        effective_min_score = float(self.risk_config.min_signal_score)
+        preferred_hours = tuple(self.risk_config.preferred_session_hours_utc or ())
+        if preferred_hours:
+            entry_hour = snapshot.tick.time.astimezone(timezone.utc).hour
+            if entry_hour not in set(preferred_hours):
+                penalty = float(getattr(self.risk_config, "outside_preferred_score_penalty", 0.0) or 0.0)
+                if penalty > 0:
+                    effective_min_score = self.risk_config.min_signal_score + penalty
+                    controls.append(
+                        f"outside_preferred_session hour={entry_hour:02d} UTC: "
+                        f"min_score {self.risk_config.min_signal_score:.0f}->{effective_min_score:.0f}"
+                    )
+
+        if abs(signal.score) < effective_min_score:
+            base_min = self.risk_config.min_signal_score
+            if abs(signal.score) >= base_min:
+                return RiskDecision(
+                    False,
+                    TradeAction.NO_TRADE,
+                    (
+                        f"outside-preferred-session score gate: |{signal.score}| < "
+                        f"{effective_min_score} (base {base_min} + penalty)"
+                    ),
+                    controls=controls,
+                )
             return RiskDecision(False, TradeAction.NO_TRADE, "signal score below threshold")
 
         # Direction ensemble override: SPOF protection (Codex audit P0 + Claude
