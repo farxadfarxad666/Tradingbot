@@ -23,6 +23,12 @@ class FundamentalPoint:
 
 class FundamentalDataCollector:
     fred_series_map = {
+        # 10-Year Treasury Constant Maturity Rate (daily). Previously
+        # `us10y_trend` was filled from `_treasury_daily_rate` which queries
+        # fiscaldata.gov's `avg_interest_rates` endpoint — that returns the
+        # MONTHLY AVERAGE interest rate paid on outstanding Treasury debt,
+        # NOT the daily 10Y yield. Wrong data source. DGS10 is the right one.
+        "us10y_trend": "DGS10",
         "real_yield_trend": "DFII10",
         "fed_bias": "DFF",
         "inflation_surprise": "CPIAUCSL",
@@ -39,9 +45,12 @@ class FundamentalDataCollector:
         to_date: str,
         output: str | Path = "data/raw/fundamentals.csv",
     ) -> int:
-        treasury_10y = self._treasury_daily_rate(from_date, to_date)
         fred_data = self._fred_series(from_date, to_date)
-        points = self._merge_points(treasury_10y, fred_data)
+        # us10y_trend now sourced from FRED `DGS10` via fred_data; the legacy
+        # fiscaldata `avg_interest_rates` endpoint (kept for backwards-compat
+        # callers) is no longer used by the merge path.
+        us10y_trend = fred_data.pop("us10y_trend", {}) or self._treasury_daily_rate(from_date, to_date)
+        points = self._merge_points(us10y_trend, fred_data)
         points = self._apply_bls_labor_snapshot(points)
         if not points:
             existing_rows = _existing_csv_rows(output)
