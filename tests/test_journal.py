@@ -28,6 +28,11 @@ def test_trade_journal_records_decision(tmp_path) -> None:
     assert "agent_votes" in explain[0]
     assert "risk_reason" in explain[0]
     assert explain[0]["forecast"]["contract_version"] == "signal-contract.v1"
+    identity = explain[0]["forecast"]["setup_identity"]
+    assert identity["contract_version"] == "setup-identity.v1"
+    assert identity["setup_id"].startswith("setup:v1:gold:")
+    assert identity["evidence_id"].startswith("evd_")
+    assert "agent_cluster_summary" in identity
     assert explain[0]["provenance"]["schema_version"] == "decision-payload.v2"
     assert explain[0]["provenance"]["source"] == "test"
 
