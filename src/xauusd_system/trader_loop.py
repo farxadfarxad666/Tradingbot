@@ -211,7 +211,11 @@ class AutonomousTraderLoop:
         if self.loop_config.live_order_cooldown_seconds <= 0:
             return None
         now = datetime.now(timezone.utc)
-        decisions = self.journal.latest(limit=200)
+        journal_instance_id = getattr(self.journal, "instance_id", None)
+        if journal_instance_id:
+            decisions = self.journal.latest(limit=200, instance_id=journal_instance_id)
+        else:
+            decisions = self.journal.latest(limit=200)
         for index, decision in enumerate(decisions):
             if decision.get("symbol") != self.loop_config.symbol:
                 continue
@@ -387,7 +391,11 @@ class AutonomousTraderLoop:
         return None
 
     def _live_quality_guard(self) -> ExecutionResult | None:
-        quality = self.journal.broker_reconciliation(current_only=True)
+        journal_instance_id = getattr(self.journal, "instance_id", None)
+        if journal_instance_id:
+            quality = self.journal.broker_reconciliation(current_only=True, instance_id=journal_instance_id)
+        else:
+            quality = self.journal.broker_reconciliation(current_only=True)
         if not isinstance(quality, dict):
             return None
         orphan_entries = int(quality.get("orphan_entry_count") or 0)
@@ -435,8 +443,9 @@ class AutonomousTraderLoop:
                         FROM deal_events
                         WHERE entry = 'OUT' AND magic = 260427 AND comment LIKE '%xauusd%'
                           AND deal_time >= ?
+                          AND instance_id = ?
                         """,
-                        (cutoff.isoformat(),),
+                        (cutoff.isoformat(), journal_instance_id or "local"),
                     ).fetchall()
                 pnl_by_pos: dict[str, float] = {}
                 for r in rows:

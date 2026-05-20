@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import asdict
@@ -15,24 +16,79 @@ from xauusd_system.models import MarketSnapshot
 DECISION_PAYLOAD_SCHEMA_VERSION = "decision-payload.v2"
 
 
+class _JournalConnection:
+    def __init__(self, connection: Any, backend: str) -> None:
+        object.__setattr__(self, "_connection", connection)
+        object.__setattr__(self, "backend", backend)
+
+    def __enter__(self) -> "_JournalConnection":
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> object:
+        result = self._connection.__exit__(exc_type, exc, tb)
+        self._connection.close()
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in {"_connection", "backend"}:
+            object.__setattr__(self, name, value)
+            return
+        if name == "row_factory" and self.backend == "postgres":
+            return
+        setattr(self._connection, name, value)
+
+    def execute(self, query: str, params: tuple[object, ...] | list[object] = ()):
+        return self._connection.execute(_param_sql(query, self.backend), params)
+
+    def executemany(self, query: str, params: list[tuple[object, ...]]):
+        if self.backend == "postgres":
+            cursor = self._connection.cursor()
+            cursor.executemany(_param_sql(query, self.backend), params)
+            return cursor
+        return self._connection.executemany(query, params)
+
+
 class TradeJournal:
-    def __init__(self, path: str | Path = "data/journal/trades.sqlite3") -> None:
+    def __init__(
+        self,
+        path: str | Path = "data/journal/trades.sqlite3",
+        *,
+        database_url: str | None = None,
+        instance_id: str | None = None,
+    ) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_url = database_url or _database_url_from_env(self.path)
+        self.backend = "postgres" if self.database_url else "sqlite"
+        self.instance_id = instance_id or _env_value("INSTANCE_ID") or "local"
+        if self.backend == "sqlite":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self):
+        if self.backend == "postgres":
+            try:
+                import psycopg
+                from psycopg.rows import dict_row
+            except ImportError as exc:  # pragma: no cover - deployment dependency
+                raise RuntimeError("DATABASE_URL requires psycopg; install with: python -m pip install 'psycopg[binary]'") from exc
+            return _JournalConnection(psycopg.connect(str(self.database_url), row_factory=dict_row), self.backend)
         connection = sqlite3.connect(self.path, timeout=30.0)
         connection.execute("PRAGMA busy_timeout = 30000")
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA synchronous = NORMAL")
-        return connection
+        return _JournalConnection(connection, self.backend)
 
     def record_decision(self, snapshot: MarketSnapshot, result: EngineResult, source: str) -> int:
         with self._connect() as connection:
+            returning = "RETURNING id" if self.backend == "postgres" else ""
             cursor = connection.execute(
-                """
+                f"""
                 INSERT INTO decisions (
+                    instance_id,
                     created_at,
                     source,
                     symbol,
@@ -59,9 +115,11 @@ class TradeJournal:
                     order_check_comment,
                     order_send_comment,
                     payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {returning}
                 """,
                 (
+                    self.instance_id,
                     datetime.now(timezone.utc).isoformat(),
                     source,
                     snapshot.symbol,
@@ -107,6 +165,9 @@ class TradeJournal:
                 ),
             )
             connection.commit()
+            if self.backend == "postgres":
+                row = cursor.fetchone()
+                return int(row["id"]) if row else 0
             return int(cursor.lastrowid)
 
     def record_execution_event(
@@ -130,9 +191,11 @@ class TradeJournal:
         order_send_comment: str | None = None,
     ) -> int:
         with self._connect() as connection:
+            returning = "RETURNING id" if self.backend == "postgres" else ""
             cursor = connection.execute(
-                """
+                f"""
                 INSERT INTO execution_events (
+                    instance_id,
                     created_at,
                     source,
                     symbol,
@@ -150,9 +213,11 @@ class TradeJournal:
                     order_send_retcode,
                     order_check_comment,
                     order_send_comment
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {returning}
                 """,
                 (
+                    self.instance_id,
                     datetime.now(timezone.utc).isoformat(),
                     source,
                     symbol,
@@ -173,6 +238,9 @@ class TradeJournal:
                 ),
             )
             connection.commit()
+            if self.backend == "postgres":
+                row = cursor.fetchone()
+                return int(row["id"]) if row else 0
             return int(cursor.lastrowid)
 
     def record_deal_event(
@@ -198,9 +266,34 @@ class TradeJournal:
     ) -> int:
         synced_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
+            conflict_sql = (
+                "ON CONFLICT(instance_id, ticket) DO UPDATE SET "
+                "synced_at = EXCLUDED.synced_at, "
+                "last_seen_sync_at = EXCLUDED.last_seen_sync_at, "
+                "source = EXCLUDED.source, "
+                "order_id = EXCLUDED.order_id, "
+                "position_id = EXCLUDED.position_id, "
+                "deal_time = EXCLUDED.deal_time, "
+                "symbol = EXCLUDED.symbol, "
+                "action = EXCLUDED.action, "
+                "entry = EXCLUDED.entry, "
+                "volume = EXCLUDED.volume, "
+                "price = EXCLUDED.price, "
+                "profit = EXCLUDED.profit, "
+                "commission = EXCLUDED.commission, "
+                "swap = EXCLUDED.swap, "
+                "magic = EXCLUDED.magic, "
+                "comment = EXCLUDED.comment, "
+                "raw_json = EXCLUDED.raw_json "
+                "RETURNING id"
+                if self.backend == "postgres"
+                else ""
+            )
+            verb = "INSERT INTO" if self.backend == "postgres" else "INSERT OR REPLACE INTO"
             cursor = connection.execute(
-                """
-                INSERT OR REPLACE INTO deal_events (
+                f"""
+                {verb} deal_events (
+                    instance_id,
                     ticket,
                     synced_at,
                     last_seen_sync_at,
@@ -219,9 +312,11 @@ class TradeJournal:
                     magic,
                     comment,
                     raw_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {conflict_sql}
                 """,
                 (
+                    self.instance_id,
                     ticket,
                     synced_at,
                     last_seen_sync_at,
@@ -243,15 +338,25 @@ class TradeJournal:
                 ),
             )
             connection.commit()
+            if self.backend == "postgres":
+                row = cursor.fetchone()
+                return int(row["id"]) if row else 0
             return int(cursor.lastrowid)
 
-    def latest(self, limit: int = 20, *, include_payload: bool = False) -> list[dict[str, object]]:
+    def latest(
+        self,
+        limit: int = 20,
+        *,
+        include_payload: bool = False,
+        instance_id: str | None = None,
+    ) -> list[dict[str, object]]:
         payload_column = ", payload_json" if include_payload else ""
+        where, params = _instance_where(instance_id)
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 f"""
-                SELECT id, created_at, source, symbol, price, spread, action, score,
+                SELECT id, instance_id, created_at, source, symbol, price, spread, action, score,
                        confidence, risk_level, risk_allowed, lot_size, stop_loss,
                        take_profit, execution_accepted, execution_order_id,
                        execution_message,
@@ -260,10 +365,11 @@ class TradeJournal:
                        order_check_comment, order_send_comment
                        {payload_column}
                 FROM decisions
+                {where}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (*params, limit),
             ).fetchall()
         decisions = [dict(row) for row in rows]
         if include_payload:
@@ -623,26 +729,34 @@ class TradeJournal:
             "items": items,
         }
 
-    def broker_reconciliation(self, *, current_only: bool = False) -> dict[str, object]:
+    def broker_reconciliation(self, *, current_only: bool = False, instance_id: str | None = None) -> dict[str, object]:
+        deal_instance_sql = "WHERE instance_id = ?" if instance_id is not None else ""
+        deal_params: tuple[object, ...] = (instance_id,) if instance_id is not None else ()
+        accepted_instance_sql = "AND instance_id = ?" if instance_id is not None else ""
+        accepted_params: tuple[object, ...] = (instance_id,) if instance_id is not None else ()
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             deal_rows = connection.execute(
-                """
+                f"""
                 SELECT id, ticket, synced_at, last_seen_sync_at, source, order_id, position_id, deal_time,
                        symbol, action, entry, volume, price, profit, commission,
-                       swap, magic, comment
+                       swap, magic, comment, instance_id
                 FROM deal_events
+                {deal_instance_sql}
                 ORDER BY deal_time ASC, id ASC
-                """
+                """,
+                deal_params,
             ).fetchall()
             accepted_rows = connection.execute(
-                """
-                SELECT id, created_at, source, symbol, action, score, execution_order_id
+                f"""
+                SELECT id, instance_id, created_at, source, symbol, action, score, execution_order_id
                 FROM decisions
                 WHERE execution_accepted = 1
                   AND action != 'NO_TRADE'
                   AND execution_order_id IS NOT NULL
-                """
+                  {accepted_instance_sql}
+                """,
+                accepted_params,
             ).fetchall()
 
         all_deals = [dict(row) for row in deal_rows]
@@ -715,34 +829,44 @@ class TradeJournal:
             "recent_orphan_entries": orphan_positions[-10:],
         }
 
-    def sync_trade_outcomes_from_deals(self, *, symbol: str | None = None, current_only: bool = False) -> dict[str, object]:
+    def sync_trade_outcomes_from_deals(
+        self,
+        *,
+        symbol: str | None = None,
+        current_only: bool = False,
+        instance_id: str | None = None,
+    ) -> dict[str, object]:
         """Persist realized closed-position PnL linked back to decisions.
 
         This is the production truth layer for research labels: strict bot entry
         deal -> decision execution_order_id -> position_id -> closed PnL.
         Orphan/manual/open positions are reported but not inserted.
         """
-
+        effective_instance_id = instance_id if instance_id is not None else self.instance_id
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             deal_rows = connection.execute(
                 """
                 SELECT id, ticket, synced_at, last_seen_sync_at, source, order_id, position_id, deal_time,
                        symbol, action, entry, volume, price, profit, commission,
-                       swap, magic, comment
+                       swap, magic, comment, instance_id
                 FROM deal_events
+                WHERE instance_id = ?
                 ORDER BY deal_time ASC, id ASC
-                """
+                """,
+                (effective_instance_id,),
             ).fetchall()
             decision_rows = connection.execute(
                 """
-                SELECT id, created_at, source, symbol, action, score, execution_order_id
+                SELECT id, instance_id, created_at, source, symbol, action, score, execution_order_id
                 FROM decisions
                 WHERE execution_accepted = 1
                   AND action IN ('BUY', 'SELL')
                   AND execution_order_id IS NOT NULL
+                  AND instance_id = ?
                 ORDER BY created_at ASC, id ASC
-                """
+                """,
+                (effective_instance_id,),
             ).fetchall()
 
         all_deals = [dict(row) for row in deal_rows]
@@ -813,10 +937,36 @@ class TradeJournal:
 
         recorded_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
+            verb = "INSERT INTO" if self.backend == "postgres" else "INSERT OR REPLACE INTO"
+            conflict_sql = (
+                "ON CONFLICT(decision_id) DO UPDATE SET "
+                "instance_id = EXCLUDED.instance_id, "
+                "position_id = EXCLUDED.position_id, "
+                "entry_order_id = EXCLUDED.entry_order_id, "
+                "entry_ticket = EXCLUDED.entry_ticket, "
+                "entry_time = EXCLUDED.entry_time, "
+                "entry_price = EXCLUDED.entry_price, "
+                "exit_time = EXCLUDED.exit_time, "
+                "exit_price = EXCLUDED.exit_price, "
+                "action = EXCLUDED.action, "
+                "symbol = EXCLUDED.symbol, "
+                "volume = EXCLUDED.volume, "
+                "pnl = EXCLUDED.pnl, "
+                "commission = EXCLUDED.commission, "
+                "swap = EXCLUDED.swap, "
+                "net_pnl = EXCLUDED.net_pnl, "
+                "outcome = EXCLUDED.outcome, "
+                "exit_reason = EXCLUDED.exit_reason, "
+                "link_method = EXCLUDED.link_method, "
+                "recorded_at = EXCLUDED.recorded_at"
+                if self.backend == "postgres"
+                else ""
+            )
             for row in rows_to_insert:
                 connection.execute(
-                    """
-                    INSERT OR REPLACE INTO trade_outcomes (
+                    f"""
+                    {verb} trade_outcomes (
+                        instance_id,
                         decision_id,
                         position_id,
                         entry_order_id,
@@ -836,9 +986,11 @@ class TradeJournal:
                         exit_reason,
                         link_method,
                         recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    {conflict_sql}
                     """,
                     (
+                        self.instance_id,
                         row["decision_id"],
                         row["position_id"],
                         row["entry_order_id"],
@@ -862,10 +1014,11 @@ class TradeJournal:
                 )
             connection.commit()
 
-        analytics = self.trade_outcome_analytics(limit=100, symbol=symbol)
+        analytics = self.trade_outcome_analytics(limit=100, symbol=symbol, instance_id=effective_instance_id)
         return {
             "status": "trade-outcomes-synced",
             "symbol": symbol,
+            "instance_id": effective_instance_id,
             "current_only": current_only,
             "latest_sync_seen_at": latest_sync_seen_at,
             "strict_bot_entries": len(bot_entries),
@@ -875,10 +1028,24 @@ class TradeJournal:
             "analytics": analytics,
         }
 
-    def trade_outcome_analytics(self, limit: int = 100, *, symbol: str | None = None) -> dict[str, object]:
+    def trade_outcome_analytics(
+        self,
+        limit: int = 100,
+        *,
+        symbol: str | None = None,
+        instance_id: str | None = None,
+    ) -> dict[str, object]:
         limit = max(1, min(limit, 10_000))
-        where = "WHERE t.symbol = ?" if symbol else ""
-        params: tuple[object, ...] = (symbol,) if symbol else ()
+        clauses: list[str] = []
+        params_list: list[object] = []
+        if symbol:
+            clauses.append("t.symbol = ?")
+            params_list.append(symbol)
+        if instance_id is not None:
+            clauses.append("t.instance_id = ?")
+            params_list.append(instance_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params = tuple(params_list)
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             summary = connection.execute(
@@ -915,6 +1082,7 @@ class TradeJournal:
         return {
             "limit": limit,
             "symbol": symbol,
+            "instance_id": instance_id,
             "total": total,
             "returned": len(items),
             "wins": wins,
@@ -966,19 +1134,21 @@ class TradeJournal:
     def pending_outcomes(self, *, horizon_minutes: int, now: datetime | None = None, limit: int = 200) -> list[dict[str, object]]:
         current = now or datetime.now(timezone.utc)
         cutoff = current.timestamp() - horizon_minutes * 60
+        instance_filter = self.instance_id
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 """
-                SELECT d.id, d.created_at, d.symbol, d.price, d.action, d.score, d.risk_allowed
+                SELECT d.id, d.instance_id, d.created_at, d.symbol, d.price, d.action, d.score, d.risk_allowed
                 FROM decisions d
                 LEFT JOIN outcomes o
                   ON o.decision_id = d.id AND o.horizon_minutes = ?
                 WHERE o.id IS NULL
+                  AND d.instance_id = ?
                 ORDER BY d.id ASC
                 LIMIT ?
                 """,
-                (horizon_minutes, limit),
+                (horizon_minutes, instance_filter, limit),
             ).fetchall()
         return [
             dict(row)
@@ -997,18 +1167,33 @@ class TradeJournal:
         direction_correct: bool | None,
     ) -> int:
         with self._connect() as connection:
+            verb = "INSERT INTO" if self.backend == "postgres" else "INSERT OR REPLACE INTO"
+            conflict_sql = (
+                "ON CONFLICT(decision_id, horizon_minutes) DO UPDATE SET "
+                "instance_id = EXCLUDED.instance_id, "
+                "evaluated_at = EXCLUDED.evaluated_at, "
+                "price_after = EXCLUDED.price_after, "
+                "move_points = EXCLUDED.move_points, "
+                "direction_correct = EXCLUDED.direction_correct "
+                "RETURNING id"
+                if self.backend == "postgres"
+                else ""
+            )
             cursor = connection.execute(
-                """
-                INSERT OR REPLACE INTO outcomes (
+                f"""
+                {verb} outcomes (
+                    instance_id,
                     decision_id,
                     horizon_minutes,
                     evaluated_at,
                     price_after,
                     move_points,
                     direction_correct
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                {conflict_sql}
                 """,
                 (
+                    self.instance_id,
                     decision_id,
                     horizon_minutes,
                     evaluated_at.isoformat(),
@@ -1018,6 +1203,9 @@ class TradeJournal:
                 ),
             )
             connection.commit()
+            if self.backend == "postgres":
+                row = cursor.fetchone()
+                return int(row["id"]) if row else 0
             return int(cursor.lastrowid)
 
     def daily_report(self, day: str | None = None) -> dict[str, object]:
@@ -1175,11 +1363,14 @@ class TradeJournal:
         return stats
 
     def _init_db(self) -> None:
+        id_column = "SERIAL PRIMARY KEY" if self.backend == "postgres" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        instance_column = "TEXT NOT NULL" if self.backend == "postgres" else "TEXT NOT NULL DEFAULT 'local'"
         with self._connect() as connection:
             connection.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS decisions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {id_column},
+                    instance_id {instance_column},
                     created_at TEXT NOT NULL,
                     source TEXT NOT NULL,
                     symbol TEXT NOT NULL,
@@ -1213,6 +1404,7 @@ class TradeJournal:
                 connection,
                 "decisions",
                 {
+                    "instance_id": "TEXT NOT NULL DEFAULT 'local'",
                     "requested_price": "REAL",
                     "execution_message": "TEXT",
                     "filled_price": "REAL",
@@ -1226,9 +1418,10 @@ class TradeJournal:
                 },
             )
             connection.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS execution_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {id_column},
+                    instance_id {instance_column},
                     created_at TEXT NOT NULL,
                     source TEXT NOT NULL,
                     symbol TEXT NOT NULL,
@@ -1251,12 +1444,14 @@ class TradeJournal:
             )
             connection.execute("CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created_at)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_decisions_symbol ON decisions(symbol)")
+            _ensure_columns(connection, "execution_events", {"instance_id": "TEXT NOT NULL DEFAULT 'local'"})
             connection.execute("CREATE INDEX IF NOT EXISTS idx_execution_events_created ON execution_events(created_at)")
             connection.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS deal_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ticket TEXT NOT NULL UNIQUE,
+                    id {id_column},
+                    instance_id {instance_column},
+                    ticket TEXT NOT NULL,
                     synced_at TEXT NOT NULL,
                     source TEXT NOT NULL,
                     order_id TEXT,
@@ -1272,18 +1467,27 @@ class TradeJournal:
                     swap REAL NOT NULL,
                     magic INTEGER,
                     comment TEXT,
-                    raw_json TEXT
+                    raw_json TEXT,
+                    UNIQUE(instance_id, ticket)
                 )
                 """
             )
-            _ensure_columns(connection, "deal_events", {"last_seen_sync_at": "TEXT"})
+            _ensure_columns(
+                connection,
+                "deal_events",
+                {
+                    "instance_id": "TEXT NOT NULL DEFAULT 'local'",
+                    "last_seen_sync_at": "TEXT",
+                },
+            )
             connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_time ON deal_events(deal_time)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_symbol ON deal_events(symbol)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_deal_events_last_seen ON deal_events(last_seen_sync_at)")
             connection.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS outcomes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {id_column},
+                    instance_id {instance_column},
                     decision_id INTEGER NOT NULL,
                     horizon_minutes INTEGER NOT NULL,
                     evaluated_at TEXT NOT NULL,
@@ -1295,10 +1499,12 @@ class TradeJournal:
                 """
             )
             connection.execute("CREATE INDEX IF NOT EXISTS idx_outcomes_decision ON outcomes(decision_id)")
+            _ensure_columns(connection, "outcomes", {"instance_id": "TEXT NOT NULL DEFAULT 'local'"})
             connection.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS trade_outcomes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {id_column},
+                    instance_id {instance_column},
                     decision_id INTEGER NOT NULL UNIQUE,
                     position_id TEXT NOT NULL,
                     entry_order_id TEXT,
@@ -1324,6 +1530,7 @@ class TradeJournal:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_decision ON trade_outcomes(decision_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_position ON trade_outcomes(position_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_trade_outcomes_exit_time ON trade_outcomes(exit_time)")
+            _ensure_columns(connection, "trade_outcomes", {"instance_id": "TEXT NOT NULL DEFAULT 'local'"})
             connection.commit()
 
 
@@ -1728,8 +1935,21 @@ def _performance_row(key: str, label: str, items: list[dict[str, object]]) -> di
     }
 
 
-def _ensure_columns(connection: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
-    existing = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+def _ensure_columns(connection: _JournalConnection, table: str, columns: dict[str, str]) -> None:
+    if connection.backend == "postgres":
+        rows = connection.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = ?
+            """
+            ,
+            (table,),
+        ).fetchall()
+        existing = {str(row["column_name"]) for row in rows}
+    else:
+        existing = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
     for name, column_type in columns.items():
         if name not in existing:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {column_type}")
@@ -1747,3 +1967,45 @@ def _value_counts(values: object) -> dict[str, int]:
         else:
             counts[str(value)] += 1
     return dict(counts)
+
+
+def _param_sql(query: str, backend: str) -> str:
+    return query.replace("?", "%s") if backend == "postgres" else query
+
+
+def _instance_where(instance_id: str | None, *, alias: str | None = None) -> tuple[str, tuple[object, ...]]:
+    if instance_id is None:
+        return "", ()
+    column = f"{alias}.instance_id" if alias else "instance_id"
+    return f"WHERE {column} = ?", (instance_id,)
+
+
+def _env_value(name: str) -> str | None:
+    return os.getenv(name) or _value_from_dotenv(name)
+
+
+def _database_url_from_env(path: Path) -> str | None:
+    if path != Path("data/journal/trades.sqlite3"):
+        return None
+    return _env_value("DATABASE_URL")
+
+
+def _value_from_dotenv(name: str) -> str | None:
+    for directory in (Path.cwd(), *Path.cwd().parents):
+        env_path = directory / ".env"
+        if not env_path.exists():
+            continue
+        try:
+            lines = env_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            if key.strip() != name:
+                continue
+            value = value.strip().strip('"').strip("'")
+            return value or None
+    return None
