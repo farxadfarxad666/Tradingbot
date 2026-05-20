@@ -148,6 +148,19 @@ class RiskConfig:
     # 0 disables. Round-3 audit #6.
     tick_volume_breakout_multiplier: float = 0.0
     tick_volume_lookback_bars: int = 20
+    # MT5 execution circuit breaker (round-3 audit #7).
+    # When current tick spread > `spread_shock_multiplier × median(recent
+    # spreads, last N decisions)`, a shock event is recorded and the risk
+    # engine rejects new entries for `spread_shock_cooldown_seconds`
+    # following the event. 0 multiplier disables the gate entirely.
+    spread_shock_multiplier: float = 0.0
+    spread_shock_lookback: int = 100
+    spread_shock_cooldown_seconds: int = 900
+    # REQUOTE/RESEND retry behaviour for `mt5_connector.send_order`.
+    # 0 retries = legacy fail-fast. Each retry bumps the requested
+    # deviation by `mt5_retry_deviation_step_points` to absorb the move.
+    mt5_send_max_retries: int = 0
+    mt5_retry_deviation_step_points: int = 5
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -197,6 +210,11 @@ class RiskConfig:
             consecutive_loss_lot_reduction=self.consecutive_loss_lot_reduction,
             tick_volume_breakout_multiplier=self.tick_volume_breakout_multiplier,
             tick_volume_lookback_bars=self.tick_volume_lookback_bars,
+            spread_shock_multiplier=self.spread_shock_multiplier,
+            spread_shock_lookback=self.spread_shock_lookback,
+            spread_shock_cooldown_seconds=self.spread_shock_cooldown_seconds,
+            mt5_send_max_retries=self.mt5_send_max_retries,
+            mt5_retry_deviation_step_points=self.mt5_retry_deviation_step_points,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

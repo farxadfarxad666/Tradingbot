@@ -54,6 +54,7 @@ from xauusd_system.research.gold_strategy_lab import build_gold_strategy_bluepri
 from xauusd_system.research.indicator_discovery import build_indicator_discovery_report
 from xauusd_system.research.mixed_regime_report import build_mixed_regime_report
 from xauusd_system.research.auto_optimizer import optimize_live_profile, save_report as save_auto_optimizer_report
+from xauusd_system.research.combo_veto_simulator import build_combo_veto_simulator_report
 from xauusd_system.research.profit_lab import build_profit_lab_report
 from xauusd_system.research.strategy_miner import build_strategy_miner_report
 from xauusd_system.runtime_alerts import append_runtime_alert
@@ -1079,6 +1080,11 @@ def dashboard_ui() -> str:
           <label>Streak lot reducer<input id="streak-reducer" type="number" step="0.05" min="0.05" max="1.0" value="${text(risk?.consecutive_loss_lot_reduction ?? 0.25)}"></label>
           <label>Tick-vol breakout x (0=off)<input id="tick-vol-mult" type="number" step="0.1" min="0" max="10" value="${text(risk?.tick_volume_breakout_multiplier ?? 0)}"></label>
           <label>Tick-vol lookback bars<input id="tick-vol-lookback" type="number" step="1" min="2" max="200" value="${text(risk?.tick_volume_lookback_bars ?? 20)}"></label>
+          <label>Spread shock × (0=off)<input id="shock-mult" type="number" step="0.1" min="0" max="10" value="${text(risk?.spread_shock_multiplier ?? 0)}"></label>
+          <label>Spread shock lookback (N)<input id="shock-lookback" type="number" step="10" min="10" max="2000" value="${text(risk?.spread_shock_lookback ?? 100)}"></label>
+          <label>Shock cooldown sec<input id="shock-cooldown" type="number" step="60" min="0" max="86400" value="${text(risk?.spread_shock_cooldown_seconds ?? 900)}"></label>
+          <label>MT5 send retries<input id="mt5-retries" type="number" step="1" min="0" max="5" value="${text(risk?.mt5_send_max_retries ?? 0)}"></label>
+          <label>MT5 retry dev step pts<input id="mt5-dev-step" type="number" step="1" min="1" max="200" value="${text(risk?.mt5_retry_deviation_step_points ?? 5)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -1148,6 +1154,11 @@ def dashboard_ui() -> str:
         consecutive_loss_lot_reduction: Number(document.getElementById('streak-reducer').value),
         tick_volume_breakout_multiplier: Number(document.getElementById('tick-vol-mult').value),
         tick_volume_lookback_bars: Number(document.getElementById('tick-vol-lookback').value),
+        spread_shock_multiplier: Number(document.getElementById('shock-mult').value),
+        spread_shock_lookback: Number(document.getElementById('shock-lookback').value),
+        spread_shock_cooldown_seconds: Number(document.getElementById('shock-cooldown').value),
+        mt5_send_max_retries: Number(document.getElementById('mt5-retries').value),
+        mt5_retry_deviation_step_points: Number(document.getElementById('mt5-dev-step').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';
@@ -1771,6 +1782,17 @@ def indicator_discovery(response: Response) -> dict[str, Any]:
 def strategy_miner(response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     return _to_json(build_strategy_miner_report(use_cache=False))
+
+
+@app.get("/research/combo-veto-simulator")
+def combo_veto_simulator(response: Response, min_combo_sample: int = 5, bad_winrate_pct: float = 45.0) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return _to_json(
+        build_combo_veto_simulator_report(
+            min_combo_sample=max(2, min(min_combo_sample, 100)),
+            bad_winrate_pct=max(0.0, min(bad_winrate_pct, 100.0)),
+        )
+    )
 
 
 @app.get("/ui/research/strategy-miner", response_class=HTMLResponse)
