@@ -154,3 +154,9 @@ class TradingEngine:
                 agent.sell_threshold = float(
                     getattr(self.config.risk, "technical_sell_threshold", agent.sell_threshold)
                 )
+                agent.tick_volume_multiplier = float(
+                    getattr(self.config.risk, "tick_volume_breakout_multiplier", agent.tick_volume_multiplier)
+                )
+                agent.tick_volume_lookback = int(
+                    getattr(self.config.risk, "tick_volume_lookback_bars", agent.tick_volume_lookback)
+                )

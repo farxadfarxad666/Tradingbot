@@ -14,10 +14,13 @@ from xauusd_system.research.meta_filter import (
     score_meta_candidate,
 )
 from xauusd_system.research.historical_replay import (
+    build_historical_replay_grid_report,
     build_historical_replay_report,
     build_historical_replay_walk_forward_report,
 )
 from xauusd_system.research.realized_meta_filter import build_realized_meta_filter_report
+from xauusd_system.research.score_calibration import build_score_calibration_report
+from xauusd_system.research.state_overlay import build_state_overlay_report
 from xauusd_system.research.triple_barrier_replay import label_triple_barrier
 from xauusd_system.research.truth_dataset import build_truth_dataset
 
@@ -441,6 +444,30 @@ def test_historical_replay_walk_forward_stays_report_only() -> None:
     assert "forward" in report["periods"]
 
 
+def test_historical_replay_grid_is_report_only_and_filters_context() -> None:
+    report = build_historical_replay_grid_report(
+        candles=_meta_candles(360),
+        output_path=None,
+        periods={"forward": ("2026-05-19T00:00:00+00:00", "2026-05-24T00:00:00+00:00")},
+        tp_points_grid=(80.0,),
+        sl_points_grid=(80.0,),
+        horizon_bars_grid=(8,),
+        session_profiles={"active": ("london", "overlap", "new_york")},
+        regime_profiles={"clean": ("gold_bull_trend", "gold_bear_trend")},
+        warmup_bars=220,
+        stride_bars=2,
+        min_promotion_sample=10,
+    )
+
+    assert report["status"] == "historical-replay-grid-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["candidate_count"] == 1
+    candidate = report["all_candidates"][0]
+    assert candidate["session_profile"] == "active"
+    assert candidate["regime_profile"] == "clean"
+    assert "forward" in candidate["period_summary"]
+
+
 def test_realized_meta_filter_uses_trade_outcomes_not_triple_barrier(tmp_path) -> None:
     journal = TradeJournal(tmp_path / "journal.sqlite3")
     with journal._connect() as conn:
@@ -483,3 +510,93 @@ def test_realized_meta_filter_uses_trade_outcomes_not_triple_barrier(tmp_path) -
     assert report["method"]["live_integration"] == "disabled"
     assert report["data_coverage"]["source_trades"] == 1
     assert report["baseline"]["net_pnl"] == 19.6
+
+
+def test_score_calibration_reports_score_vs_realized_pnl(tmp_path) -> None:
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    with journal._connect() as conn:
+        _insert_decision(conn, decision_id=1, order_id="order-1", created_at="2026-05-19T10:00:10+00:00")
+        _insert_decision(conn, decision_id=2, order_id="order-2", created_at="2026-05-19T11:00:10+00:00")
+        _insert_deal(
+            conn,
+            ticket="entry-1",
+            order_id="order-1",
+            position_id="pos-1",
+            deal_time="2026-05-19T10:15:00+00:00",
+            action="BUY",
+            entry="IN",
+            price=100.0,
+        )
+        _insert_deal(
+            conn,
+            ticket="exit-1",
+            order_id="order-exit-1",
+            position_id="pos-1",
+            deal_time="2026-05-19T10:45:00+00:00",
+            action="SELL",
+            entry="OUT",
+            price=101.0,
+            profit=10.0,
+            magic=0,
+            comment="[tp]",
+        )
+        _insert_deal(
+            conn,
+            ticket="entry-2",
+            order_id="order-2",
+            position_id="pos-2",
+            deal_time="2026-05-19T11:15:00+00:00",
+            action="BUY",
+            entry="IN",
+            price=101.0,
+        )
+        _insert_deal(
+            conn,
+            ticket="exit-2",
+            order_id="order-exit-2",
+            position_id="pos-2",
+            deal_time="2026-05-19T11:45:00+00:00",
+            action="SELL",
+            entry="OUT",
+            price=100.0,
+            profit=-5.0,
+            magic=0,
+            comment="[sl]",
+        )
+        conn.commit()
+    journal.sync_trade_outcomes_from_deals(symbol="GOLD")
+
+    report = build_score_calibration_report(
+        journal_path=journal.path,
+        output_path=None,
+        min_isotonic_sample=10,
+    )
+
+    assert report["status"] == "score-calibration-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["trade_outcomes"] == 2
+    assert report["data_coverage"]["labeled_non_breakeven"] == 2
+    assert report["brier"]["score_probability"] is not None
+    assert report["score_buckets"]
+    assert report["calibration_curve"]
+    assert report["isotonic"]["available"] is False
+
+
+def test_state_overlay_reports_regime_performance_without_live_integration() -> None:
+    report = build_state_overlay_report(
+        candles=_meta_candles(360),
+        output_path=None,
+        warmup_bars=220,
+        stride_bars=2,
+        horizon_bars=8,
+        tp_points=80,
+        sl_points=80,
+        min_state_sample=10,
+    )
+
+    assert report["status"] == "state-overlay-ready"
+    assert report["method"]["live_integration"] == "disabled"
+    assert report["data_coverage"]["candidate_votes"] > 0
+    assert report["state_counts"]
+    assert report["transition_matrix"]
+    assert report["by_state"]

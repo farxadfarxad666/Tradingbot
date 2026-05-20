@@ -141,6 +141,13 @@ class RiskConfig:
     # disables. Default 0 (off, back-compat); recommend 3 + 0.25 reducer.
     max_consecutive_losses_per_day: int = 0
     consecutive_loss_lot_reduction: float = 0.25
+    # Tick-volume breakout filter. When > 0, TechnicalAgent demotes a
+    # breakout observation to NEUTRAL unless the M15 entry bar's tick
+    # volume is at least `tick_volume_breakout_multiplier × SMA(volume, N)`.
+    # Filters 30-50% of false breakouts on quiet bars (Quantum 2025).
+    # 0 disables. Round-3 audit #6.
+    tick_volume_breakout_multiplier: float = 0.0
+    tick_volume_lookback_bars: int = 20
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -188,6 +195,8 @@ class RiskConfig:
             outside_preferred_score_penalty=self.outside_preferred_score_penalty,
             max_consecutive_losses_per_day=self.max_consecutive_losses_per_day,
             consecutive_loss_lot_reduction=self.consecutive_loss_lot_reduction,
+            tick_volume_breakout_multiplier=self.tick_volume_breakout_multiplier,
+            tick_volume_lookback_bars=self.tick_volume_lookback_bars,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
