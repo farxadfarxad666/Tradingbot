@@ -91,8 +91,8 @@ def _setup_status(
         status = "rejected"
         blockers.append(f"strict_strategy_lab_reject: {candidate.get('promotion_rationale') or 'no rationale'}")
 
-    m1_or_tick = str(lab_method.get("m1_or_tick_data") or "not_used")
-    if require_m1_or_tick and m1_or_tick == "not_used":
+    m1_or_tick = str(lab_method.get("m1_or_tick_data") or "not_available")
+    if require_m1_or_tick and m1_or_tick not in {"m1_csv", "tick_csv", "tick_data"}:
         blockers.append("m1_or_tick_validation_missing")
     if require_shadow_before_promoted:
         blockers.append("shadow_live_outcomes_missing")
