@@ -211,6 +211,31 @@ class RiskEngine:
                 controls=controls,
             )
 
+        # Consecutive-loss circuit breaker. After N consecutive losers today,
+        # block all entries; at N-1 next-trade lot gets reduced (variance cut
+        # per Kaminski-Lo SSRN 968338). consecutive_losses_today is computed
+        # in MT5AccountReader by walking back from the most recently closed
+        # position. 0 disables.
+        max_streak = int(getattr(self.risk_config, "max_consecutive_losses_per_day", 0) or 0)
+        consecutive_streak_for_size = 0
+        if max_streak > 0:
+            streak = int(getattr(account, "consecutive_losses_today", 0) or 0)
+            if streak >= max_streak:
+                return RiskDecision(
+                    False,
+                    TradeAction.NO_TRADE,
+                    (
+                        f"consecutive-loss circuit breaker: {streak}/{max_streak} "
+                        f"consecutive losers today — cool off until UTC midnight"
+                    ),
+                    controls=controls,
+                )
+            if streak >= max(1, max_streak - 1):
+                consecutive_streak_for_size = streak
+                controls.append(
+                    f"consecutive_loss_streak={streak}/{max_streak} — next-lot reduced"
+                )
+
         if self.risk_config.max_trades_per_day > 0 and account.trades_today >= self.risk_config.max_trades_per_day:
             return RiskDecision(False, TradeAction.NO_TRADE, "max trades per day reached")
 
@@ -312,6 +337,23 @@ class RiskEngine:
             lot_size = available_lot
         if lot_size <= 0:
             return RiskDecision(False, TradeAction.NO_TRADE, "lot size rounded to zero")
+
+        # Consecutive-loss size reduction (after N-1 losers, before the
+        # blocking threshold). Multiplies lot by `consecutive_loss_lot_reduction`
+        # so the next trade carries fractional risk — variance cut while
+        # still letting the strategy attempt a recovery.
+        if consecutive_streak_for_size > 0:
+            reducer = float(
+                getattr(self.risk_config, "consecutive_loss_lot_reduction", 1.0) or 1.0
+            )
+            if 0 < reducer < 1.0:
+                shrunk = round(lot_size * reducer - 0.005, 2)
+                if shrunk < 0.01:
+                    shrunk = 0.01
+                controls.append(
+                    f"consecutive-loss lot reduction x{reducer:.2f}: {lot_size:.2f} -> {shrunk:.2f}"
+                )
+                lot_size = shrunk
 
         # Hard $ cap on theoretical single-position loss. Percentage-based
         # risk does not bound dollar damage on large accounts: a 3% slot

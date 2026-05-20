@@ -65,6 +65,7 @@ class MT5AccountReader:
             trades_today=_entry_deal_count(day_deals, self.symbol),
             trades_this_month=_entry_deal_count(month_deals, self.symbol),
             losing_positions_today=_losing_positions_today(day_deals, self.symbol),
+            consecutive_losses_today=_consecutive_losses_today(day_deals, self.symbol),
             is_demo=account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO,
         )
 
@@ -115,6 +116,48 @@ def _losing_positions_today(deals: list[Any], symbol: str) -> int:
         )
         per_position[position_id] = per_position.get(position_id, 0.0) + cashflow
     return sum(1 for pid in seen_close if per_position.get(pid, 0.0) < 0.0)
+
+
+def _consecutive_losses_today(deals: list[Any], symbol: str) -> int:
+    """Count consecutive losing positions today, walking back from the most
+    recent close. Stops at the first winning position.
+
+    Group deals by position_id, compute net cashflow per position, order by
+    last close time, then walk in reverse: every position with net < 0 in
+    streak counts; the first non-negative break the streak.
+    """
+    per_position: dict[int, dict[str, Any]] = {}
+    for deal in deals:
+        if getattr(deal, "symbol", "") != symbol:
+            continue
+        if not _is_bot_deal(deal):
+            continue
+        position_id = int(getattr(deal, "position_id", 0) or 0)
+        if position_id <= 0:
+            continue
+        entry = int(getattr(deal, "entry", -1))
+        cashflow = (
+            float(getattr(deal, "profit", 0.0) or 0.0)
+            + float(getattr(deal, "commission", 0.0) or 0.0)
+            + float(getattr(deal, "swap", 0.0) or 0.0)
+        )
+        slot = per_position.setdefault(position_id, {"pnl": 0.0, "last_close": 0, "has_close": False})
+        slot["pnl"] += cashflow
+        if entry == 1:
+            slot["has_close"] = True
+            t = int(getattr(deal, "time", 0) or 0)
+            if t > slot["last_close"]:
+                slot["last_close"] = t
+
+    closed = [(pid, info) for pid, info in per_position.items() if info["has_close"]]
+    closed.sort(key=lambda kv: kv[1]["last_close"], reverse=True)
+    streak = 0
+    for _pid, info in closed:
+        if info["pnl"] < 0:
+            streak += 1
+        else:
+            break
+    return streak
 
 
 def _entry_deal_count(deals: list[Any], symbol: str) -> int:

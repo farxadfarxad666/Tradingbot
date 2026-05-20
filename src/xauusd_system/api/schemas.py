@@ -84,6 +84,8 @@ class RiskConfigPatchRequest(BaseModel):
     news_blackout_minutes: int | None = Field(default=None, ge=0, le=180)
     preferred_session_hours_utc: list[int] | None = Field(default=None)
     outside_preferred_score_penalty: float | None = Field(default=None, ge=0, le=50)
+    max_consecutive_losses_per_day: int | None = Field(default=None, ge=0, le=20)
+    consecutive_loss_lot_reduction: float | None = Field(default=None, ge=0.05, le=1.0)
 
 
 class RiskModeRequest(BaseModel):

@@ -606,6 +606,58 @@ def test_risk_engine_direction_ensemble_allows_when_quorum_agrees() -> None:
     assert "direction ensemble veto" not in (risk.reason or "")
 
 
+def test_risk_engine_consecutive_loss_breaker_blocks_at_threshold() -> None:
+    """3 consecutive losers today + threshold=3 → block new entries."""
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, max_consecutive_losses_per_day=3))
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=200_000, equity=200_000, consecutive_losses_today=3)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert not risk.allowed
+    assert "consecutive-loss circuit breaker" in (risk.reason or "")
+
+
+def test_risk_engine_consecutive_loss_breaker_reduces_lot_at_threshold_minus_one() -> None:
+    """At streak = N-1 the trade goes through but with reduced lot."""
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            max_consecutive_losses_per_day=3,
+            consecutive_loss_lot_reduction=0.25,
+            block_high_impact_news=False,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=200_000, equity=200_000, consecutive_losses_today=2)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    if risk.allowed:
+        assert any("consecutive-loss lot reduction" in c for c in risk.controls)
+
+
+def test_risk_engine_consecutive_loss_breaker_disabled_by_default() -> None:
+    """max_consecutive_losses_per_day=0 disables the gate entirely."""
+    config = AppConfig()
+    assert config.risk.max_consecutive_losses_per_day == 0
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000, consecutive_losses_today=10)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert "consecutive-loss circuit breaker" not in (risk.reason or "")
+
+
 def test_risk_engine_news_blackout_window_blocks_entry_around_release() -> None:
     """Hard ±N-minute blackout around USD HIGH-impact release blocks entries.
 

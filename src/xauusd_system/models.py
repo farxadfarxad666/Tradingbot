@@ -133,6 +133,11 @@ class AccountState:
     # Used by the daily losing-positions circuit breaker; counts each closed
     # position once even if it had multiple partial-close deals.
     losing_positions_today: int = 0
+    # Streak of consecutive losing positions today, walked back from the most
+    # recently closed position. Used by the consecutive-loss circuit breaker:
+    # at threshold-1 the engine reduces next-trade lot, at threshold it blocks
+    # all entries until UTC midnight.
+    consecutive_losses_today: int = 0
     is_demo: bool = True
 
 

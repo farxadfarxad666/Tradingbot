@@ -930,6 +930,8 @@ def dashboard_ui() -> str:
           <label>News blackout min (0=off)<input id="news-blackout" type="number" step="5" min="0" max="180" value="${text(risk?.news_blackout_minutes ?? 30)}"></label>
           <label>Preferred hours UTC csv (empty=off)<input id="preferred-hours" type="text" value="${text((risk?.preferred_session_hours_utc || []).join(','))}" placeholder="e.g. 8,9,10,14,15,16"></label>
           <label>Outside-preferred score penalty<input id="outside-penalty" type="number" step="1" min="0" max="50" value="${text(risk?.outside_preferred_score_penalty ?? 10)}"></label>
+          <label>Max consecutive losses/day (0=off)<input id="max-streak" type="number" step="1" min="0" max="20" value="${text(risk?.max_consecutive_losses_per_day ?? 0)}"></label>
+          <label>Streak lot reducer<input id="streak-reducer" type="number" step="0.05" min="0.05" max="1.0" value="${text(risk?.consecutive_loss_lot_reduction ?? 0.25)}"></label>
         </fieldset>
         <div class="control-actions"><button type="submit" ${disabled}>Apply risk</button><span id="risk-control-status" class="control-status">${statusText}</span></div>
       </form>
@@ -995,6 +997,8 @@ def dashboard_ui() -> str:
         news_blackout_minutes: Number(document.getElementById('news-blackout').value),
         preferred_session_hours_utc: (document.getElementById('preferred-hours').value || '').split(',').map(s => s.trim()).filter(s => s !== '').map(Number).filter(n => Number.isFinite(n) && n >= 0 && n <= 23),
         outside_preferred_score_penalty: Number(document.getElementById('outside-penalty').value),
+        max_consecutive_losses_per_day: Number(document.getElementById('max-streak').value),
+        consecutive_loss_lot_reduction: Number(document.getElementById('streak-reducer').value),
         require_demo_account: false
       };
       status.textContent = 'saving...';
