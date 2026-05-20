@@ -83,6 +83,15 @@ def rolling_spread_baseline(
     """
     if lookback <= 0:
         return None
+    if journal_path is None:
+        try:
+            from xauusd_system.journal import TradeJournal
+
+            rows = TradeJournal().latest(limit=int(lookback))
+            spreads = [float(row["spread"]) for row in rows if row.get("spread") is not None]
+            return _median_positive(spreads)
+        except Exception:
+            pass
     p = Path(journal_path) if journal_path else _DEFAULT_JOURNAL_PATH
     if not p.exists():
         return None
@@ -98,7 +107,11 @@ def rolling_spread_baseline(
         conn.close()
     except (sqlite3.DatabaseError, OSError):
         return None
-    spreads = [s for s in spreads if s > 0]
+    return _median_positive(spreads)
+
+
+def _median_positive(values: list[float]) -> float | None:
+    spreads = [s for s in values if s > 0]
     if not spreads:
         return None
     spreads.sort()
