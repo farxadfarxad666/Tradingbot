@@ -41,6 +41,8 @@ class LiveDataSource:
             candles_m5=base.candles_m5,
             candles_m15=base.candles_m15,
             candles_h1=base.candles_h1,
+            candles_h4=getattr(base, "candles_h4", []),
+            candles_d1=getattr(base, "candles_d1", []),
             macro=self._latest_macro(),
             political=self._latest_political(),
         )

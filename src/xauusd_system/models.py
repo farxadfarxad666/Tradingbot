@@ -89,6 +89,10 @@ class MarketSnapshot:
     candles_m5: list[Candle]
     candles_m15: list[Candle]
     candles_h1: list[Candle]
+    # Higher-timeframe candles for MTF confluence filtering (round-3 #4).
+    # Optional — empty lists when the data source can't provide them.
+    candles_h4: list[Candle] = field(default_factory=list)
+    candles_d1: list[Candle] = field(default_factory=list)
     macro: MacroState = field(default_factory=MacroState)
     political: PoliticalState = field(default_factory=PoliticalState)
 

@@ -100,12 +100,25 @@ class MT5DataCollector:
             candles_m5 = self._rates(connector, getattr(mt5, "TIMEFRAME_M5"), 250)
             candles_m15 = self._rates(connector, getattr(mt5, "TIMEFRAME_M15"), 250)
             candles_h1 = self._rates(connector, getattr(mt5, "TIMEFRAME_H1"), 300)
+            # Higher-timeframe candles for MTF confluence (round-3 #4).
+            # Fail-soft: if MT5 returns nothing we just provide empty lists
+            # and downstream agents gracefully fall back to H1-only logic.
+            try:
+                candles_h4 = self._rates(connector, getattr(mt5, "TIMEFRAME_H4"), 200)
+            except Exception:
+                candles_h4 = []
+            try:
+                candles_d1 = self._rates(connector, getattr(mt5, "TIMEFRAME_D1"), 250)
+            except Exception:
+                candles_d1 = []
             return MarketSnapshot(
                 symbol=selected_symbol,
                 tick=tick,
                 candles_m5=candles_m5,
                 candles_m15=candles_m15,
                 candles_h1=candles_h1,
+                candles_h4=candles_h4,
+                candles_d1=candles_d1,
                 macro=MacroState(),
                 political=PoliticalState(),
             )

@@ -12,6 +12,7 @@ from xauusd_system.core.execution_guard import (
     rolling_spread_baseline,
 )
 from xauusd_system.core.news_window import NewsWindow, default as _default_news_window
+from xauusd_system.indicators import ema
 from xauusd_system.models import (
     AccountState,
     CompositeSignal,
@@ -196,6 +197,39 @@ class RiskEngine:
                     controls=controls,
                 )
             return RiskDecision(False, TradeAction.NO_TRADE, "signal score below threshold")
+
+        # MTF D1 trend filter. BUY only when D1 close > D1 EMA(period);
+        # SELL only when D1 close < D1 EMA(period). Published WR uplift on
+        # COMEX gold 2010-2023: 54% → 67% with D1 alignment (MQL5 ICT
+        # Golden Confluence 2025). Skips silently if `candles_d1` is
+        # missing or too short for the EMA period. Round-3 audit #4.
+        if getattr(self.risk_config, "enable_mtf_d1_trend_filter", False):
+            d1_candles = getattr(snapshot, "candles_d1", None) or []
+            period = int(getattr(self.risk_config, "mtf_d1_ema_period", 200) or 200)
+            if len(d1_candles) >= period:
+                d1_closes = [c.close for c in d1_candles]
+                d1_ema = ema(d1_closes, period)[-1]
+                d1_close = d1_candles[-1].close
+                if signal.action == TradeAction.BUY and d1_close < d1_ema:
+                    return RiskDecision(
+                        False,
+                        TradeAction.NO_TRADE,
+                        (
+                            f"MTF D1 filter: BUY blocked, D1 close {d1_close:.2f} "
+                            f"below D1 EMA{period} {d1_ema:.2f}"
+                        ),
+                        controls=["mtf_d1_filter_block_buy"],
+                    )
+                if signal.action == TradeAction.SELL and d1_close > d1_ema:
+                    return RiskDecision(
+                        False,
+                        TradeAction.NO_TRADE,
+                        (
+                            f"MTF D1 filter: SELL blocked, D1 close {d1_close:.2f} "
+                            f"above D1 EMA{period} {d1_ema:.2f}"
+                        ),
+                        controls=["mtf_d1_filter_block_sell"],
+                    )
 
         # Direction ensemble override: SPOF protection (audit
         # audit #1). Final action must be echoed by at least N direction-emitting

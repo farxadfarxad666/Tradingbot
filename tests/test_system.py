@@ -658,6 +658,61 @@ def test_risk_engine_consecutive_loss_breaker_disabled_by_default() -> None:
     assert "consecutive-loss circuit breaker" not in (risk.reason or "")
 
 
+def test_mtf_d1_filter_blocks_buy_below_d1_ema() -> None:
+    """BUY rejected when D1 close < D1 EMA(period)."""
+    from xauusd_system.models import Candle
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, enable_mtf_d1_trend_filter=True, mtf_d1_ema_period=20))
+    snapshot = MockMarketData().snapshot()
+    # Build D1 candles where the last close is far below EMA(20).
+    base_ts = snapshot.tick.time
+    d1 = [
+        Candle(time=base_ts + timedelta(days=-i), open=4000+i*5, high=4000+i*5,
+               low=4000+i*5, close=4000+i*5, tick_volume=1000)
+        for i in range(25, 0, -1)
+    ]
+    # Final D1 close is 3500 — clearly below the ~4100 EMA.
+    d1.append(Candle(time=base_ts, open=3500, high=3500, low=3500, close=3500, tick_volume=1000))
+    snapshot = replace(snapshot, candles_d1=d1)
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.BUY, score=95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert not risk.allowed
+    assert "MTF D1 filter: BUY blocked" in (risk.reason or "")
+
+
+def test_mtf_d1_filter_disabled_by_default() -> None:
+    """enable_mtf_d1_trend_filter=False (default) — no D1 block."""
+    config = AppConfig()
+    assert config.risk.enable_mtf_d1_trend_filter is False
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.BUY, score=95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert "MTF D1 filter" not in (risk.reason or "")
+
+
+def test_mtf_d1_filter_skips_when_insufficient_candles() -> None:
+    """Filter silently skips if candles_d1 is missing or too short."""
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, enable_mtf_d1_trend_filter=True, mtf_d1_ema_period=200))
+    snapshot = MockMarketData().snapshot()
+    # Default snapshot has no candles_d1 → filter skipped.
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.BUY, score=95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert "MTF D1 filter" not in (risk.reason or "")
+
+
 def test_execution_guard_baseline_uses_median(monkeypatch, tmp_path) -> None:
     """Rolling baseline = median of recent decision spreads in journal."""
     import sqlite3
