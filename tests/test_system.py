@@ -671,6 +671,107 @@ def test_risk_engine_news_blackout_disabled_when_zero_minutes() -> None:
     assert "news blackout" not in (risk.reason or "")
 
 
+def test_risk_engine_outside_preferred_session_demands_higher_score() -> None:
+    """Score 80 ok inside preferred hours; outside requires base+penalty."""
+    from datetime import datetime, timezone
+
+    config = AppConfig()
+    # Snapshot tick is at hour ~09 UTC → inside preferred window 8-10.
+    # Force a fixed hour outside the window via metadata.tick.time replacement.
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            min_signal_score=70.0,
+            preferred_session_hours_utc=(8, 9, 10, 14, 15, 16),
+            outside_preferred_score_penalty=20.0,
+            block_high_impact_news=False,
+            news_blackout_minutes=0,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    # Mutate tick to hour 03 UTC (Asia chop, outside preferred).
+    from xauusd_system.models import Tick
+    new_tick = Tick(
+        time=datetime(2026, 5, 20, 3, 30, tzinfo=timezone.utc),
+        bid=snapshot.tick.bid,
+        ask=snapshot.tick.ask,
+    )
+    snapshot = replace(snapshot, tick=new_tick)
+    # Score 80 clears base 70 but NOT base+penalty (90)
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-80.0, confidence=80,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert not risk.allowed
+    assert "outside-preferred-session" in (risk.reason or "")
+
+
+def test_risk_engine_inside_preferred_session_uses_base_threshold() -> None:
+    """Inside preferred window the base min_signal_score applies."""
+    from datetime import datetime, timezone
+
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            min_signal_score=70.0,
+            preferred_session_hours_utc=(8, 9, 10, 14, 15, 16),
+            outside_preferred_score_penalty=20.0,
+            block_high_impact_news=False,
+            news_blackout_minutes=0,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    from xauusd_system.models import Tick
+    new_tick = Tick(
+        time=datetime(2026, 5, 20, 9, 30, tzinfo=timezone.utc),  # inside 8-10
+        bid=snapshot.tick.bid,
+        ask=snapshot.tick.ask,
+    )
+    snapshot = replace(snapshot, tick=new_tick)
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-80.0, confidence=80,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    # No outside-preferred-session block. Trade may be rejected by other
+    # gates but the reason must not mention preferred-session.
+    assert "outside-preferred-session" not in (risk.reason or "")
+
+
+def test_risk_engine_preferred_session_disabled_when_empty_tuple() -> None:
+    """preferred_session_hours_utc=() disables the gate entirely."""
+    from datetime import datetime, timezone
+
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            preferred_session_hours_utc=(),
+            block_high_impact_news=False,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    from xauusd_system.models import Tick
+    snapshot = replace(snapshot, tick=Tick(
+        time=datetime(2026, 5, 20, 3, 30, tzinfo=timezone.utc),  # would be outside any preferred set
+        bid=snapshot.tick.bid, ask=snapshot.tick.ask,
+    ))
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert "outside-preferred-session" not in (risk.reason or "")
+
+
 def test_risk_engine_news_blackout_allows_when_far_from_event() -> None:
     """Outside ±N minutes the gate is silent."""
     from datetime import timezone

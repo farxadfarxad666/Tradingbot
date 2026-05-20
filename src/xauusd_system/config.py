@@ -122,6 +122,18 @@ class RiskConfig:
     # baseline; 30 min mirrors the spread/slippage spike empirically
     # observed for XAUUSD in published prop-firm case studies.
     news_blackout_minutes: int = 30
+    # Preferred session windows (UTC hours, inclusive). XAUUSD published
+    # research (MQL5 #770149, QuantVPS, FTMO case studies) shows ~70% of
+    # daily range and the highest empirical winrate occur in London open
+    # (08-10 UTC) and London/NY overlap (14-17 UTC). Outside these hours,
+    # entries face wider spread and choppier price action.
+    # When non-empty, signals OUTSIDE these hours must clear
+    # min_signal_score + `outside_preferred_score_penalty` to pass.
+    # Default empty tuple = disabled (legacy back-compat); operator
+    # enables via dashboard. Suggested live values: hours (8,9,10,14,15,16)
+    # + penalty 10.0 per audit.
+    preferred_session_hours_utc: tuple[int, ...] = ()
+    outside_preferred_score_penalty: float = 10.0
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -165,6 +177,8 @@ class RiskConfig:
             tp_multiplier_mixed_regime_factor=self.tp_multiplier_mixed_regime_factor,
             disable_ai_agents=self.disable_ai_agents,
             news_blackout_minutes=self.news_blackout_minutes,
+            preferred_session_hours_utc=self.preferred_session_hours_utc,
+            outside_preferred_score_penalty=self.outside_preferred_score_penalty,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

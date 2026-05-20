@@ -82,6 +82,8 @@ class RiskConfigPatchRequest(BaseModel):
     tp_multiplier_mixed_regime_factor: float | None = Field(default=None, ge=0.2, le=2.0)
     disable_ai_agents: bool | None = None
     news_blackout_minutes: int | None = Field(default=None, ge=0, le=180)
+    preferred_session_hours_utc: list[int] | None = Field(default=None)
+    outside_preferred_score_penalty: float | None = Field(default=None, ge=0, le=50)
 
 
 class RiskModeRequest(BaseModel):
