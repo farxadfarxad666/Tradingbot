@@ -545,9 +545,9 @@ class TradeJournal:
                     SELECT COUNT(*) AS total
                     FROM decisions
                     WHERE created_at >= ?
-                      AND payload_json LIKE '%session_blocked%'
+                      AND payload_json LIKE ?
                     """,
-                    (cutoff,),
+                    (cutoff, '%session_blocked%'),
                 ).fetchone()
                 window_counts[f"{days}d"] = int(count["total"] or 0)
             rows = connection.execute(
@@ -556,11 +556,11 @@ class TradeJournal:
                        execution_accepted, payload_json
                 FROM decisions
                 WHERE created_at >= ?
-                  AND payload_json LIKE '%session_blocked%'
+                  AND payload_json LIKE ?
                 ORDER BY id DESC
                 LIMIT 5000
                 """,
-                (oldest.isoformat(),),
+                (oldest.isoformat(), '%session_blocked%'),
             ).fetchall()
 
         reasons: Counter[str] = Counter()
