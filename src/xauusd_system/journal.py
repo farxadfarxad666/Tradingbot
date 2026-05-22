@@ -2057,7 +2057,9 @@ def _row_value(row: Any, key: str) -> Any:
 
 
 def _param_sql(query: str, backend: str) -> str:
-    return query.replace("?", "%s") if backend == "postgres" else query
+    if backend != "postgres":
+        return query
+    return query.replace("%", "%%").replace("?", "%s")
 
 
 def _instance_where(instance_id: str | None, *, alias: str | None = None) -> tuple[str, tuple[object, ...]]:
