@@ -66,6 +66,7 @@ class Tick:
 @dataclass(frozen=True)
 class MacroState:
     dxy_trend: float = 0.0
+    dxy_source: str = "unknown"
     us10y_trend: float = 0.0
     real_yield_trend: float = 0.0
     fed_bias: float = 0.0

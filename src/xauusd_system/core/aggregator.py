@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from xauusd_system.core.setup_identity import build_setup_identity
+from xauusd_system.core.setup_identity import build_setup_identity, cluster_for
 from xauusd_system.config import AgentWeights
 from xauusd_system.models import AgentDecision, Bias, CompositeSignal, RiskLevel, TradeAction, TradingHorizon
 
@@ -121,6 +121,7 @@ class SignalAggregator:
         structure_fibonacci = _find(decisions, "structure_fibonacci")
         rectangle_breakout = _find(decisions, "rectangle_breakout")
         fundamental = _find(decisions, "fundamental")
+        correlation_veto = _find(decisions, "correlation_veto")
         political = _find(decisions, "political")
         threshold = {
             TradingHorizon.SHORT: 70.0,
@@ -140,6 +141,7 @@ class SignalAggregator:
             "trend_bonus_total": 0.0,
             "agreement_bonus_total": 0.0,
             "conflict_penalty_total": 0.0,
+            "agreement_cluster_cap_active": True,
             "rectangle_bonus": 0.0,
             "long_fundamental_penalty": 0.0,
             "weighted_score": weighted_score,
@@ -167,7 +169,7 @@ class SignalAggregator:
                 math["trend_bonus_total"] += 5.0
             agreement, conflict = self._agreement_bonus(
                 technical,
-                [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, political],
+                [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, correlation_veto, political],
                 components,
             )
             confidence += agreement - conflict
@@ -189,7 +191,7 @@ class SignalAggregator:
                 math["trend_bonus_total"] += 5.0
             agreement, conflict = self._agreement_bonus(
                 technical,
-                [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, political],
+                [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, correlation_veto, political],
                 components,
             )
             confidence += agreement - conflict
@@ -225,7 +227,7 @@ class SignalAggregator:
             components.append(f"gold_regime={gold_regime.metadata.get('regime', 'unknown')}")
             agreement, conflict = self._agreement_bonus(
                 gold_regime,
-                [model_ranked_indicator, structure_fibonacci, fundamental, political],
+                [model_ranked_indicator, structure_fibonacci, fundamental, correlation_veto, political],
                 components,
             )
             confidence += agreement - conflict
@@ -273,20 +275,39 @@ class SignalAggregator:
         Caller subtracts conflict_penalty from confidence: `confidence += agreement - conflict`.
         Separate totals enable post-mortem `math_breakdown` in journal.
         """
-        agreement = 0.0
-        conflict = 0.0
+        agreement_by_cluster: dict[str, tuple[str, float]] = {}
+        conflict_by_cluster: dict[str, tuple[str, float]] = {}
+        primary_cluster = cluster_for(primary.agent)
         for peer in peers:
             if peer is None or peer.bias == Bias.NEUTRAL:
                 continue
+            peer_cluster = cluster_for(peer.agent)
             if peer.bias == primary.bias:
+                if peer.agent == "correlation_veto":
+                    components.append("correlation_veto_agreement_suppressed=macro_duplicate")
+                    continue
                 value = min(peer.confidence * 0.15, 8.0)
-                agreement += value
-                components.append(f"{peer.agent}_agreement_bonus={value:.1f}")
+                if peer_cluster == primary_cluster:
+                    value = min(value, 3.0)
+                current = agreement_by_cluster.get(peer_cluster)
+                if current is None or value > current[1]:
+                    agreement_by_cluster[peer_cluster] = (peer.agent, value)
             else:
                 value = min(peer.confidence * 0.20, 12.0)
-                conflict += value
-                components.append(f"{peer.agent}_conflict_penalty={value:.1f}")
-        return agreement, conflict
+                current = conflict_by_cluster.get(peer_cluster)
+                if current is None or value > current[1]:
+                    conflict_by_cluster[peer_cluster] = (peer.agent, value)
+        for cluster, (agent, value) in sorted(agreement_by_cluster.items()):
+            if cluster == primary_cluster:
+                components.append(f"{agent}_agreement_bonus={value:.1f}_cluster={cluster}_same_cluster_cap")
+            else:
+                components.append(f"{agent}_agreement_bonus={value:.1f}_cluster={cluster}")
+        for cluster, (agent, value) in sorted(conflict_by_cluster.items()):
+            components.append(f"{agent}_conflict_penalty={value:.1f}_cluster={cluster}")
+        return (
+            sum(value for _, value in agreement_by_cluster.values()),
+            sum(value for _, value in conflict_by_cluster.values()),
+        )
 
     def _critical_rectangle_bonus(
         self,

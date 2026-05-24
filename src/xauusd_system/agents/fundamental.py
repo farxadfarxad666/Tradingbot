@@ -30,10 +30,12 @@ class FundamentalAgent(Agent):
 
         if macro.dxy_trend > 0:
             score -= 20
-            reasons.append("stronger USD pressures gold")
+            reasons.append(f"stronger USD pressures gold ({macro.dxy_source})")
         elif macro.dxy_trend < 0:
             score += 20
-            reasons.append("weaker USD supports gold")
+            reasons.append(f"weaker USD supports gold ({macro.dxy_source})")
+        elif macro.dxy_source != "mt5":
+            reasons.append(f"DXY unavailable from live MT5 source={macro.dxy_source}")
 
         if macro.us10y_trend > 0:
             score -= 20
@@ -91,6 +93,7 @@ class FundamentalAgent(Agent):
             valid_until=valid_until,
             metadata={
                 "dxy_trend": macro.dxy_trend,
+                "dxy_source": macro.dxy_source,
                 "us10y_trend": macro.us10y_trend,
                 "real_yield_trend": macro.real_yield_trend,
                 "fed_bias": macro.fed_bias,
@@ -98,4 +101,3 @@ class FundamentalAgent(Agent):
                 "jobs_surprise": macro.jobs_surprise,
             },
         )
-
