@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import statistics
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists
 
 
 DEFAULT_DB = Path("data/journal/trades.sqlite3")
@@ -45,16 +46,14 @@ def _percentile(values: list[float], pct: float) -> float:
 
 
 def analyze(db_path: Path = DEFAULT_DB, *, matched_only: bool = False) -> dict[str, Any]:
-    if not db_path.exists():
+    if not journal_source_exists(db_path):
         raise FileNotFoundError(f"Journal DB not found: {db_path}")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-
+    with connect_journal(db_path) as conn:
         matched_position_ids: set[str] = set()
         if matched_only:
             matched_position_ids = {
-                row[0] for row in conn.execute(
+                row["position_id"] for row in conn.execute(
                     """
                     SELECT DISTINCT position_id FROM deal_events
                     WHERE entry = 'IN' AND magic = 260427 AND comment LIKE '%xauusd%'
@@ -66,7 +65,7 @@ def analyze(db_path: Path = DEFAULT_DB, *, matched_only: bool = False) -> dict[s
                 )
             }
             order_to_position = {
-                r[0]: r[1] for r in conn.execute(
+                r["order_id"]: r["position_id"] for r in conn.execute(
                     "SELECT order_id, position_id FROM deal_events WHERE entry = 'IN' AND order_id IS NOT NULL"
                 )
             }

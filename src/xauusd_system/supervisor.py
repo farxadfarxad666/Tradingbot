@@ -68,6 +68,11 @@ class SupervisorConfig:
     data_monitor_stale_seconds: int = 180
     heartbeat_grace_seconds: int = 90
     skip_data_monitor: bool = False
+    skip_position_guard: bool = False
+    position_guard_tick_seconds: int = 30
+    position_guard_floating_loss_multiplier: float = 1.1
+    position_guard_status_path: str = "data/runtime/position_guard_status.json"
+    position_guard_stale_seconds: int = 180
 
 
 class ProcessSupervisor:
@@ -195,6 +200,25 @@ class ProcessSupervisor:
             )
         specs.append(ServiceSpec("trader_long", trader_long))
         specs.append(ServiceSpec("trader_short", trader_short))
+        if not self.config.skip_position_guard:
+            specs.append(
+                ServiceSpec(
+                    "position_guard",
+                    [
+                        sys.executable,
+                        "-m",
+                        "xauusd_system.position_guard",
+                        "--symbol",
+                        self.config.symbol,
+                        "--tick-seconds",
+                        str(self.config.position_guard_tick_seconds),
+                        "--floating-loss-multiplier",
+                        str(self.config.position_guard_floating_loss_multiplier),
+                        "--status-path",
+                        self.config.position_guard_status_path,
+                    ],
+                )
+            )
         return specs
 
     def run_forever(self, *, poll_seconds: int = 5) -> None:
@@ -281,13 +305,18 @@ class ProcessSupervisor:
         that drift, and we restart the offender so the live safety guard
         does not block valid signals for hours.
         """
-        if self.config.skip_data_monitor:
-            return
-        self._heartbeat_check(
-            service_name="data_monitor",
-            status_path=Path(self.config.data_monitor_status_path),
-            stale_seconds=self.config.data_monitor_stale_seconds,
-        )
+        if not self.config.skip_data_monitor:
+            self._heartbeat_check(
+                service_name="data_monitor",
+                status_path=Path(self.config.data_monitor_status_path),
+                stale_seconds=self.config.data_monitor_stale_seconds,
+            )
+        if not self.config.skip_position_guard:
+            self._heartbeat_check(
+                service_name="position_guard",
+                status_path=Path(self.config.position_guard_status_path),
+                stale_seconds=self.config.position_guard_stale_seconds,
+            )
 
     def _heartbeat_check(
         self,
@@ -481,6 +510,34 @@ def main() -> None:
         action="store_true",
         help="Do not start the data_monitor child. Reader VMs read external data from the central Postgres written by the writer instance.",
     )
+    parser.add_argument(
+        "--skip-position-guard",
+        action="store_true",
+        help="Do not start the position_guard child. Disable if MT5 is not available on this VM.",
+    )
+    parser.add_argument(
+        "--position-guard-tick-seconds",
+        type=int,
+        default=30,
+        help="Polling interval for position_guard floating-loss checks.",
+    )
+    parser.add_argument(
+        "--position-guard-floating-loss-multiplier",
+        type=float,
+        default=1.1,
+        help="Close worst position when floating P&L < -max_single_loss_usd * this multiplier.",
+    )
+    parser.add_argument(
+        "--position-guard-status-path",
+        default="data/runtime/position_guard_status.json",
+        help="Heartbeat file for the position_guard watchdog.",
+    )
+    parser.add_argument(
+        "--position-guard-stale-seconds",
+        type=int,
+        default=180,
+        help="Restart position_guard if its heartbeat is older than this. 0 disables the watchdog.",
+    )
     args = parser.parse_args()
 
     supervisor = ProcessSupervisor(
@@ -514,6 +571,11 @@ def main() -> None:
             data_monitor_stale_seconds=args.data_monitor_stale_seconds,
             heartbeat_grace_seconds=args.heartbeat_grace_seconds,
             skip_data_monitor=args.skip_data_monitor,
+            skip_position_guard=args.skip_position_guard,
+            position_guard_tick_seconds=args.position_guard_tick_seconds,
+            position_guard_floating_loss_multiplier=args.position_guard_floating_loss_multiplier,
+            position_guard_status_path=args.position_guard_status_path,
+            position_guard_stale_seconds=args.position_guard_stale_seconds,
         )
     )
     if args.once:

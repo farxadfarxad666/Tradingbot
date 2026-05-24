@@ -10,12 +10,13 @@ Run as:
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists, journal_source_name
 
 
 DEFAULT_DB = Path("data/journal/trades.sqlite3")
@@ -105,7 +106,8 @@ def analyze(db_path: Path = DEFAULT_DB, *, matched_only: bool = False, by_entry_
     """Analyze journal'ed decisions and deals grouped by hour/session.
 
     Args:
-        db_path: path to trades.sqlite3.
+        db_path: path to trades.sqlite3, or the default logical journal source
+            which uses PostgreSQL when DATABASE_URL is configured.
         matched_only: if True, only include OUT deals whose position was opened by a
             journal'ed `decision` (links `deal_events.order_id == decisions.execution_order_id`
             on IN deal, then aggregates the OUT deal PnL for the same position_id).
@@ -114,7 +116,7 @@ def analyze(db_path: Path = DEFAULT_DB, *, matched_only: bool = False, by_entry_
         by_entry_hour: if True (default), group PnL by **entry** hour (when the position
             was opened — useful for session gate decisions). If False, group by exit hour.
     """
-    if not db_path.exists():
+    if not journal_source_exists(db_path):
         raise FileNotFoundError(f"Journal DB not found: {db_path}")
 
     by_hour: dict[int, HourStats] = {
@@ -122,9 +124,7 @@ def analyze(db_path: Path = DEFAULT_DB, *, matched_only: bool = False, by_entry_
     }
     spreads_by_hour: dict[int, list[float]] = defaultdict(list)
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-
+    with connect_journal(db_path) as conn:
         # Decisions: counts + spread observations
         for row in conn.execute(
             "SELECT created_at, spread, risk_allowed, execution_accepted FROM decisions"
@@ -146,7 +146,7 @@ def analyze(db_path: Path = DEFAULT_DB, *, matched_only: bool = False, by_entry_
         if matched_only:
             # Build set of position_ids that originated from journal'ed decisions
             matched_position_ids = {
-                row[0] for row in conn.execute(
+                row["position_id"] for row in conn.execute(
                     """
                     SELECT DISTINCT position_id FROM deal_events
                     WHERE entry = 'IN' AND magic = 260427 AND comment LIKE '%xauusd%'
@@ -233,7 +233,7 @@ def analyze(db_path: Path = DEFAULT_DB, *, matched_only: bool = False, by_entry_
 
     report = {
         "generated_at": datetime.now(tz=timezone.utc).isoformat(),
-        "db_path": str(db_path),
+        "db_path": journal_source_name(db_path),
         "mode": {
             "matched_only": matched_only,
             "by_entry_hour": by_entry_hour,

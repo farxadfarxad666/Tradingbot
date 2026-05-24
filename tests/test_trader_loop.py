@@ -5,6 +5,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from xauusd_system.config import AppConfig
+from xauusd_system.core.engine import TradingEngine
+from xauusd_system.data.mock_market import MockMarketData
 from xauusd_system.models import AccountState
 from xauusd_system.trader_loop import AutonomousTraderLoop, TraderLoopConfig, _OrderSendLock
 
@@ -171,7 +173,7 @@ def test_profit_lab_veto_disabled_by_default() -> None:
 
 def test_profit_lab_veto_blocks_when_no_promoted_candidates(tmp_path, monkeypatch) -> None:
     """When the artifact has promote_count=0, the gate must reject live entries."""
-    artifact_dir = tmp_path / "artifacts"
+    artifact_dir = tmp_path.resolve() / "artifacts"
     artifact_dir.mkdir()
     artifact = artifact_dir / "profit_lab.json"
     artifact.write_text(
@@ -205,7 +207,7 @@ def test_profit_lab_veto_blocks_when_no_promoted_candidates(tmp_path, monkeypatc
 
 def test_profit_lab_veto_allows_when_promoted_candidates_exist(tmp_path, monkeypatch) -> None:
     """promote_count >= 1 means the gate passes."""
-    artifact_dir = tmp_path / "artifacts"
+    artifact_dir = tmp_path.resolve() / "artifacts"
     artifact_dir.mkdir()
     artifact = artifact_dir / "profit_lab.json"
     artifact.write_text(
@@ -290,3 +292,61 @@ def test_profit_lab_veto_blocks_when_stale_report(tmp_path, monkeypatch) -> None
     result = loop._profit_lab_promotion_guard()
     assert result is not None
     assert "stale" in result.message
+
+
+def test_promotion_audit_records_shadow_setup_without_enforcing(tmp_path, monkeypatch) -> None:
+    """Runtime decisions keep promotion evidence even when live enforcement is off."""
+    monkeypatch.chdir(tmp_path)
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+    setup_id = result.signal.forecast["setup_identity"]["setup_id"]
+    artifact_dir = tmp_path.resolve() / "artifacts"
+    artifact_dir.mkdir()
+    (artifact_dir / "promotion_gate.json").write_text(
+        json.dumps(
+            {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "contract_version": "promotion-gate.v1",
+                "summary": {"shadow_count": 1, "live_allowed_count": 0},
+                "setups": [
+                    {
+                        "setup_id": setup_id,
+                        "status": "shadow",
+                        "promotion_allowed_live": False,
+                        "risk_tier": "shadow_only_no_live_risk",
+                        "rationale": "strict pass, needs shadow outcomes",
+                        "blockers": [],
+                        "warnings": ["shadow_live_outcomes_missing"],
+                        "strategy_lab_verdict": "shadow",
+                        "strategy_lab_rationale": "candidate passed strict report-only gate",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    audited = AutonomousTraderLoop()._with_promotion_audit(result)
+    audit = audited.signal.forecast["promotion_audit"]
+
+    assert audit["enforced"] is False
+    assert audit["setup_id"] == setup_id
+    assert audit["status"] == "shadow"
+    assert audit["promotion_allowed_live"] is False
+    assert audit["warnings"] == ["shadow_live_outcomes_missing"]
+    assert audit["artifact"]["status"] == "loaded"
+
+
+def test_promotion_audit_records_missing_artifact(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+
+    audited = AutonomousTraderLoop()._with_promotion_audit(result)
+    audit = audited.signal.forecast["promotion_audit"]
+
+    assert audit["status"] == "missing"
+    assert audit["artifact"]["exists"] is False
+    assert "promotion_gate.json missing" in audit["rationale"]

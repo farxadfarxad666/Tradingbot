@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
@@ -12,6 +11,7 @@ from typing import Any, Literal
 from xauusd_system.models import Candle
 from xauusd_system.research.dataset import load_price_csv
 from xauusd_system.research.features import build_feature_cache
+from xauusd_system.research.journal_db import connect_journal
 from xauusd_system.research.triple_barrier_replay import TripleBarrierLabel, label_triple_barrier
 
 
@@ -609,8 +609,7 @@ def _load_decisions(
         where.append("created_at <= ?")
         params.append(to_date)
     clause = "WHERE " + " AND ".join(where) if where else ""
-    with sqlite3.connect(path) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(path) as conn:
         rows = conn.execute(
             f"""
             SELECT id, created_at, symbol, price, spread, action, score, confidence, payload_json

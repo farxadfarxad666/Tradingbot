@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -11,6 +10,7 @@ from typing import Any
 from xauusd_system.journal import BOT_COMMENT_MARKER, BOT_MAGIC
 from xauusd_system.models import Candle
 from xauusd_system.research.dataset import load_price_csv
+from xauusd_system.research.journal_db import connect_journal, journal_source_name
 
 
 @dataclass(frozen=True)
@@ -116,7 +116,7 @@ def build_truth_dataset(
     payload = {
         "status": "truth-dataset-ready",
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "journal_path": str(path),
+        "journal_path": journal_source_name(path),
         "strict_identity": {"magic": bot_magic, "comment_marker": comment_marker},
         "method": {
             "require_linked_decision": require_linked_decision,
@@ -140,8 +140,7 @@ def build_truth_dataset(
 
 
 def _load_journal(path: Path) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    with sqlite3.connect(path) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(path) as conn:
         decisions = [
             dict(row)
             for row in conn.execute(

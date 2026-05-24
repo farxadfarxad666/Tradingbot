@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import sys
 import traceback
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists
 
 
 DEFAULT_DB = Path("data/journal/trades.sqlite3")
@@ -111,7 +112,7 @@ def audit_provider_chain() -> dict[str, Any]:
 
 def audit_journal_for_ai_responses(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     """Look in journal for evidence of real vs mock AI responses across recent decisions."""
-    if not db_path.exists():
+    if not journal_source_exists(db_path):
         return {"error": f"Journal DB not found: {db_path}"}
 
     real_ai_hits = 0
@@ -121,8 +122,7 @@ def audit_journal_for_ai_responses(db_path: Path = DEFAULT_DB) -> dict[str, Any]
     examples: list[dict[str, Any]] = []
     total_payloads = 0
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(db_path) as conn:
         for row in conn.execute(
             "SELECT id, created_at, payload_json FROM decisions ORDER BY id DESC LIMIT 1000"
         ):

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -10,6 +9,7 @@ from typing import Any
 
 from xauusd_system.models import Candle
 from xauusd_system.research.dataset import load_price_csv
+from xauusd_system.research.journal_db import connect_journal
 from xauusd_system.research.triple_barrier_replay import label_triple_barrier
 
 
@@ -152,8 +152,7 @@ def _summary(counts: dict[str, Counter[str]]) -> list[dict[str, object]]:
 
 
 def _load_decisions(path: Path, day: str) -> list[dict[str, object]]:
-    with sqlite3.connect(path) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(path) as conn:
         rows = conn.execute(
             """
             SELECT id, created_at, symbol, price, action, score, confidence, payload_json

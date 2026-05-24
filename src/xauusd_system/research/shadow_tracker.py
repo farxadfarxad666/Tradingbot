@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any
 from xauusd_system.models import Candle
 from xauusd_system.research.dataset import load_price_csv
 from xauusd_system.research.forward_m1_lab import build_forward_m1_lab_report
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists
 from xauusd_system.research.mean_reversion_replay import _barriers, _metrics
 from xauusd_system.research.meta_filter import _outcome_points
 from xauusd_system.research.triple_barrier_replay import label_triple_barrier
@@ -88,10 +88,9 @@ def _candidate_setups(*, top_n: int) -> list[dict[str, Any]]:
 
 
 def _load_decisions(path: Path, *, limit: int) -> list[dict[str, Any]]:
-    if not path.exists():
+    if not journal_source_exists(path):
         return []
-    with sqlite3.connect(path) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(path) as conn:
         rows = conn.execute(
             """
             SELECT id, created_at, source, symbol, price, action, score,

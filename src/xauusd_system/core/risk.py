@@ -645,6 +645,25 @@ class RiskEngine:
                 f"({account.floating_pnl:.2f}); avoid martingale add-on"
             )
 
+        # Check 1b (H5 audit): block add-ons once the portfolio budget is
+        # mostly spent. The hard cap (`max_total_open_risk_pct`) is the
+        # absolute ceiling; firing add-ons that take open_risk to 80-100% of
+        # that leaves no headroom for adverse moves on existing positions.
+        # Default `pyramid_open_risk_threshold_pct=0.6` requires 40% headroom.
+        threshold_fraction = getattr(self.risk_config, "pyramid_open_risk_threshold_pct", 0.6)
+        if threshold_fraction is not None and 0.0 < float(threshold_fraction) < 1.0:
+            total_risk_limit = account.equity * (self.risk_config.max_total_open_risk_pct / 100.0)
+            threshold_amount = total_risk_limit * float(threshold_fraction)
+            if total_risk_limit > 0 and account.open_risk_amount >= threshold_amount:
+                pct_used = 100.0 * account.open_risk_amount / total_risk_limit
+                return (
+                    "pyramiding blocked: portfolio open_risk "
+                    f"{account.open_risk_amount:.2f} >= "
+                    f"{int(float(threshold_fraction) * 100)}% of cap "
+                    f"({threshold_amount:.2f} / {total_risk_limit:.2f}); "
+                    f"current_use={pct_used:.1f}%, headroom needed for live volatility"
+                )
+
         # Check 2: Gold regime agreement (если есть gold_regime agent decision)
         gold_regime = next(
             (d for d in signal.agent_decisions if d.agent == "gold_regime"),

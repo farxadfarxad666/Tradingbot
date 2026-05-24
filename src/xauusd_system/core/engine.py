@@ -27,13 +27,37 @@ from xauusd_system.core.trader_brain import TraderBrain
 from xauusd_system.knowledge import KnowledgeAssessment, TradingKnowledgeBase
 from xauusd_system.models import (
     AccountState,
+    AgentDecision,
+    Bias,
     CompositeSignal,
     ExecutionResult,
     MarketSnapshot,
     RiskDecision,
+    RiskLevel,
     TradeRequest,
     TradingHorizon,
 )
+
+
+def _neutral_ai_decision(agent: Any, snapshot: MarketSnapshot, name: str) -> AgentDecision:
+    """Audit-2 C-C: return a deterministic NEUTRAL decision when an AI thread
+    crashes inside the executor. We do NOT re-call ``agent.analyze`` here —
+    the OpenAI SDK already retries transient errors via ``max_retries`` and
+    a second sync attempt only burns wall-clock under sustained rate-limit.
+    """
+    from datetime import timedelta
+
+    return AgentDecision(
+        agent=getattr(agent, "name", f"ai_{name}"),
+        symbol=snapshot.symbol,
+        bias=Bias.NEUTRAL,
+        confidence=0,
+        risk_level=RiskLevel.LOW,
+        reason="AI agent threw inside parallel executor; returning NEUTRAL "
+        "(SDK retries already attempted)",
+        valid_until=snapshot.tick.time + timedelta(minutes=5),
+        metadata={"provider": "error", "fallback": "engine_threadpool"},
+    )
 
 
 @dataclass(frozen=True)
@@ -117,12 +141,45 @@ class TradingEngine:
             ),
         }
         disable_ai_runtime = bool(getattr(self.config.risk, "disable_ai_agents", False))
+        # Run AI agents in parallel: a single 30s OpenAI hang must not stall the
+        # 60s trader tick. Each agent.analyze() handles its own exceptions and
+        # returns a NEUTRAL decision on failure, so we only need to fan out the
+        # wall-clock cost.
+        ai_jobs: list[tuple[str, "object", "object", bool]] = []
         for name, agent in self.ai_agents.items():
             enabled, context = ai_settings[name]
             if disable_ai_runtime:
                 enabled = False
             agent.enabled = enabled
-            decisions.append(agent.analyze(snapshot, context=context))
+            ai_jobs.append((name, agent, context, enabled))
+
+        if not ai_jobs:
+            ai_decisions = []
+        elif all(not enabled for *_, enabled in ai_jobs):
+            # Fast path: nothing enabled, no thread-pool overhead.
+            ai_decisions = [agent.analyze(snapshot, context=context) for _, agent, context, _ in ai_jobs]
+        else:
+            import concurrent.futures
+            ai_decisions = [None] * len(ai_jobs)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(ai_jobs)) as pool:
+                futures = {
+                    pool.submit(agent.analyze, snapshot, context=context): idx
+                    for idx, (_, agent, context, _) in enumerate(ai_jobs)
+                }
+                for fut in concurrent.futures.as_completed(futures):
+                    idx = futures[fut]
+                    try:
+                        ai_decisions[idx] = fut.result()
+                    except Exception:  # pragma: no cover - agent.analyze already swallows
+                        # Audit-2 C-C: no synchronous fallback retry. The
+                        # per-agent analyze() already catches exceptions and
+                        # returns NEUTRAL; the OpenAI SDK retries 429/5xx via
+                        # max_retries=2. Re-running synchronously here just
+                        # doubles wall-clock burn under sustained rate-limit
+                        # without improving the outcome.
+                        name, agent, _ctx, _enabled = ai_jobs[idx]
+                        ai_decisions[idx] = _neutral_ai_decision(agent, snapshot, name)
+        decisions.extend(ai_decisions)
         horizon_risk_config, horizon_symbol_config = self.config.risk.for_horizon(
             trading_horizon.value,
             self.config.symbol,
