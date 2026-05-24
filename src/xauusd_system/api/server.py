@@ -79,8 +79,11 @@ _political_state: PoliticalState | None = None
 _journal = TradeJournal()
 MONITOR_STATUS_PATH = Path("data/runtime/data_monitor_status.json")
 SUPERVISOR_STATUS_PATH = Path("data/runtime/supervisor_status.json")
+POSITION_GUARD_STATUS_PATH = Path("data/runtime/position_guard_status.json")
 SUPERVISOR_STALE_SECONDS = 120
 MONITOR_STALE_SECONDS = 180
+POSITION_GUARD_STALE_SECONDS = 120
+POSITION_GUARD_RECENT_CLOSE_SECONDS = 300
 
 
 def _to_json(value: Any) -> Any:
@@ -345,6 +348,32 @@ def status_verdict() -> dict[str, Any]:
             monitor_payload = {}
     monitor_fresh = _status_is_fresh(monitor_payload, MONITOR_STALE_SECONDS) if monitor_payload else False
 
+    position_guard_payload: dict[str, Any] = {}
+    if POSITION_GUARD_STATUS_PATH.exists():
+        try:
+            position_guard_payload = json.loads(POSITION_GUARD_STATUS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            position_guard_payload = {}
+    position_guard_fresh = (
+        _status_is_fresh(position_guard_payload, POSITION_GUARD_STALE_SECONDS)
+        if position_guard_payload
+        else False
+    )
+    pg_state = (position_guard_payload.get("state") or {}) if isinstance(position_guard_payload, dict) else {}
+    pg_recent_close_seconds: float | None = None
+    pg_last_close = pg_state.get("last_close") if isinstance(pg_state, dict) else None
+    if isinstance(pg_last_close, dict):
+        try:
+            ts = datetime.fromisoformat(str(pg_last_close.get("at") or "").replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            pg_recent_close_seconds = max((datetime.now(timezone.utc) - ts).total_seconds(), 0.0)
+        except (ValueError, TypeError):
+            pg_recent_close_seconds = None
+    pg_closes_today = int(pg_state.get("closes_today") or 0) if isinstance(pg_state, dict) else 0
+    pg_threshold_usd = float(pg_state.get("last_threshold_usd") or 0.0) if isinstance(pg_state, dict) else 0.0
+    pg_last_error = pg_state.get("last_error") if isinstance(pg_state, dict) else None
+
     profit_lab_state = {"present": False, "promote_count": 0, "stale": True, "age_hours": None}
     pl_path = Path("artifacts/profit_lab.json")
     if pl_path.exists():
@@ -371,6 +400,7 @@ def status_verdict() -> dict[str, Any]:
 
     blockers: list[str] = []
     warnings: list[str] = []
+    degraded: list[str] = []
 
     if not supervisor:
         blockers.append("supervisor status file missing")
@@ -384,6 +414,27 @@ def status_verdict() -> dict[str, Any]:
         warnings.append("api process not flagged running in supervisor status")
     if not monitor_running or not monitor_fresh:
         blockers.append("data_monitor heartbeat stale or service down")
+
+    # Position guard health (C4): emergency-close watchdog. Degraded if the
+    # heartbeat is stale, or if it has fired recently — both are signals the
+    # operator should investigate even though they do not block new orders.
+    pg_service = services.get("position_guard")
+    pg_service_running = bool(pg_service.get("running")) if isinstance(pg_service, dict) else False
+    if pg_service is None:
+        degraded.append("position_guard service not registered in supervisor (legacy build)")
+    elif not pg_service_running:
+        degraded.append("position_guard process not running")
+    elif not position_guard_fresh:
+        degraded.append("position_guard heartbeat stale (>2 min)")
+    if pg_last_error:
+        degraded.append(f"position_guard last error: {pg_last_error}")
+    if pg_recent_close_seconds is not None and pg_recent_close_seconds <= POSITION_GUARD_RECENT_CLOSE_SECONDS:
+        degraded.append(
+            f"position_guard fired emergency close {int(pg_recent_close_seconds)}s ago "
+            f"(threshold={pg_threshold_usd:.0f} USD, ticket={pg_last_close.get('ticket') if isinstance(pg_last_close, dict) else '?'})"
+        )
+    if pg_closes_today > 0 and pg_recent_close_seconds is not None and pg_recent_close_seconds > POSITION_GUARD_RECENT_CLOSE_SECONDS:
+        degraded.append(f"position_guard closed {pg_closes_today} position(s) earlier today")
 
     if bool(_config.risk.require_profit_lab_promotion):
         if not profit_lab_state["present"]:
@@ -469,6 +520,8 @@ def status_verdict() -> dict[str, Any]:
         "posture": posture,
         "blockers": blockers,
         "warnings": warnings,
+        "degraded": degraded,
+        "instance_id": getattr(_journal, "instance_id", "local"),
         "summary": (
             "READY: bot can open new live orders" if can_open
             else "BLOCKED: " + (blockers[0] if blockers else "unknown")
@@ -478,6 +531,16 @@ def status_verdict() -> dict[str, Any]:
             "supervisor_live_execution": supervisor_live_execution,
             "traders_running": traders_running,
             "data_monitor_fresh": monitor_fresh,
+            "position_guard": {
+                "fresh": position_guard_fresh,
+                "running": pg_service_running,
+                "closes_today": pg_closes_today,
+                "threshold_usd": pg_threshold_usd,
+                "last_close_seconds_ago": (
+                    None if pg_recent_close_seconds is None else int(pg_recent_close_seconds)
+                ),
+                "last_error": pg_last_error,
+            },
             "profit_lab": profit_lab_state,
             "require_profit_lab_promotion": bool(_config.risk.require_profit_lab_promotion),
             "setup_identity": setup_state,

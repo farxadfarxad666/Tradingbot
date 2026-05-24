@@ -246,6 +246,15 @@ class PositionManager:
             return PositionActionResult(plan.ticket, plan.action, False, True, _plan_message(plan))
         mt5 = self._require_mt5()
         self._require_demo_account()
+        if not _market_open(mt5, plan.symbol):
+            return PositionActionResult(
+                plan.ticket,
+                plan.action,
+                executed=False,
+                accepted=True,
+                message=f"skipped: market closed for {plan.symbol}",
+                symbol=plan.symbol,
+            )
         preflight_error = _trade_preflight_error(mt5)
         if preflight_error is not None:
             return PositionActionResult(plan.ticket, plan.action, True, False, preflight_error, symbol=plan.symbol)
@@ -309,6 +318,16 @@ class PositionManager:
             )
         mt5 = self._require_mt5()
         self._require_demo_account()
+        if not _market_open(mt5, position.symbol):
+            return PositionActionResult(
+                position.ticket,
+                action,
+                executed=False,
+                accepted=True,
+                message=f"skipped: market closed for {position.symbol}",
+                symbol=position.symbol,
+                lot_size=close_volume,
+            )
         preflight_error = _trade_preflight_error(mt5)
         if preflight_error is not None:
             return PositionActionResult(
@@ -844,6 +863,33 @@ def _trade_preflight_error(mt5: Any) -> str | None:
         return "preflight failed: account trading disabled"
 
     return None
+
+
+def _market_open(mt5: Any, symbol: str) -> bool:
+    """Return True only when the symbol is fully tradeable.
+
+    Cuts down on the weekend/holiday `10018 market closed` retcode noise that
+    fills `execution_events` whenever the position manager tries to nudge SL/TP
+    on a closed market. Conservative: returns True on missing info so the call
+    falls through to the normal `order_send` path rather than getting silently
+    skipped.
+    """
+    try:
+        info_fn = getattr(mt5, "symbol_info", None)
+        if not callable(info_fn):
+            return True
+        info = info_fn(symbol)
+        if info is None:
+            return True
+        trade_mode = getattr(info, "trade_mode", None)
+        if trade_mode is None:
+            return True
+        # SYMBOL_TRADE_MODE_FULL = 4 in the MT5 SDK enum; anything else (disabled,
+        # close-only, long-only, short-only) means we should not push SL/TP.
+        full_mode = getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4)
+        return int(trade_mode) == int(full_mode)
+    except Exception:
+        return True
 
 
 def _safe_call(func: Any) -> Any | None:

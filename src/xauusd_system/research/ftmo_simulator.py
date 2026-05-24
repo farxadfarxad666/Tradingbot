@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists
 
 
 DEFAULT_DB = Path("data/journal/trades.sqlite3")
@@ -83,13 +84,11 @@ def _parse_utc(value: str) -> datetime:
 
 def load_matched_trades(db_path: Path = DEFAULT_DB) -> list[Trade]:
     """Load matched roundtrip trades from journal with per-lot normalization."""
-    if not db_path.exists():
+    if not journal_source_exists(db_path):
         raise FileNotFoundError(f"Journal DB not found: {db_path}")
 
     trades: list[Trade] = []
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-
+    with connect_journal(db_path) as conn:
         # Resolve matched position_ids (linked to journal'ed decisions)
         matched_in_rows = conn.execute(
             """

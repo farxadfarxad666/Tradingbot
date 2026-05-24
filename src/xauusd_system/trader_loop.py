@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from xauusd_system.config import AppConfig, load_runtime_app_config
 from xauusd_system.ai.context import build_ai_memory_context
@@ -21,6 +22,9 @@ from xauusd_system.mt5_connector import MT5Connector
 from xauusd_system.outcome_tracker import OutcomeTracker
 from xauusd_system.position_manager import PositionManager
 from xauusd_system.runtime_alerts import append_runtime_alert
+
+
+PROMOTION_AUDIT_VERSION = "runtime-promotion-audit.v1"
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,7 @@ class AutonomousTraderLoop:
             ai_context=ai_context,
             trading_horizon=self.loop_config.horizon,
         )
+        result = self._with_promotion_audit(result)
         execution = result.execution
         if self.loop_config.demo_live and result.trade_request is not None:
             current_price = snapshot.tick.ask if result.signal.action.value == "BUY" else snapshot.tick.bid
@@ -140,7 +145,14 @@ class AutonomousTraderLoop:
                 protect_results = manager.protect_missing_sl_tp(execute=self.loop_config.demo_live)
                 # Existing trades are not closed by portfolio risk or profit state here.
                 # Their exit remains broker-side SL/TP; management may only improve SL/TP.
-                effective_partial_close_at_r = min(self.loop_config.partial_close_at_r, 0.50)
+                # Audit-2 C-A: removed hidden `min(..., 0.50)` clamp that was
+                # silently overriding the operator's `--partial-close-at-r`
+                # flag. With the clamp in place, every winner had 50% of its
+                # lot closed at +0.5R, so no single trade could realize > ~1R
+                # (observed: 0/18 winners reached 1.2R, max realized R=0.95).
+                # Now the operator's value is honored as-is — set the flag
+                # explicitly in start_supervisor.ps1 / supervisor CLI.
+                effective_partial_close_at_r = self.loop_config.partial_close_at_r
                 management_results = manager.manage_by_r_multiple(
                     breakeven_at_r=self.loop_config.breakeven_at_r,
                     breakeven_buffer_r=self.loop_config.breakeven_buffer_r,
@@ -324,6 +336,60 @@ class AutonomousTraderLoop:
                 ),
             )
         return None
+
+    def _with_promotion_audit(self, result):
+        signal = result.signal
+        forecast = dict(signal.forecast)
+        forecast["promotion_audit"] = self._promotion_audit(result)
+        return replace(result, signal=replace(signal, forecast=forecast))
+
+    def _promotion_audit(self, result) -> dict[str, Any]:
+        forecast = result.signal.forecast if isinstance(result.signal.forecast, dict) else {}
+        setup_identity = forecast.get("setup_identity") if isinstance(forecast.get("setup_identity"), dict) else {}
+        setup_id = str(setup_identity.get("setup_id") or "")
+        artifact_path = Path("artifacts/promotion_gate.json")
+        payload, artifact = _read_json_artifact(artifact_path)
+        audit: dict[str, Any] = {
+            "contract_version": PROMOTION_AUDIT_VERSION,
+            "enforced": bool(getattr(self.app_config.risk, "require_profit_lab_promotion", False)),
+            "setup_id": setup_id,
+            "setup_key": setup_identity.get("setup_key", {}),
+            "action": result.signal.action.value,
+            "score": result.signal.score,
+            "artifact": artifact,
+            "status": "artifact_unavailable",
+            "promotion_allowed_live": False,
+            "rationale": "",
+            "blockers": [],
+            "warnings": [],
+        }
+        if payload is None:
+            audit["status"] = str(artifact.get("status") or "artifact_unavailable")
+            audit["rationale"] = str(artifact.get("message") or "")
+            return audit
+        audit["summary"] = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        if not setup_id:
+            audit["status"] = "setup_identity_missing"
+            audit["rationale"] = "signal has no setup_identity.setup_id"
+            return audit
+        setup = _find_promotion_setup(payload, setup_id)
+        if setup is None:
+            audit["status"] = "setup_not_found"
+            audit["rationale"] = "current setup_id not present in promotion gate artifact"
+            return audit
+        audit.update(
+            {
+                "status": str(setup.get("status") or "unknown"),
+                "promotion_allowed_live": bool(setup.get("promotion_allowed_live")),
+                "risk_tier": setup.get("risk_tier"),
+                "rationale": str(setup.get("rationale") or ""),
+                "blockers": _string_list(setup.get("blockers")),
+                "warnings": _string_list(setup.get("warnings")),
+                "strategy_lab_verdict": setup.get("strategy_lab_verdict"),
+                "strategy_lab_rationale": setup.get("strategy_lab_rationale"),
+            }
+        )
+        return audit
 
     def _hard_risk_cap_guard(self, account: AccountState) -> ExecutionResult | None:
         risk = self.app_config.risk
@@ -541,6 +607,60 @@ def _replace_execution(result, execution: ExecutionResult):
     from dataclasses import replace
 
     return replace(result, execution=execution)
+
+
+def _read_json_artifact(path: Path) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    meta: dict[str, Any] = {
+        "path": str(path),
+        "exists": path.exists(),
+        "status": "missing",
+        "message": "",
+    }
+    if not path.exists():
+        meta["message"] = f"{path} missing"
+        return None, meta
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        meta.update({"status": "unreadable", "message": f"{type(exc).__name__}: {exc}"})
+        return None, meta
+    if not isinstance(payload, dict):
+        meta.update({"status": "invalid", "message": "artifact root is not an object"})
+        return None, meta
+    generated_at = payload.get("generated_at")
+    age_hours = _age_hours(generated_at)
+    meta.update(
+        {
+            "status": "loaded",
+            "generated_at": generated_at,
+            "age_hours": round(age_hours, 3) if age_hours is not None else None,
+            "contract_version": payload.get("contract_version"),
+        }
+    )
+    return payload, meta
+
+
+def _find_promotion_setup(payload: dict[str, Any], setup_id: str) -> dict[str, Any] | None:
+    setups = payload.get("setups")
+    if not isinstance(setups, list):
+        return None
+    for setup in setups:
+        if isinstance(setup, dict) and str(setup.get("setup_id") or "") == setup_id:
+            return setup
+    return None
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if str(item)]
+
+
+def _age_hours(value: object) -> float | None:
+    parsed = _parse_utc(value)
+    if parsed is None:
+        return None
+    return (datetime.now(timezone.utc) - parsed).total_seconds() / 3600.0
 
 
 def main() -> None:

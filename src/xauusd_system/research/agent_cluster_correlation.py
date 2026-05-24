@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +12,7 @@ from xauusd_system.core.setup_identity import (
     cluster_summary_for,
     score_bucket_for,
 )
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists
 
 
 def build_agent_cluster_correlation_report(
@@ -79,12 +79,11 @@ def build_agent_cluster_correlation_report(
 
 
 def _load_rows(path: Path, *, symbol: str | None, limit: int) -> list[dict[str, object]]:
-    if not path.exists():
+    if not journal_source_exists(path):
         return []
     where = "WHERE symbol = ?" if symbol else ""
     params: tuple[object, ...] = (symbol, limit) if symbol else (limit,)
-    with sqlite3.connect(path) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(path) as conn:
         rows = conn.execute(
             f"""
             SELECT id, created_at, source, symbol, action, score, confidence, payload_json

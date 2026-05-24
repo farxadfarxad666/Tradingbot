@@ -16,6 +16,21 @@ from xauusd_system.models import MarketSnapshot
 DECISION_PAYLOAD_SCHEMA_VERSION = "decision-payload.v2"
 
 
+def _compute_shadow_match(signal: Any) -> dict[str, Any]:
+    """H1 audit: tag each decision with promotion_gate verdict for later A/B.
+
+    Lazy-imported so journal.py doesn't pull in research deps when unused.
+    Always returns a dict — `shadow_match.status="unmatched"` when no setup_id
+    or no gate artifact is available.
+    """
+    try:
+        from xauusd_system.research.shadow_match import shadow_match_from_signal
+
+        return shadow_match_from_signal(signal)
+    except Exception as exc:  # pragma: no cover - defensive, never block journal
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
 class _JournalConnection:
     def __init__(self, connection: Any, backend: str) -> None:
         object.__setattr__(self, "_connection", connection)
@@ -152,6 +167,7 @@ class TradeJournal:
                             "execution": asdict(result.execution),
                             "knowledge": asdict(result.knowledge),
                             "horizon": asdict(result.horizon),
+                            "shadow_match": _compute_shadow_match(result.signal),
                             "provenance": {
                                 "schema_version": DECISION_PAYLOAD_SCHEMA_VERSION,
                                 "source": source,

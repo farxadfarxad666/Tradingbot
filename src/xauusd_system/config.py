@@ -33,6 +33,13 @@ class RiskConfig:
     position_risk_budget_pcts: tuple[float, ...] = (2.0, 2.0, 1.5, 1.0, 1.0)
     max_total_open_risk_pct: float = 10.0
     max_total_open_lot_size: float = 0.05
+    # H5 audit: block pyramiding when combined open_risk_amount exceeds this
+    # fraction (0..1) of `max_total_open_risk_pct`. Default 0.6 leaves the last
+    # 40% of the portfolio budget as headroom for live volatility on existing
+    # positions, instead of spending the whole budget on add-ons that then
+    # have no room to breathe. Set to 1.0 to disable (allow add-ons up to the
+    # full hard cap).
+    pyramid_open_risk_threshold_pct: float = 0.6
     max_daily_loss_pct: float = 8.0
     max_floating_loss_pct: float = 8.0
     max_open_positions: int = 5
@@ -179,6 +186,7 @@ class RiskConfig:
             position_risk_budget_pcts=self.position_risk_budget_pcts,
             max_total_open_risk_pct=self.max_total_open_risk_pct,
             max_total_open_lot_size=self.max_total_open_lot_size,
+            pyramid_open_risk_threshold_pct=self.pyramid_open_risk_threshold_pct,
             max_daily_loss_pct=self.max_daily_loss_pct,
             max_floating_loss_pct=self.max_floating_loss_pct,
             max_open_positions=self.max_open_positions,

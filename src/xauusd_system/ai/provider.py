@@ -97,9 +97,25 @@ class MockLLMProvider:
         )
 
 
+DEFAULT_REQUEST_TIMEOUT_SECONDS = float(os.getenv("OPENAI_REQUEST_TIMEOUT", "8.0"))
+DEFAULT_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
+
+
 class OpenAILLMProvider:
-    def __init__(self, model: str | None = None) -> None:
+    def __init__(
+        self,
+        model: str | None = None,
+        *,
+        request_timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> None:
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+        self.request_timeout = (
+            float(request_timeout) if request_timeout is not None else DEFAULT_REQUEST_TIMEOUT_SECONDS
+        )
+        self.max_retries = (
+            int(max_retries) if max_retries is not None else DEFAULT_MAX_RETRIES
+        )
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is not set")
@@ -107,12 +123,25 @@ class OpenAILLMProvider:
             from openai import OpenAI  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError("Install the OpenAI SDK with: pip install openai") from exc
+        # Audit-2 C-C: enable SDK-level retries with exponential backoff on 429
+        # / 5xx, so transient rate-limit hiccups don't immediately degrade the
+        # AI ensemble to NEUTRAL. The SDK handles the backoff math; we cap the
+        # number of additional attempts to keep the per-tick budget bounded.
         try:
             import httpx
 
-            self._client = OpenAI(api_key=api_key, http_client=httpx.Client(trust_env=False))
+            self._client = OpenAI(
+                api_key=api_key,
+                http_client=httpx.Client(trust_env=False, timeout=self.request_timeout),
+                timeout=self.request_timeout,
+                max_retries=self.max_retries,
+            )
         except Exception:
-            self._client = OpenAI(api_key=api_key)
+            self._client = OpenAI(
+                api_key=api_key,
+                timeout=self.request_timeout,
+                max_retries=self.max_retries,
+            )
 
     def complete_json(self, instructions: str, input_text: str) -> LLMResult:
         response = self._client.responses.create(
@@ -120,6 +149,7 @@ class OpenAILLMProvider:
             instructions=instructions,
             input=input_text,
             reasoning={"effort": "low"},
+            timeout=self.request_timeout,
         )
         return LLMResult(text=response.output_text, provider="openai", model=self.model)
 

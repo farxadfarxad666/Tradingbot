@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import statistics
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -21,6 +20,7 @@ from xauusd_system.research.cost_model import (
     DEFAULT_SESSION_SPREAD_POINTS,
     classify_session_utc,
 )
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists
 
 
 DEFAULT_DB = Path("data/journal/trades.sqlite3")
@@ -44,15 +44,14 @@ def _parse_utc(value: str) -> datetime:
 
 
 def calibrate(db_path: Path = DEFAULT_DB) -> dict:
-    if not db_path.exists():
+    if not journal_source_exists(db_path):
         raise FileNotFoundError(f"Journal DB not found: {db_path}")
 
     by_session: dict[str, list[float]] = defaultdict(list)
     total_rows = 0
     valid_rows = 0
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(db_path) as conn:
         for row in conn.execute(
             "SELECT created_at, spread_at_send FROM decisions WHERE spread_at_send IS NOT NULL"
         ):

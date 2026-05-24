@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -9,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from xauusd_system.research.meta_filter import MetaFilterFeatures, score_meta_candidate
+from xauusd_system.research.journal_db import connect_journal
 
 
 def build_realized_meta_filter_report(
@@ -129,8 +129,7 @@ def _candidate_rows(
 def _load_rows(path: Path, *, symbol: str | None) -> list[dict[str, object]]:
     where = "WHERE t.symbol = ?" if symbol else ""
     params: tuple[object, ...] = (symbol,) if symbol else ()
-    with sqlite3.connect(path) as conn:
-        conn.row_factory = sqlite3.Row
+    with connect_journal(path) as conn:
         rows = conn.execute(
             f"""
             SELECT t.decision_id, t.position_id, t.entry_time, t.exit_time, t.action,

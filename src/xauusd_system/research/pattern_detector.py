@@ -37,13 +37,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from xauusd_system.research.journal_db import connect_journal, journal_source_exists, journal_source_name
 
 
 DEFAULT_DB = Path("data/journal/trades.sqlite3")
@@ -242,7 +243,7 @@ def classify_decision(payload: dict, created_at_iso: str, current_price: float |
 
 def scan_journal(db_path: Path = DEFAULT_DB, *, matched_only: bool = False) -> dict[str, Any]:
     """Scan all journal'ed decisions and classify each by pattern."""
-    if not db_path.exists():
+    if not journal_source_exists(db_path):
         raise FileNotFoundError(f"Journal DB not found: {db_path}")
 
     pattern_counts: Counter = Counter()
@@ -251,14 +252,12 @@ def scan_journal(db_path: Path = DEFAULT_DB, *, matched_only: bool = False) -> d
     pattern_wins: dict[str, int] = {}
     examples: dict[str, list[dict]] = {}
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-
+    with connect_journal(db_path) as conn:
         # Resolve matched position_ids if requested
         matched_pos_ids: set[str] = set()
         if matched_only:
             matched_pos_ids = {
-                row[0] for row in conn.execute(
+                row["position_id"] for row in conn.execute(
                     """
                     SELECT DISTINCT position_id FROM deal_events
                     WHERE entry = 'IN' AND magic = 260427 AND comment LIKE '%xauusd%'
@@ -346,7 +345,7 @@ def scan_journal(db_path: Path = DEFAULT_DB, *, matched_only: bool = False) -> d
 
     return {
         "generated_at": datetime.now(tz=timezone.utc).isoformat(),
-        "db_path": str(db_path),
+        "db_path": journal_source_name(db_path),
         "matched_only": matched_only,
         "decisions_scanned": scanned,
         "pattern_summary": pattern_summary,
