@@ -1327,6 +1327,52 @@ def test_aggregator_emits_math_breakdown_for_post_mortem() -> None:
     assert "final_score" in math
 
 
+def test_aggregator_caps_correlated_agreement_by_signal_cluster() -> None:
+    """Correlated peers must not stack as independent confirmations."""
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    base_kwargs = dict(
+        symbol=snapshot.symbol,
+        risk_level=RiskLevel.MEDIUM,
+        valid_until=snapshot.tick.time + timedelta(minutes=15),
+    )
+    technical = AgentDecision(
+        agent="technical", bias=Bias.SELL, confidence=70,
+        reason="bear technical", metadata={"adx_h1": 35.0, "rsi_m15": 55.0}, **base_kwargs,
+    )
+    gold_regime = AgentDecision(
+        agent="gold_regime", bias=Bias.SELL, confidence=80,
+        reason="same price-trend cluster", metadata={"regime": "bear_trend"}, **base_kwargs,
+    )
+    model_ranked = AgentDecision(
+        agent="model_ranked_indicator", bias=Bias.SELL, confidence=80,
+        reason="same price-trend cluster again", metadata={}, **base_kwargs,
+    )
+    fundamental = AgentDecision(
+        agent="fundamental", bias=Bias.SELL, confidence=90,
+        reason="macro sell", metadata={"dxy_trend": 1.0}, **base_kwargs,
+    )
+    correlation = AgentDecision(
+        agent="correlation_veto", bias=Bias.SELL, confidence=75,
+        reason="same DXY macro factor", metadata={"dxy_trend": 1.0}, **base_kwargs,
+    )
+
+    signal = SignalAggregator(config.weights).combine(
+        snapshot.symbol,
+        [technical, gold_regime, model_ranked, fundamental, correlation],
+        snapshot.tick.time,
+        TradingHorizon.SHORT,
+    )
+
+    components = signal.forecast["components"]
+    math = signal.forecast["math_breakdown"]
+    assert math["agreement_cluster_cap_active"] is True
+    assert math["agreement_bonus_total"] == 11.0  # price_trend same-cluster cap 3 + macro cap 8
+    assert any("same_cluster_cap" in item for item in components)
+    assert any("correlation_veto_agreement_suppressed=macro_duplicate" in item for item in components)
+    assert not any("correlation_veto_agreement_bonus" in item for item in components)
+
+
 def test_aggregator_excludes_non_openai_ai_from_score() -> None:
     """AI agents contribute to score ONLY when metadata.provider == 'openai'.
 

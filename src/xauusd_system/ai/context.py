@@ -26,16 +26,17 @@ def build_ai_memory_context(
     lines = [
         "AI memory context for XAUUSD decision support.",
         "Use this only as evidence; do not recommend orders directly.",
+        "Performance/PnL statistics are intentionally suppressed to avoid feedback bias.",
         f"horizon={horizon.value}",
         (
-            "account="
-            f"balance:{account.balance:.2f}, equity:{account.equity:.2f}, "
-            f"floating_pnl:{account.floating_pnl:.2f}, open_risk:{account.open_risk_amount:.2f}, "
+            "account_exposure="
+            f"open_risk:{account.open_risk_amount:.2f}, "
             f"open_positions:{account.open_positions}, trades_today:{account.trades_today}"
         ),
         (
             "market="
             f"price:{snapshot.tick.mid:.2f}, spread_policy:observability_only_not_trade_gate, "
+            f"dxy_source:{snapshot.macro.dxy_source}, "
             f"macro_event_now:{snapshot.macro.high_impact_event_now}, "
             f"macro_event_soon:{snapshot.macro.high_impact_event_soon}, "
             f"political:{snapshot.political.regime.value}, "
@@ -59,39 +60,15 @@ def _append_journal_memory(lines: list[str], journal: TradeJournal, analytics_li
         "journal_memory="
         f"decisions:{analytics.get('decision_count', 0)}, "
         f"blocked:{analytics.get('blocked_count', 0)}, "
-        f"accepted:{analytics.get('accepted_trade_count', 0)}"
+        f"accepted:{analytics.get('accepted_trade_count', 0)}, "
+        "performance_metrics:suppressed"
     )
-    profit_loss = _dict(analytics.get("profit_loss"))
-    if profit_loss:
-        lines.append(
-            "recent_directional_outcomes="
-            f"total:{profit_loss.get('total', 0)}, "
-            f"wins:{profit_loss.get('wins', 0)}, losses:{profit_loss.get('losses', 0)}, "
-            f"winrate_pct:{profit_loss.get('winrate_pct', 0)}, "
-            f"avg_signed_points:{profit_loss.get('avg_signed_points', 0)}"
-        )
     for item in _list(analytics.get("block_reasons"))[:3]:
         item = _dict(item)
         lines.append(
             "top_block_reason="
             f"{item.get('category', 'unknown')} count:{item.get('count', 0)} "
             f"latest:{_short(item.get('latest_reason'))}"
-        )
-    for item in _list(analytics.get("horizon_performance"))[:3]:
-        item = _dict(item)
-        lines.append(
-            "horizon_perf="
-            f"{item.get('horizon', 'UNKNOWN')} total:{item.get('total', 0)} "
-            f"winrate_pct:{item.get('winrate_pct', 0)} "
-            f"avg_signed_points:{item.get('avg_signed_points', 0)}"
-        )
-    for item in _list(analytics.get("score_performance"))[:4]:
-        item = _dict(item)
-        lines.append(
-            "score_bucket_perf="
-            f"{item.get('score_bucket', 'UNKNOWN')} total:{item.get('total', 0)} "
-            f"winrate_pct:{item.get('winrate_pct', 0)} "
-            f"avg_signed_points:{item.get('avg_signed_points', 0)}"
         )
 
 
@@ -105,11 +82,8 @@ def _append_backtest_memory(lines: list[str], artifacts_dir: Path) -> None:
             continue
         lines.append(
             "research_memory="
-            f"{label} trades:{payload.get('trade_count', 'n/a')} "
-            f"return_pct:{payload.get('return_pct', 'n/a')} "
-            f"max_dd_pct:{payload.get('max_drawdown_pct', 'n/a')} "
-            f"expectancy_r:{payload.get('expectancy_r', 'n/a')} "
-            f"winrate_pct:{payload.get('winrate_pct', 'n/a')}"
+            f"{label} artifact_present:true "
+            "performance_metrics:suppressed"
         )
 
 

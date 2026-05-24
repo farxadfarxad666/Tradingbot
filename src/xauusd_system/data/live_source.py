@@ -43,9 +43,11 @@ class LiveDataSource:
         # historically hardcoded dxy_trend=0.0 because FRED doesn't ship
         # DXY directly, so CorrelationVetoAgent and the AI macro agents
         # always saw zero. Live MT5 fetch is real-time and broker-aligned.
-        live_dxy = self._live_dxy_trend()
-        if live_dxy != 0.0:
-            macro = replace(macro, dxy_trend=live_dxy)
+        live_dxy, dxy_source = self._live_dxy_trend()
+        if live_dxy is None:
+            macro = replace(macro, dxy_source=dxy_source)
+        else:
+            macro = replace(macro, dxy_trend=live_dxy, dxy_source=dxy_source)
         return MarketSnapshot(
             symbol=base.symbol,
             tick=base.tick,
@@ -58,17 +60,17 @@ class LiveDataSource:
             political=self._latest_political(),
         )
 
-    def _live_dxy_trend(self) -> float:
+    def _live_dxy_trend(self) -> tuple[float | None, str]:
         try:
             from xauusd_system.mt5_connector import MT5Connector
             connector = MT5Connector(self.config.symbol.symbol_candidates)
             try:
                 connector.connect()
-                return float(connector.dxy_trend())
+                return float(connector.dxy_trend()), "mt5"
             finally:
                 connector.shutdown()
         except Exception:
-            return 0.0
+            return None, "missing"
 
     def _latest_macro(self) -> MacroState:
         latest = self._latest_fundamental_row()
@@ -76,6 +78,7 @@ class LiveDataSource:
             event_now, event_soon = self.calendar.blackout_flags()
             return MacroState(
                 dxy_trend=latest.dxy_trend,
+                dxy_source="fundamentals",
                 us10y_trend=latest.us10y_trend,
                 real_yield_trend=latest.real_yield_trend,
                 fed_bias=latest.fed_bias,

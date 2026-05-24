@@ -42,6 +42,7 @@ class CorrelationVetoAgent(Agent):
         valid_until = snapshot.tick.time + timedelta(minutes=30)
         macro = snapshot.macro
         dxy = float(getattr(macro, "dxy_trend", 0.0) or 0.0)
+        dxy_source = str(getattr(macro, "dxy_source", "unknown") or "unknown")
         real_yield = float(getattr(macro, "real_yield_trend", 0.0) or 0.0)
 
         # Combined USD-pressure score: DXY + real_yields both pressure gold same way
@@ -73,6 +74,8 @@ class CorrelationVetoAgent(Agent):
 
         if real_yield != 0:
             notes.append(f"real_yield_trend={real_yield:.2f}")
+        if dxy_source != "mt5":
+            notes.append(f"dxy_source={dxy_source}")
 
         return AgentDecision(
             agent=self.name,
@@ -84,6 +87,7 @@ class CorrelationVetoAgent(Agent):
             valid_until=valid_until,
             metadata={
                 "dxy_trend": dxy,
+                "dxy_source": dxy_source,
                 "real_yield_trend": real_yield,
                 "usd_pressure_composite": round(usd_pressure, 3),
                 "advisory_only": True,

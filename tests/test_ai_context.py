@@ -16,7 +16,15 @@ def test_ai_memory_context_includes_account_market_and_research(tmp_path) -> Non
 
     assert "AI memory context" in context
     assert "horizon=SHORT" in context
-    assert "account=balance:1000.00" in context
+    assert "Performance/PnL statistics are intentionally suppressed" in context
+    assert "account_exposure=open_risk:" in context
+    assert "balance:" not in context
+    assert "equity:" not in context
+    assert "floating_pnl:" not in context
     assert "market=price:" in context
     assert "journal_memory=decisions:" in context
+    assert "performance_metrics:suppressed" in context
     assert "research_memory=approved_long_short" in context
+    assert "winrate_pct:" not in context
+    assert "avg_signed_points:" not in context
+    assert "return_pct:" not in context
