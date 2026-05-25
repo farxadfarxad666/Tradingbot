@@ -126,9 +126,16 @@ def _entry_conditions(
     technical = _vote(votes, "technical")
     gold_regime = _vote(votes, "gold_regime")
     model_ranked = _vote(votes, "model_ranked_indicator")
+    structure_fib = _vote(votes, "structure_fibonacci")
     rectangle = _vote(votes, "rectangle_breakout")
     fundamental = _vote(votes, "fundamental")
     political = _vote(votes, "political")
+    correlation_veto = _vote(votes, "correlation_veto")
+    volatility_regime = _vote(votes, "volatility_regime")
+    mean_reversion = _vote(votes, "mean_reversion")
+    ai_technical = _vote(votes, "ai_technical")
+    ai_fundamental = _vote(votes, "ai_fundamental")
+    ai_macro_political = _vote(votes, "ai_macro_political")
 
     technical_meta = _metadata(technical)
     rectangle_meta = _metadata(rectangle)
@@ -260,9 +267,16 @@ def _entry_conditions(
             _agent_summary(technical),
             _agent_summary(gold_regime),
             _agent_summary(model_ranked),
+            _agent_summary(structure_fib),
             _agent_summary(rectangle),
             _agent_summary(fundamental),
             _agent_summary(political),
+            _agent_summary(correlation_veto),
+            _agent_summary(volatility_regime),
+            _agent_summary(mean_reversion),
+            _agent_summary(ai_technical),
+            _agent_summary(ai_fundamental),
+            _agent_summary(ai_macro_political),
         ],
         "conditions": conditions,
         "waiting_count": sum(1 for condition in conditions if not condition["passed"]),
