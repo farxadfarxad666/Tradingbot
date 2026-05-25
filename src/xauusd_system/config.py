@@ -255,13 +255,9 @@ class AgentWeights:
     ai_technical: float = 15.0
     ai_fundamental: float = 15.0
     ai_macro_political: float = 20.0
-    # Advisory agents — small weights, mostly feed conflict_penalty in aggregator.
     correlation_veto: float = 10.0
-    volatility_regime: float = 0.0  # observation-only; surfaces regime in math_breakdown
-    # Mean-reversion agent: live weight 0 by default (report-only) until
-    # walk-forward proves edge. Operator bumps to non-zero in dashboard
-    # when the agent's range-regime entries earn a track record.
-    mean_reversion: float = 0.0
+    volatility_regime: float = 8.0
+    mean_reversion: float = 8.0
 
 
 @dataclass(frozen=True)
