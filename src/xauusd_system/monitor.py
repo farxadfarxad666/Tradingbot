@@ -61,6 +61,7 @@ class DataMonitor:
 
     def run(self, *, from_date: str, to_date: str, symbol: str = "GOLD") -> None:
         print("monitor=started")
+        self._write_status()
         while True:
             now = time.time()
             self._refresh_if_due(now, from_date, to_date)
