@@ -10,9 +10,12 @@ from xauusd_system.models import AccountState
 BOT_MAGIC = 260427
 BOT_COMMENT_MARKER = "xauusd"
 
+_DEFAULT_SYMBOL_CANDIDATES = ("GOLD", "XAUUSD", "XAUUSD.", "GOLD#")
+
 
 class MT5AccountReader:
     def __init__(self, symbol: str = "GOLD", terminal_path: str | None = None, contract_size: float = 100.0) -> None:
+        self._requested_symbol = symbol
         self.symbol = symbol
         self.terminal_path = terminal_path or os.getenv("MT5_PATH")
         self.contract_size = contract_size
@@ -34,6 +37,7 @@ class MT5AccountReader:
         if not initialized:
             raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
         self.mt5 = mt5
+        self.symbol = self._resolve_symbol()
 
     def shutdown(self) -> None:
         if self.mt5 is not None:
@@ -68,6 +72,17 @@ class MT5AccountReader:
             consecutive_losses_today=_consecutive_losses_today(day_deals, self.symbol),
             is_demo=account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO,
         )
+
+    def _resolve_symbol(self) -> str:
+        mt5 = self._require_mt5()
+        candidates = [self._requested_symbol] + [c for c in _DEFAULT_SYMBOL_CANDIDATES if c != self._requested_symbol]
+        for candidate in candidates:
+            info = mt5.symbol_info(candidate)
+            if info is not None:
+                if not info.visible:
+                    mt5.symbol_select(candidate, True)
+                return candidate
+        return self._requested_symbol
 
     def _require_mt5(self) -> Any:
         if self.mt5 is None:
