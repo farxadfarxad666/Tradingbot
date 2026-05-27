@@ -36,37 +36,57 @@ class MT5Connector:
         *,
         period_days: int = 10,
     ) -> float:
-        """Live DXY trend signal from MT5, normalised to roughly [-1, 1].
+        """DXY trend from the official ICE basket formula, normalised to [-1, 1].
 
-        Resolves the DXY symbol dynamically: first tries common spot names
-        (DXY/USDX/USDOLLAR), then scans for futures contracts (USDX-*)
-        which is what XM exposes (e.g. `USDX-JUN26`). The first symbol
-        that returns >=2 daily candles is used. Trend = (close_now -
-        close_{N}) / close_{N}, scaled by 50 so a 2% move ≈ ±1 (DXY
-        rarely moves more than ±2% per 10 trading days), clipped to
-        [-1, 1].
+        Computes DXY from six major forex pairs using the real ICE weights:
+          DXY = 50.14348112 × EURUSD^-0.576 × USDJPY^0.136
+                × GBPUSD^-0.119 × USDCAD^0.091 × USDSEK^0.042 × USDCHF^0.036
 
-        Returns 0.0 if no DXY symbol is available — caller falls back to
-        the CSV macro value (also 0.0 today), so no behaviour change in
-        that case.
+        Major forex pairs are priced identically across all brokers
+        (interbank market), so this gives consistent results regardless of
+        which MT5 terminal is used — unlike broker-specific DXY/USDX CFDs.
+
+        Trend = (dxy_now - dxy_then) / dxy_then, scaled by 50 so a 2%
+        move ≈ ±1, clipped to [-1, 1].
         """
         mt5 = self._require_mt5()
-        # Build candidate list dynamically: explicit spot names first,
-        # then any USDX-* futures contract surfaced by the broker.
-        spot_candidates = ("DXY", "USDX", "USDOLLAR", "DX", "_DXY", "DXYL", "USDIDX")
-        candidates = list(spot_candidates)
-        try:
-            futures = mt5.symbols_get("USDX-*") or []
-            for sym in futures:
-                if getattr(sym, "name", None):
-                    candidates.append(sym.name)
-        except Exception:
-            pass
+        dxy_now = self._compute_dxy_from_basket(mt5, offset=0)
+        if dxy_now is None:
+            return 0.0
+        dxy_then = self._compute_dxy_from_basket(mt5, offset=period_days)
+        if dxy_then is None or dxy_then <= 0:
+            return 0.0
+        raw_pct = (dxy_now - dxy_then) / dxy_then
+        scaled = raw_pct * 50.0
+        return max(-1.0, min(1.0, scaled))
+
+    def _compute_dxy_from_basket(self, mt5: Any, *, offset: int = 0) -> float | None:
+        """Compute DXY value at a given bar offset using ICE basket formula."""
+        basket = _DXY_BASKET
+        closes: dict[str, float] = {}
+        for sym, _weight, candidates in basket:
+            close = self._resolve_close(mt5, candidates, offset)
+            if close is None:
+                return None
+            closes[sym] = close
+        return (
+            _DXY_CONSTANT
+            * (closes["EURUSD"] ** -0.576)
+            * (closes["USDJPY"] ** 0.136)
+            * (closes["GBPUSD"] ** -0.119)
+            * (closes["USDCAD"] ** 0.091)
+            * (closes["USDSEK"] ** 0.042)
+            * (closes["USDCHF"] ** 0.036)
+        )
+
+    @staticmethod
+    def _resolve_close(mt5: Any, candidates: tuple[str, ...], offset: int) -> float | None:
+        """Get daily close for the first available symbol from candidates."""
         for sym in candidates:
             try:
                 info = mt5.symbol_info(sym)
             except Exception:
-                info = None
+                continue
             if info is None:
                 continue
             if not info.visible:
@@ -75,22 +95,17 @@ class MT5Connector:
                 except Exception:
                     pass
             try:
-                rows = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_D1, 0, period_days + 1)
+                rows = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_D1, 0, offset + 1)
             except Exception:
-                rows = None
-            if rows is None or len(rows) < 2:
+                continue
+            if rows is None or len(rows) < offset + 1:
                 continue
             try:
-                close_now = float(rows[-1]["close"])
-                close_then = float(rows[0]["close"])
+                return float(rows[0]["close"])
             except (KeyError, ValueError, TypeError):
                 continue
-            if close_then <= 0:
-                continue
-            raw_pct = (close_now - close_then) / close_then
-            scaled = raw_pct * 50.0
-            return max(-1.0, min(1.0, scaled))
-        return 0.0
+        return None
+
 
     def current_tick(self) -> Tick:
         mt5 = self._require_mt5()
@@ -337,3 +352,15 @@ def _safe_call(func: Any) -> Any | None:
         return func()
     except Exception:
         return None
+
+
+_DXY_CONSTANT = 50.14348112
+
+_DXY_BASKET: list[tuple[str, float, tuple[str, ...]]] = [
+    ("EURUSD", -0.576, ("EURUSD", "EURUSDm", "EURUSD.a", "EURUSD_i")),
+    ("USDJPY", 0.136, ("USDJPY", "USDJPYm", "USDJPY.a", "USDJPY_i")),
+    ("GBPUSD", -0.119, ("GBPUSD", "GBPUSDm", "GBPUSD.a", "GBPUSD_i")),
+    ("USDCAD", 0.091, ("USDCAD", "USDCADm", "USDCAD.a", "USDCAD_i")),
+    ("USDSEK", 0.042, ("USDSEK", "USDSEKm", "USDSEK.a", "USDSEK_i")),
+    ("USDCHF", 0.036, ("USDCHF", "USDCHFm", "USDCHF.a", "USDCHF_i")),
+]

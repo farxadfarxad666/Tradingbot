@@ -1,0 +1,14 @@
+Metadata-Version: 2.4
+Name: xauusd-trading-system
+Version: 0.1.0
+Summary: Multi-agent XAUUSD trading architecture for XM MT5.
+Requires-Python: >=3.11
+Requires-Dist: fastapi>=0.111.0
+Requires-Dist: psycopg[binary]>=3.1.0
+Requires-Dist: uvicorn[standard]>=0.30.0
+Provides-Extra: ai
+Requires-Dist: openai>=1.0.0; extra == "ai"
+Provides-Extra: mt5
+Requires-Dist: MetaTrader5>=5.0.45; extra == "mt5"
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0.0; extra == "dev"
