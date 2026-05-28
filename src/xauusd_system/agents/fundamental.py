@@ -28,49 +28,67 @@ class FundamentalAgent(Agent):
         score = 0.0
         reasons: list[str] = []
 
+        def _mag(value: float) -> float:
+            """Clamp magnitude to [0, 1] so weak signals get weak score and
+            strong signals saturate at the cap. Previously dxy_trend=0.05 and
+            dxy_trend=0.95 both contributed ±20 — now scaled."""
+            return min(abs(float(value or 0.0)), 1.0)
+
         if macro.dxy_trend > 0:
-            score -= 20
-            reasons.append(f"stronger USD pressures gold ({macro.dxy_source})")
+            delta = 20.0 * _mag(macro.dxy_trend)
+            score -= delta
+            reasons.append(f"stronger USD pressures gold (-{delta:.1f}, {macro.dxy_source})")
         elif macro.dxy_trend < 0:
-            score += 20
-            reasons.append(f"weaker USD supports gold ({macro.dxy_source})")
+            delta = 20.0 * _mag(macro.dxy_trend)
+            score += delta
+            reasons.append(f"weaker USD supports gold (+{delta:.1f}, {macro.dxy_source})")
         elif macro.dxy_source != "mt5":
             reasons.append(f"DXY unavailable from live MT5 source={macro.dxy_source}")
 
         if macro.us10y_trend > 0:
-            score -= 20
-            reasons.append("rising US 10Y yield pressures gold")
+            delta = 20.0 * _mag(macro.us10y_trend)
+            score -= delta
+            reasons.append(f"rising US 10Y yield pressures gold (-{delta:.1f})")
         elif macro.us10y_trend < 0:
-            score += 20
-            reasons.append("falling US 10Y yield supports gold")
+            delta = 20.0 * _mag(macro.us10y_trend)
+            score += delta
+            reasons.append(f"falling US 10Y yield supports gold (+{delta:.1f})")
 
         if macro.real_yield_trend > 0:
-            score -= 25
-            reasons.append("rising real yields pressure gold")
+            delta = 25.0 * _mag(macro.real_yield_trend)
+            score -= delta
+            reasons.append(f"rising real yields pressure gold (-{delta:.1f})")
         elif macro.real_yield_trend < 0:
-            score += 25
-            reasons.append("falling real yields support gold")
+            delta = 25.0 * _mag(macro.real_yield_trend)
+            score += delta
+            reasons.append(f"falling real yields support gold (+{delta:.1f})")
 
         if macro.fed_bias > 0:
-            score -= 15
-            reasons.append("hawkish Fed bias pressures gold")
+            delta = 15.0 * _mag(macro.fed_bias)
+            score -= delta
+            reasons.append(f"hawkish Fed bias pressures gold (-{delta:.1f})")
         elif macro.fed_bias < 0:
-            score += 15
-            reasons.append("dovish Fed bias supports gold")
+            delta = 15.0 * _mag(macro.fed_bias)
+            score += delta
+            reasons.append(f"dovish Fed bias supports gold (+{delta:.1f})")
 
         if macro.inflation_surprise > 0:
-            score += 10
-            reasons.append("inflation surprise supports hedge demand")
+            delta = 10.0 * _mag(macro.inflation_surprise)
+            score += delta
+            reasons.append(f"inflation surprise supports hedge demand (+{delta:.1f})")
         elif macro.inflation_surprise < 0:
-            score -= 10
-            reasons.append("soft inflation reduces hedge demand")
+            delta = 10.0 * _mag(macro.inflation_surprise)
+            score -= delta
+            reasons.append(f"soft inflation reduces hedge demand (-{delta:.1f})")
 
         if macro.jobs_surprise > 0:
-            score -= 10
-            reasons.append("strong jobs data supports USD/yields")
+            delta = 10.0 * _mag(macro.jobs_surprise)
+            score -= delta
+            reasons.append(f"strong jobs data supports USD/yields (-{delta:.1f})")
         elif macro.jobs_surprise < 0:
-            score += 10
-            reasons.append("weak jobs data supports rate-cut expectations")
+            delta = 10.0 * _mag(macro.jobs_surprise)
+            score += delta
+            reasons.append(f"weak jobs data supports rate-cut expectations (+{delta:.1f})")
 
         if score >= 25:
             bias = Bias.BUY
