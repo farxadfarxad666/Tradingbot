@@ -65,16 +65,24 @@ def atr(candles: list[Candle], period: int = 14) -> float:
 
 
 def rsi(values: list[float], period: int = 14) -> float:
+    """Wilder's RSI (RMA smoothing).
+
+    Industry-standard implementation matching MT5 / TradingView. Previously
+    used a simple period-window mean of gains/losses which produced values
+    diverging from MT5 by 5-15 points during trending/volatile periods.
+    Wilder's RMA seeds with the simple mean of the first `period` deltas
+    then applies recursive smoothing: `rma[t] = (rma[t-1] * (period-1) + value[t]) / period`.
+    """
     if len(values) <= period:
         return 50.0
-    gains: list[float] = []
-    losses: list[float] = []
-    for previous, current in zip(values[-period - 1 :], values[-period:]):
-        change = current - previous
-        gains.append(max(change, 0.0))
-        losses.append(abs(min(change, 0.0)))
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    diffs = [values[i] - values[i - 1] for i in range(1, len(values))]
+    gains = [max(d, 0.0) for d in diffs]
+    losses = [-min(d, 0.0) for d in diffs]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(diffs)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
     if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
@@ -82,18 +90,28 @@ def rsi(values: list[float], period: int = 14) -> float:
 
 
 def adx(candles: list[Candle], period: int = 14) -> float:
-    if len(candles) <= period + 1:
-        return 0.0
+    """Wilder's ADX with cumulative RMA smoothing on TR/+DM/-DM/DX.
 
+    Industry-standard implementation matching MT5 / TradingView. Previously
+    used a simple period-window sum of +DM/-DM/TR which produced ADX values
+    diverging from MT5 by 5-20 points and breaking regime classification.
+    Steps:
+      1) Per-bar +DM, -DM, TR.
+      2) Wilder-smooth each series with `period`.
+      3) +DI = 100 * smoothed_+DM / smoothed_TR; -DI similarly.
+      4) DX = 100 * |+DI − −DI| / (+DI + −DI).
+      5) ADX = Wilder-smoothed DX with `period`.
+    """
+    if len(candles) <= period * 2:
+        return 0.0
     plus_dm: list[float] = []
     minus_dm: list[float] = []
     true_ranges: list[float] = []
-
     for previous, current in zip(candles, candles[1:]):
         up_move = current.high - previous.high
         down_move = previous.low - current.low
-        plus_dm.append(up_move if up_move > down_move and up_move > 0 else 0.0)
-        minus_dm.append(down_move if down_move > up_move and down_move > 0 else 0.0)
+        plus_dm.append(up_move if (up_move > down_move and up_move > 0) else 0.0)
+        minus_dm.append(down_move if (down_move > up_move and down_move > 0) else 0.0)
         true_ranges.append(
             max(
                 current.high - current.low,
@@ -101,18 +119,32 @@ def adx(candles: list[Candle], period: int = 14) -> float:
                 abs(current.low - previous.close),
             )
         )
-
-    tr_window = true_ranges[-period:]
-    tr_sum = sum(tr_window)
-    if tr_sum == 0:
+    if len(true_ranges) < period:
         return 0.0
 
-    plus_di = 100.0 * (sum(plus_dm[-period:]) / tr_sum)
-    minus_di = 100.0 * (sum(minus_dm[-period:]) / tr_sum)
-    denominator = plus_di + minus_di
-    if denominator == 0:
-        return 0.0
-    return 100.0 * abs(plus_di - minus_di) / denominator
+    smoothed_tr = sum(true_ranges[:period])
+    smoothed_plus_dm = sum(plus_dm[:period])
+    smoothed_minus_dm = sum(minus_dm[:period])
+    dx_series: list[float] = []
+    for i in range(period, len(true_ranges)):
+        smoothed_tr = smoothed_tr - (smoothed_tr / period) + true_ranges[i]
+        smoothed_plus_dm = smoothed_plus_dm - (smoothed_plus_dm / period) + plus_dm[i]
+        smoothed_minus_dm = smoothed_minus_dm - (smoothed_minus_dm / period) + minus_dm[i]
+        if smoothed_tr == 0:
+            continue
+        plus_di = 100.0 * (smoothed_plus_dm / smoothed_tr)
+        minus_di = 100.0 * (smoothed_minus_dm / smoothed_tr)
+        denom = plus_di + minus_di
+        if denom == 0:
+            dx_series.append(0.0)
+            continue
+        dx_series.append(100.0 * abs(plus_di - minus_di) / denom)
+    if len(dx_series) < period:
+        return dx_series[-1] if dx_series else 0.0
+    adx_value = sum(dx_series[:period]) / period
+    for i in range(period, len(dx_series)):
+        adx_value = (adx_value * (period - 1) + dx_series[i]) / period
+    return adx_value
 
 
 def recent_high(candles: list[Candle], lookback: int = 20) -> float:

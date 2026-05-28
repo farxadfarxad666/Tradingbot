@@ -229,31 +229,47 @@ def test_structure_fibonacci_agent_adds_advisory_context() -> None:
     assert "elliott" in decision.metadata
 
 
-def test_model_ranked_indicator_confirms_buy_breakout_only() -> None:
+def test_model_ranked_indicator_confirms_buy_with_three_or_more() -> None:
+    """Multi-confirmation v2: BUY emitted only with 3+ of 4 indicator-discovery conditions."""
     snapshot = MockMarketData().snapshot()
-    previous_high = max(item.high for item in snapshot.candles_m15[-25:-1])
-    breakout_snapshot = replace(snapshot, tick=replace(snapshot.tick, bid=previous_high + 0.10, ask=previous_high + 0.20))
+    # Force breakout: rewrite last M15 candle so close > previous 24-bar high
+    # and previous bar's close did not breach (so it's a fresh transition).
+    prev_24_high = max(c.high for c in snapshot.candles_m15[-26:-2])
+    breakout_close = prev_24_high + 0.50
+    last_candle = snapshot.candles_m15[-1]
+    new_last = replace(last_candle, close=breakout_close, high=breakout_close + 0.10)
+    new_m15 = snapshot.candles_m15[:-1] + [new_last]
+    breakout_snapshot = replace(snapshot, candles_m15=new_m15)
 
     decision = ModelRankedIndicatorAgent().analyze(breakout_snapshot)
 
     assert decision.agent == "model_ranked_indicator"
     assert decision.bias == Bias.BUY
-    assert decision.confidence == 53
-    assert decision.metadata["candidate_rule"] == "m15_24_bar_breakout"
-    assert decision.metadata["candidate_recommendation"] == "candidate"
-    assert decision.metadata["breakout_up"] is True
+    assert decision.confidence in {50, 70}
+    assert decision.metadata["variant"] == "multi_confirmation_v2"
+    assert decision.metadata["cond_breakout_now"] is True
+    assert decision.metadata["confirmations"] >= 3
 
 
-def test_model_ranked_indicator_does_not_approve_sell_breakdown() -> None:
+def test_model_ranked_indicator_never_emits_sell() -> None:
+    """SELL is permanently disabled (indicator_discovery: all SELL variants score=0).
+
+    Agent only emits BUY (3+ confirmations) or NEUTRAL — never SELL, regardless
+    of breakdown setups or bearish conditions.
+    """
     snapshot = MockMarketData().snapshot()
-    previous_low = min(item.low for item in snapshot.candles_m15[-25:-1])
-    breakdown_snapshot = replace(snapshot, tick=replace(snapshot.tick, bid=previous_low - 0.20, ask=previous_low - 0.10))
+    prev_24_low = min(c.low for c in snapshot.candles_m15[-26:-2])
+    breakdown_close = prev_24_low - 0.50
+    last_candle = snapshot.candles_m15[-1]
+    new_last = replace(last_candle, close=breakdown_close, low=breakdown_close - 0.10)
+    new_m15 = snapshot.candles_m15[:-1] + [new_last]
+    breakdown_snapshot = replace(snapshot, candles_m15=new_m15)
 
     decision = ModelRankedIndicatorAgent().analyze(breakdown_snapshot)
 
-    assert decision.bias == Bias.NEUTRAL
-    assert decision.metadata["breakdown_down"] is True
-    assert "not an approved" in decision.reason
+    assert decision.bias != Bias.SELL
+    assert decision.metadata["variant"] == "multi_confirmation_v2"
+    assert "indicator_discovery" in decision.metadata["sell_disabled_reason"]
 
 
 def test_rectangle_breakout_agent_confirms_critical_buy_breakout() -> None:

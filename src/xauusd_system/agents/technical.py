@@ -58,11 +58,27 @@ class TechnicalAgent(Agent):
         m15_atr = atr(candles_m15, 14)
         resistance = recent_high(candles_m15, 24)
         support = recent_low(candles_m15, 24)
+        # Breakout detection on bar CLOSE — not on tick mid. Intra-bar tick
+        # cross of the 24-bar high re-fired BUY signals on every iteration
+        # until the bar closed back below, inflating confidence on the same
+        # event. Now we check whether the LAST closed bar's close broke
+        # the prior 24-bar range AND the previous bar did not.
+        last_close_m15 = candles_m15[-1].close
         previous_24 = candles_m15[-25:-1]
         previous_resistance = max((item.high for item in previous_24), default=resistance)
         previous_support = min((item.low for item in previous_24), default=support)
-        breakout_up = current > previous_resistance
-        breakdown_down = current < previous_support
+        prev_bar_close = candles_m15[-2].close if len(candles_m15) >= 2 else last_close_m15
+        prev_24_for_prev = candles_m15[-26:-2] if len(candles_m15) >= 26 else previous_24
+        prev_bar_prev_resistance = max((item.high for item in prev_24_for_prev), default=previous_resistance)
+        prev_bar_prev_support = min((item.low for item in prev_24_for_prev), default=previous_support)
+        breakout_up = (
+            last_close_m15 > previous_resistance
+            and prev_bar_close <= prev_bar_prev_resistance
+        )
+        breakdown_down = (
+            last_close_m15 < previous_support
+            and prev_bar_close >= prev_bar_prev_support
+        )
 
         # Tick-volume confirmation: require the entry bar's tick volume to
         # exceed `multiplier × SMA(tick_volume, lookback)`. False breakouts
@@ -115,9 +131,15 @@ class TechnicalAgent(Agent):
             reasons.append("M15 pullback RSI supports sell")
 
         if breakout_up:
-            reasons.append("M15 breakout above previous 24-bar resistance observed")
+            # indicator_discovery: m15_24_bar_breakout BUY = 52.54% WR over
+            # 5719 samples, score 0.989 (best candidate). Now scored directly
+            # (was orphaned before — metadata logged but no score impact).
+            score += 15
+            reasons.append("M15 breakout above previous 24-bar resistance (BUY +15)")
         elif breakdown_down:
-            reasons.append("M15 breakdown below previous 24-bar support observed")
+            # indicator_discovery: m15_24_bar_breakdown SELL has score=0 (WR
+            # 45.93%, no historical edge). Observed but not scored.
+            reasons.append("M15 breakdown below previous 24-bar support observed (no SELL edge)")
         elif self.tick_volume_multiplier > 0 and not volume_confirmed:
             reasons.append(
                 f"M15 break filtered: tick volume below "

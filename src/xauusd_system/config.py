@@ -247,17 +247,33 @@ class RiskConfig:
 class AgentWeights:
     technical: float = 50.0
     gold_regime: float = 25.0
-    model_ranked_indicator: float = 10.0
+    # Demoted to observation-only after meta-filter walk-forward 2026: 41 BUY
+    # breakout votes, WR=0%, avg=-100 pts. Historical 5-year discovery showed
+    # 52.54% WR but live execution loses 100% — likely persistent re-vote on
+    # every tick once price > previous_24_bar_high, or label-leak in research.
+    # Operator can re-enable in dashboard after a better implementation passes
+    # walk-forward. Agent still emits decisions for journal/research.
+    model_ranked_indicator: float = 0.0
     structure_fibonacci: float = 8.0
-    rectangle_breakout: float = 12.0
+    # Demoted to observation-only after meta-filter walk-forward 2026: 5 votes,
+    # WR=0%, all losses. Sample tiny but consistent with model_ranked failure
+    # mode (persistent breakout signal). Critical-time bonus in aggregator
+    # still fires only with same-direction primary agreement at news events
+    # (safer subset).
+    rectangle_breakout: float = 0.0
     fundamental: float = 35.0
     political: float = 15.0
     ai_technical: float = 15.0
     ai_fundamental: float = 15.0
     ai_macro_political: float = 20.0
     correlation_veto: float = 10.0
-    volatility_regime: float = 8.0
-    mean_reversion: float = 8.0
+    # Agent always emits Bias.NEUTRAL (advisory only) — weight had no effect
+    # on score, only metadata. Set to 0 to make intent explicit; aggregator
+    # math is unchanged.
+    volatility_regime: float = 0.0
+    # Observation-only until walk-forward proves edge (per engine.py comment).
+    # Operator bumps weight in dashboard to bring it live.
+    mean_reversion: float = 0.0
 
 
 @dataclass(frozen=True)
