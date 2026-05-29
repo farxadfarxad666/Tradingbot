@@ -24,6 +24,7 @@ from xauusd_system.core.execution import ExecutionEngine
 from xauusd_system.core.horizon import HorizonAssessment, HorizonSelector
 from xauusd_system.core.risk import RiskEngine
 from xauusd_system.core.trader_brain import TraderBrain
+from xauusd_system.data.market_hours import is_forex_open, market_closed_reason
 from xauusd_system.knowledge import KnowledgeAssessment, TradingKnowledgeBase
 from xauusd_system.models import (
     AccountState,
@@ -141,6 +142,11 @@ class TradingEngine:
             ),
         }
         disable_ai_runtime = bool(getattr(self.config.risk, "disable_ai_agents", False))
+        # Skip OpenAI calls when forex market is closed (weekend). XAUUSD ticks
+        # freeze Friday 21:00 UTC → Sunday 22:00 UTC, so running AI on stale
+        # data is wasted spend. Returns NEUTRAL via the mock fallback path.
+        market_is_open = is_forex_open(snapshot.tick.time)
+        market_skip_reason = "" if market_is_open else market_closed_reason(snapshot.tick.time)
         # Run AI agents in parallel: a single 30s OpenAI hang must not stall the
         # 60s trader tick. Each agent.analyze() handles its own exceptions and
         # returns a NEUTRAL decision on failure, so we only need to fan out the
@@ -148,7 +154,7 @@ class TradingEngine:
         ai_jobs: list[tuple[str, "object", "object", bool]] = []
         for name, agent in self.ai_agents.items():
             enabled, context = ai_settings[name]
-            if disable_ai_runtime:
+            if disable_ai_runtime or not market_is_open:
                 enabled = False
             agent.enabled = enabled
             ai_jobs.append((name, agent, context, enabled))
