@@ -2,7 +2,7 @@ param(
     [string]$ProjectDir = "C:\Trading\xauusd-trading-system",
     [string]$Symbol = "GOLD",
     [string]$FromDate = "2021-04-27",
-    [int]$TraderIntervalSeconds = 60,
+    [int]$TraderIntervalSeconds = 180,
     [int]$MonitorTickSeconds = 30,
     # Deprecated alias kept for old scheduled tasks. Use -LiveExecution.
     [switch]$DemoLive,
