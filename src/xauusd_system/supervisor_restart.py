@@ -133,8 +133,20 @@ def _spawn_supervisor(args: list[str]) -> int:
     return process.pid
 
 
+def _canonical_python() -> str:
+    """Resolve the project venv interpreter so a respawn never drifts onto a
+    system Python. Running the stack under two different interpreters was the
+    mechanism behind duplicate supervisor/trader sets. Falls back to the
+    current interpreter when no venv is found."""
+    base = Path.cwd()
+    for candidate in (base / ".venv" / "Scripts" / "python.exe", base / ".venv" / "bin" / "python"):
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
 def _supervisor_args_from_config(config: dict) -> list[str]:
-    args: list[str] = [sys.executable, "-m", "xauusd_system.supervisor"]
+    args: list[str] = [_canonical_python(), "-m", "xauusd_system.supervisor"]
 
     def _append(name: str, value, default=None) -> None:
         if value is None or value == default:
