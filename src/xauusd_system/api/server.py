@@ -1234,9 +1234,13 @@ def supervisor_restart() -> dict[str, Any]:
     env.setdefault("PYTHONUNBUFFERED", "1")
     src = str(Path("src").resolve())
     env["PYTHONPATH"] = src if not env.get("PYTHONPATH") else os.pathsep.join([src, env["PYTHONPATH"]])
+    # Pin to the project venv interpreter so a restart served by a system-Python
+    # API process cannot spawn a second supervisor under a different interpreter.
+    _venv = Path.cwd() / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    _py = str(_venv) if _venv.exists() else _sys.executable
     try:
         process = subprocess.Popen(
-            [_sys.executable, "-m", "xauusd_system.supervisor_restart", "--delay-seconds", "2"],
+            [_py, "-m", "xauusd_system.supervisor_restart", "--delay-seconds", "2"],
             cwd=str(Path.cwd()),
             env=env,
             stdout=stdout,

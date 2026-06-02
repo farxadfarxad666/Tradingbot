@@ -622,33 +622,43 @@ def _read_lock(path: Path) -> dict[str, object]:
 
 
 def _pid_is_running(pid: object) -> bool:
+    # Fail-SAFE liveness check: when we cannot prove the pid is GONE we must
+    # assume it is still running. Otherwise a second supervisor would steal the
+    # singleton lock from a live one, producing duplicate trader stacks (the
+    # root cause of the runaway-duplication incident). Return False only when
+    # the OS confirms the process no longer exists.
     if not isinstance(pid, int) or pid <= 0:
         return False
     if os.name != "nt":
         try:
             os.kill(pid, 0)
-        except OSError:
+        except ProcessLookupError:
             return False
+        except OSError:
+            return True  # exists-but-no-permission / uncertain -> assume running
         return True
 
     try:
         import ctypes
 
+        error_invalid_parameter = 87  # OpenProcess code meaning the pid does not exist
         process_query_limited_information = 0x1000
         still_active = 259
         kernel32 = ctypes.windll.kernel32
         handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
         if not handle:
-            return False
+            # Only "pid not found" proves the process is gone; access-denied or
+            # any other failure means it exists -> assume running.
+            return kernel32.GetLastError() != error_invalid_parameter
         exit_code = ctypes.c_ulong()
         try:
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return False
+                return True  # uncertain -> assume running
             return exit_code.value == still_active
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
-        return False
+        return True  # uncertain -> assume running (never free the lock on error)
 
 
 if __name__ == "__main__":
