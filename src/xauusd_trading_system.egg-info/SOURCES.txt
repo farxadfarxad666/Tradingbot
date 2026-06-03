@@ -82,6 +82,7 @@ src/xauusd_system/data/fred_release_calendar.py
 src/xauusd_system/data/fundamental_collector.py
 src/xauusd_system/data/http.py
 src/xauusd_system/data/live_source.py
+src/xauusd_system/data/market_hours.py
 src/xauusd_system/data/mock_market.py
 src/xauusd_system/data/mt5_calendar_bridge.py
 src/xauusd_system/data/political_collector.py
@@ -152,6 +153,7 @@ tests/test_journal_backup.py
 tests/test_labor_company_collectors.py
 tests/test_live_source_political_decay.py
 tests/test_market_closed_skip.py
+tests/test_market_hours.py
 tests/test_market_structure.py
 tests/test_monitor.py
 tests/test_mt5_account.py
