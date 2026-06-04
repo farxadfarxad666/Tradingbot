@@ -747,14 +747,119 @@ def test_mtf_d1_filter_disabled_by_default() -> None:
     assert "MTF D1 filter" not in (risk.reason or "")
 
 
-def test_mtf_d1_filter_skips_when_insufficient_candles() -> None:
-    """Filter silently skips if candles_d1 is missing or too short."""
+def test_mtf_d1_filter_rejects_when_data_missing_by_default() -> None:
+    """When the gate is enabled but D1 data is unavailable, the new default
+    (require_d1_candles_for_mtf_filter=True) rejects the trade with an
+    explicit reason — so a degraded data source cannot invisibly disable a
+    configured safety filter."""
     config = AppConfig()
     config = replace(config, risk=replace(config.risk, enable_mtf_d1_trend_filter=True, mtf_d1_ema_period=200))
+    assert config.risk.require_d1_candles_for_mtf_filter is True
     snapshot = MockMarketData().snapshot()
-    # Default snapshot has no candles_d1 → filter skipped.
     signal = CompositeSignal(
         symbol=snapshot.symbol, action=TradeAction.BUY, score=95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert not risk.allowed
+    assert "MTF D1 filter required" in (risk.reason or "")
+    assert "data source likely degraded" in (risk.reason or "")
+    assert "mtf_d1_filter_insufficient_data" in (risk.controls or [])
+
+
+def test_mtf_d1_filter_silent_skip_when_require_d1_disabled() -> None:
+    """Setting require_d1_candles_for_mtf_filter=False reproduces the
+    legacy silent-skip behaviour for operators who explicitly want best-effort
+    filtering."""
+    config = AppConfig()
+    config = replace(
+        config,
+        risk=replace(
+            config.risk,
+            enable_mtf_d1_trend_filter=True,
+            mtf_d1_ema_period=200,
+            require_d1_candles_for_mtf_filter=False,
+        ),
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.BUY, score=95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert "MTF D1 filter" not in (risk.reason or "")
+
+
+def test_mtf_d1_filter_passes_buy_when_d1_close_above_ema() -> None:
+    """Positive-path test for the BUY branch."""
+    from xauusd_system.models import Candle
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, enable_mtf_d1_trend_filter=True, mtf_d1_ema_period=20))
+    snapshot = MockMarketData().snapshot()
+    base_ts = snapshot.tick.time
+    # Build a flat baseline at 4000, then push the final close clearly above.
+    d1 = [
+        Candle(time=base_ts + timedelta(days=-i), open=4000.0, high=4000.0,
+               low=4000.0, close=4000.0, tick_volume=1000)
+        for i in range(25, 0, -1)
+    ]
+    d1.append(Candle(time=base_ts, open=4500.0, high=4500.0, low=4500.0, close=4500.0, tick_volume=1000))
+    snapshot = replace(snapshot, candles_d1=d1)
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.BUY, score=95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    # BUY must NOT be blocked by the D1 filter here. It may be rejected for
+    # other reasons (missing technical stop etc.), but never for the D1 reason.
+    assert "MTF D1 filter" not in (risk.reason or "")
+
+
+def test_mtf_d1_filter_blocks_sell_above_d1_ema() -> None:
+    """Symmetric to the existing BUY-block test: SELL is rejected when the
+    D1 close is above D1 EMA."""
+    from xauusd_system.models import Candle
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, enable_mtf_d1_trend_filter=True, mtf_d1_ema_period=20))
+    snapshot = MockMarketData().snapshot()
+    base_ts = snapshot.tick.time
+    d1 = [
+        Candle(time=base_ts + timedelta(days=-i), open=4000.0, high=4000.0,
+               low=4000.0, close=4000.0, tick_volume=1000)
+        for i in range(25, 0, -1)
+    ]
+    d1.append(Candle(time=base_ts, open=4500.0, high=4500.0, low=4500.0, close=4500.0, tick_volume=1000))
+    snapshot = replace(snapshot, candles_d1=d1)
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
+        risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
+    )
+    account = AccountState(balance=10_000, equity=10_000)
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot, account)
+    assert not risk.allowed
+    assert "MTF D1 filter: SELL blocked" in (risk.reason or "")
+    assert "mtf_d1_filter_block_sell" in (risk.controls or [])
+
+
+def test_mtf_d1_filter_passes_sell_when_d1_close_below_ema() -> None:
+    """Positive-path test for the SELL branch."""
+    from xauusd_system.models import Candle
+    config = AppConfig()
+    config = replace(config, risk=replace(config.risk, enable_mtf_d1_trend_filter=True, mtf_d1_ema_period=20))
+    snapshot = MockMarketData().snapshot()
+    base_ts = snapshot.tick.time
+    d1 = [
+        Candle(time=base_ts + timedelta(days=-i), open=4000.0, high=4000.0,
+               low=4000.0, close=4000.0, tick_volume=1000)
+        for i in range(25, 0, -1)
+    ]
+    d1.append(Candle(time=base_ts, open=3500.0, high=3500.0, low=3500.0, close=3500.0, tick_volume=1000))
+    snapshot = replace(snapshot, candles_d1=d1)
+    signal = CompositeSignal(
+        symbol=snapshot.symbol, action=TradeAction.SELL, score=-95.0, confidence=95,
         risk_level=RiskLevel.LOW, reasons=["t"], agent_decisions=[],
     )
     account = AccountState(balance=10_000, equity=10_000)
