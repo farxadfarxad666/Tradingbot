@@ -3,12 +3,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+
+def _mkstemp_sibling(target: Path) -> tuple[int, str]:
+    """Create a temp file in the same directory as ``target`` (for atomic rename)."""
+    return tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
 
 from xauusd_system.config import AppConfig, load_runtime_app_config
 from xauusd_system.ai.context import build_ai_memory_context
@@ -71,6 +81,11 @@ class TraderLoopConfig:
     order_lock_path: str = "data/runtime/order_send.lock"
     order_lock_stale_seconds: int = 30
     approved_live_horizons: set[TradingHorizon] = field(default_factory=lambda: {TradingHorizon.LONG, TradingHorizon.SHORT})
+    # Heartbeat status file path. Supervisor reads `updated_at` and kills
+    # the process if it goes stale — protecting against MT5 deadlocks /
+    # network waits where the process stays alive but stops trading. An
+    # empty string disables heartbeat writes (for one-shot tests).
+    status_path: str = ""
 
 
 class AutonomousTraderLoop:
@@ -84,8 +99,18 @@ class AutonomousTraderLoop:
         self.engine = TradingEngine(self.app_config)
         self.live_source = LiveDataSource(self.app_config)
         self.journal = TradeJournal()
+        self._started_at = datetime.now(timezone.utc).isoformat()
+        self._run_count = 0
+        self._last_heartbeat: dict[str, Any] = {}
 
     def run_once(self) -> ExecutionResult:
+        try:
+            return self._run_once_impl()
+        except Exception as exc:
+            self._write_heartbeat(last_error=f"{type(exc).__name__}: {exc}")
+            raise
+
+    def _run_once_impl(self) -> ExecutionResult:
         self.app_config = load_runtime_app_config(self.app_config)
         self.engine.config = self.app_config
         if self.loop_config.manage_positions:
@@ -134,7 +159,80 @@ class AutonomousTraderLoop:
             f"reason={result.risk.reason} execution={execution.accepted} message={execution.message}",
             flush=True,
         )
+        self._write_heartbeat(
+            last_decision_id=decision_id,
+            last_action=result.signal.action.value,
+            last_signal_score=float(result.signal.score or 0.0),
+            last_risk_allowed=bool(result.risk.allowed),
+            last_execution_accepted=bool(execution.accepted),
+        )
         return execution
+
+    def _write_heartbeat(
+        self,
+        *,
+        last_decision_id: int | None = None,
+        last_action: str | None = None,
+        last_signal_score: float | None = None,
+        last_risk_allowed: bool | None = None,
+        last_execution_accepted: bool | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        """Write a heartbeat status file the supervisor watchdog reads.
+
+        Without this, a process stuck in MT5 / network would stay PID-alive
+        but stop trading, and supervisor.check_once would never restart it.
+        Heartbeats fire on both success and failure paths so a crash-looping
+        run_once stays detectable via its `last_error` field.
+
+        Atomic via tempfile + os.replace — concurrent reads from supervisor
+        never observe a half-written file.
+        """
+        status_path = (self.loop_config.status_path or "").strip()
+        if not status_path:
+            return
+        self._run_count += 1
+        payload = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "started_at": self._started_at,
+            "pid": os.getpid(),
+            "symbol": self.loop_config.symbol,
+            "horizon": self.loop_config.horizon.value,
+            "interval_seconds": self.loop_config.interval_seconds,
+            "demo_live": self.loop_config.demo_live,
+            "run_count": self._run_count,
+            "last_decision_id": last_decision_id,
+            "last_action": last_action,
+            "last_signal_score": last_signal_score,
+            "last_risk_allowed": last_risk_allowed,
+            "last_execution_accepted": last_execution_accepted,
+            "last_error": last_error,
+        }
+        path = Path(status_path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        serialized = json.dumps(payload, indent=2, default=str)
+        try:
+            fd, tmp_name = _mkstemp_sibling(path)
+        except OSError as exc:
+            print(f"trader_loop heartbeat write failed: {exc}", flush=True)
+            return
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except OSError as exc:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            print(f"trader_loop heartbeat write failed: {exc}", flush=True)
+            return
+        self._last_heartbeat = payload
 
     def _manage_existing_positions(self) -> None:
         try:
@@ -694,6 +792,11 @@ def main() -> None:
     parser.add_argument("--order-lock-stale-seconds", type=int, default=30)
     parser.add_argument("--no-manage-positions", action="store_true")
     parser.add_argument("--no-track-outcomes", action="store_true")
+    parser.add_argument(
+        "--status-path",
+        default="",
+        help="Heartbeat status file. Supervisor watchdog uses this to detect a hung but pid-alive trader_loop.",
+    )
     args = parser.parse_args()
     risk_config = AppConfig().risk
     demo_live_enabled = _env_flag("LIVE_TRADING") or _env_flag("DEMO_LIVE_TRADING")
@@ -728,6 +831,7 @@ def main() -> None:
             min_live_quality_avg_pnl=args.min_live_quality_avg_pnl,
             monitor_stale_seconds=args.monitor_stale_seconds,
             order_lock_stale_seconds=args.order_lock_stale_seconds,
+            status_path=args.status_path,
         )
     )
     if args.once:

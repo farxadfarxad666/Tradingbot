@@ -73,6 +73,12 @@ class SupervisorConfig:
     position_guard_floating_loss_multiplier: float = 1.1
     position_guard_status_path: str = "data/runtime/position_guard_status.json"
     position_guard_stale_seconds: int = 180
+    trader_long_status_path: str = "data/runtime/trader_long_status.json"
+    trader_short_status_path: str = "data/runtime/trader_short_status.json"
+    # Stale threshold for trader heartbeats. Must be > 2 × trader_interval_seconds
+    # so a slow-but-healthy run_once doesn't get killed mid-cycle. With the
+    # default interval=60 / 180, 600s is safe; set 0 to disable the watchdog.
+    trader_stale_seconds: int = 600
 
 
 class ProcessSupervisor:
@@ -122,6 +128,8 @@ class ProcessSupervisor:
             str(self.config.basket_lock_at_r),
             "--basket-lock-profit-r",
             str(self.config.basket_lock_profit_r),
+            "--status-path",
+            self.config.trader_long_status_path,
         ]
         trader_short = [
             sys.executable,
@@ -159,6 +167,8 @@ class ProcessSupervisor:
             str(self.config.basket_lock_at_r),
             "--basket-lock-profit-r",
             str(self.config.basket_lock_profit_r),
+            "--status-path",
+            self.config.trader_short_status_path,
         ]
         if self.config.demo_live:
             trader_long.append("--live-execution")
@@ -317,6 +327,18 @@ class ProcessSupervisor:
                 status_path=Path(self.config.position_guard_status_path),
                 stale_seconds=self.config.position_guard_stale_seconds,
             )
+        # Trader_loop watchdog: protects against MT5 / network deadlocks
+        # where the process stays pid-alive but stops producing decisions.
+        self._heartbeat_check(
+            service_name="trader_long",
+            status_path=Path(self.config.trader_long_status_path),
+            stale_seconds=self.config.trader_stale_seconds,
+        )
+        self._heartbeat_check(
+            service_name="trader_short",
+            status_path=Path(self.config.trader_short_status_path),
+            stale_seconds=self.config.trader_stale_seconds,
+        )
 
     def _heartbeat_check(
         self,
@@ -538,6 +560,22 @@ def main() -> None:
         default=180,
         help="Restart position_guard if its heartbeat is older than this. 0 disables the watchdog.",
     )
+    parser.add_argument(
+        "--trader-long-status-path",
+        default="data/runtime/trader_long_status.json",
+        help="Heartbeat file for the trader_long watchdog.",
+    )
+    parser.add_argument(
+        "--trader-short-status-path",
+        default="data/runtime/trader_short_status.json",
+        help="Heartbeat file for the trader_short watchdog.",
+    )
+    parser.add_argument(
+        "--trader-stale-seconds",
+        type=int,
+        default=600,
+        help="Restart a trader_loop if its heartbeat is older than this. Set well above trader-interval-seconds × 2. 0 disables the watchdog.",
+    )
     args = parser.parse_args()
 
     supervisor = ProcessSupervisor(
@@ -576,6 +614,9 @@ def main() -> None:
             position_guard_floating_loss_multiplier=args.position_guard_floating_loss_multiplier,
             position_guard_status_path=args.position_guard_status_path,
             position_guard_stale_seconds=args.position_guard_stale_seconds,
+            trader_long_status_path=args.trader_long_status_path,
+            trader_short_status_path=args.trader_short_status_path,
+            trader_stale_seconds=args.trader_stale_seconds,
         )
     )
     if args.once:
