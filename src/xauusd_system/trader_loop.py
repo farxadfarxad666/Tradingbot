@@ -107,6 +107,8 @@ class AutonomousTraderLoop:
         # and blocked -> allowed) plus a periodic re-alert every hour while
         # the block persists. Avoids spamming runtime_alerts every 60-180s.
         self._last_known_trade_allowed: bool | None = None
+        self._last_bot_orphan_alert_at: datetime | None = None
+        self._last_bot_orphan_count: int = 0
 
     def run_once(self) -> ExecutionResult:
         try:
@@ -131,6 +133,7 @@ class AutonomousTraderLoop:
         snapshot = self.live_source.snapshot(symbol=self.loop_config.symbol)
         account = self._account_state()
         self._monitor_terminal_trade_allowed(account)
+        self._monitor_bot_positions_unprotected(account)
         ai_context = (
             build_ai_memory_context(
                 snapshot=snapshot,
@@ -384,6 +387,60 @@ class AutonomousTraderLoop:
                     flush=True,
                 )
                 self._last_autotrading_alert_at = None
+
+    def _monitor_bot_positions_unprotected(self, account: AccountState) -> None:
+        """Alert when a bot-owned position is missing its SL.
+
+        ``_is_bot_managed_position`` excludes positions with sl <= 0 from
+        the standard risk-state view (operator design: unprotected positions
+        are treated as manual and the bot does not touch them). That rule
+        produces a dead-zone for bot-opened positions whose SL was later
+        removed manually or by an MT5 modify failure: the risk engine no
+        longer counts them, position_guard no longer closes them on
+        breach, and the basket guard does not protect them. Surfacing the
+        count edge-triggers an alert so the operator restores the SL or
+        closes the position before it bleeds.
+        """
+        count = int(getattr(account, "bot_positions_unprotected", 0) or 0)
+        previous = self._last_bot_orphan_count
+        self._last_bot_orphan_count = count
+        if count <= 0:
+            if previous > 0:
+                append_runtime_alert(
+                    "bot_position_protection_restored",
+                    f"All {previous} previously-unprotected bot positions now have an SL again.",
+                    severity="info",
+                    horizon=self.loop_config.horizon.value,
+                    symbol=self.loop_config.symbol,
+                )
+                self._last_bot_orphan_alert_at = None
+            return
+        now = datetime.now(timezone.utc)
+        transitioned = previous == 0 or count != previous
+        stale_since_last_alert = (
+            self._last_bot_orphan_alert_at is None
+            or (now - self._last_bot_orphan_alert_at).total_seconds() >= 3600
+        )
+        if not (transitioned or stale_since_last_alert):
+            return
+        append_runtime_alert(
+            "bot_position_unprotected",
+            (
+                f"{count} bot-owned position(s) have no SL — they are invisible "
+                "to the risk engine and emergency-close logic. Restore the SL "
+                "in MT5 or close the position manually."
+            ),
+            severity="warning",
+            horizon=self.loop_config.horizon.value,
+            symbol=self.loop_config.symbol,
+            count=count,
+        )
+        print(
+            f"trader_loop=bot_position_unprotected horizon={self.loop_config.horizon.value} "
+            f"count={count}",
+            flush=True,
+        )
+        self._last_bot_orphan_alert_at = now
 
     def _live_guard(self, action: str, current_price: float | None = None) -> ExecutionResult | None:
         if self.loop_config.live_order_cooldown_seconds <= 0:

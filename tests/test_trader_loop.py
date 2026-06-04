@@ -487,6 +487,107 @@ def test_trader_loop_no_alert_when_autotrading_always_on(monkeypatch) -> None:
     assert alerts == []
 
 
+def test_trader_loop_alerts_on_bot_position_unprotected(monkeypatch) -> None:
+    """A bot-owned position that lost its SL (manual remove, MT5 modify
+    failure, etc.) is excluded from _is_bot_managed_position and becomes
+    invisible to risk + emergency-close. Surface a runtime alert so the
+    operator can restore the SL or close the position before it bleeds."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    account = AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=2)
+
+    loop._monitor_bot_positions_unprotected(account)
+
+    assert len(alerts) == 1
+    args, kwargs = alerts[0]
+    assert args[0] == "bot_position_unprotected"
+    assert "2 bot-owned position" in args[1]
+    assert kwargs["severity"] == "warning"
+    assert kwargs["count"] == 2
+
+
+def test_trader_loop_bot_orphan_alert_not_spammed(monkeypatch) -> None:
+    """Persistent unprotected count must not re-alert on every tick."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    account = AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=1)
+
+    loop._monitor_bot_positions_unprotected(account)
+    loop._monitor_bot_positions_unprotected(account)
+    loop._monitor_bot_positions_unprotected(account)
+
+    assert len(alerts) == 1
+
+
+def test_trader_loop_bot_orphan_re_alerts_on_count_change(monkeypatch) -> None:
+    """When the count changes (e.g. another position lost its SL), re-alert
+    so the operator sees the new scope."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+
+    loop._monitor_bot_positions_unprotected(
+        AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=1)
+    )
+    loop._monitor_bot_positions_unprotected(
+        AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=3)
+    )
+
+    assert len(alerts) == 2
+    assert alerts[1][1]["count"] == 3
+
+
+def test_trader_loop_bot_orphan_restoration_alert(monkeypatch) -> None:
+    """When the unprotected count returns to zero, emit an info alert."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+
+    loop._monitor_bot_positions_unprotected(
+        AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=2)
+    )
+    loop._monitor_bot_positions_unprotected(
+        AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=0)
+    )
+
+    assert len(alerts) == 2
+    assert alerts[1][0][0] == "bot_position_protection_restored"
+    assert alerts[1][1]["severity"] == "info"
+
+
+def test_trader_loop_no_orphan_alert_when_zero(monkeypatch) -> None:
+    """Steady-state zero must produce no alerts."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+
+    loop._monitor_bot_positions_unprotected(
+        AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=0)
+    )
+    loop._monitor_bot_positions_unprotected(
+        AccountState(balance=10_000.0, equity=10_000.0, bot_positions_unprotected=0)
+    )
+
+    assert alerts == []
+
+
 def test_trader_loop_heartbeat_is_atomic(tmp_path) -> None:
     """Heartbeat write must use temp + rename so supervisor never observes a
     half-written file. Verify no .tmp file is left behind after a write."""
