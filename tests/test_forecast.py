@@ -60,6 +60,7 @@ def test_forecast_direction_low_sample_agents_contribute_zero(tmp_path) -> None:
         journal=TradeJournal(tmp_path / "journal.sqlite3"),
         horizons_minutes=(15, 60),
         min_samples=10,
+        prefer_artifact=False,
     )
 
     assert report["status"] == "forecast-direction-ready"
@@ -117,6 +118,7 @@ def test_forecast_direction_weights_high_hit_rate_agent_positive(tmp_path) -> No
         journal=journal,
         horizons_minutes=(60,),
         min_samples=20,
+        prefer_artifact=False,
     )
     row = report["forecast"][0]
     # technical agent will only have history if the seeded decisions
