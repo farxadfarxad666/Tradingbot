@@ -95,7 +95,7 @@ To use OpenAI instead of the local mock provider:
 
 ```powershell
 $env:OPENAI_API_KEY="your_api_key"
-$env:OPENAI_MODEL="gpt-5.4-mini"
+$env:OPENAI_MODEL="gpt-5.4"
 python -m uvicorn xauusd_system.api.server:app --reload
 ```
 

@@ -17,7 +17,7 @@ Audit от 14:50 (`artifacts/ai_provider_audit.json`):
 ## Current state (verified)
 
 `src/xauusd_system/ai/provider.py`:
-- `OpenAILLMProvider.__init__()` reads `OPENAI_MODEL` env var, default `gpt-5.4-mini`
+- `OpenAILLMProvider.__init__()` reads `OPENAI_MODEL` env var, default `gpt-5.4`
 - `complete_json()` returns `LLMResult(text, provider="openai", model)`
 - `MockLLMProvider.complete_json()` returns `LLMResult(text, provider="mock", model=self.model, diagnostic=self.diagnostic)`
 - `build_llm_provider()` (`:127-135`):
@@ -41,7 +41,7 @@ In `ai_base.py`, every AI `AgentDecision` MUST emit these keys in `metadata`:
 ```python
 metadata = {
     "ai_provider": "openai" | "mock" | "error" | "disabled",  # canonical status
-    "ai_model": "gpt-5.4-mini" | actual_model_name,           # what model responded
+    "ai_model": "gpt-5.4" | actual_model_name,           # what model responded
     "ai_response_ms": int,                                     # latency, 0 if mock/disabled
     "ai_error": Optional[str],                                 # error message if status != "openai"
     "ai_text_preview": str,                                    # first 200 chars of response, for journal
@@ -91,8 +91,8 @@ In `dashboard.py` (entry conditions panel):
 
 ```
 AI Layer:
-  ai_technical:      openai / gpt-5.4-mini   ✓
-  ai_fundamental:    openai / gpt-5.4-mini   ✓
+  ai_technical:      openai / gpt-5.4   ✓
+  ai_fundamental:    openai / gpt-5.4   ✓
   ai_macro_political: mock                   ⚠️ advisory only
 ```
 
@@ -111,7 +111,7 @@ def test_aggregator_includes_openai_ai_weight():
     ai_decision = AgentDecision(
         agent="ai_technical", bias=Bias.BUY, confidence=60,
         risk_level=RiskLevel.MEDIUM, reason="...",
-        metadata={"ai_provider": "openai", "ai_model": "gpt-5.4-mini"},
+        metadata={"ai_provider": "openai", "ai_model": "gpt-5.4"},
     )
     # ... build composite, assert score reflects AI contribution
 
