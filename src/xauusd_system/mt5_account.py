@@ -57,6 +57,20 @@ class MT5AccountReader:
         day_deals = list(mt5.history_deals_get(day_start, now) or [])
         month_deals = list(mt5.history_deals_get(month_start, now) or [])
 
+        # AutoTrading client-side flag. If the operator turned off the
+        # "AutoTrading" button in the MT5 terminal, every order_send and
+        # position modify in this process is rejected — but data reads still
+        # work, so the bot would otherwise discover the failure only when an
+        # order is rejected. Surfacing it on every account_state lets
+        # trader_loop / position_guard alert immediately.
+        terminal_trade_allowed = True
+        try:
+            term = mt5.terminal_info()
+            if term is not None:
+                terminal_trade_allowed = bool(getattr(term, "trade_allowed", True))
+        except Exception:
+            terminal_trade_allowed = True
+
         return AccountState(
             balance=float(account.balance),
             equity=float(account.equity),
@@ -71,6 +85,7 @@ class MT5AccountReader:
             losing_positions_today=_losing_positions_today(day_deals, self.symbol),
             consecutive_losses_today=_consecutive_losses_today(day_deals, self.symbol),
             is_demo=account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO,
+            terminal_trade_allowed=terminal_trade_allowed,
         )
 
     def _resolve_symbol(self) -> str:

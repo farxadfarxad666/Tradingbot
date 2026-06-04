@@ -144,6 +144,12 @@ class AccountState:
     # all entries until UTC midnight.
     consecutive_losses_today: int = 0
     is_demo: bool = True
+    # MT5 client-side AutoTrading flag. When False, every order_send / position
+    # modify in this terminal is rejected with "AutoTrading disabled by client"
+    # even though the bot reads market data fine. Captured at each
+    # account_state() call so trader_loop / position_guard can alert before
+    # they discover it the hard way via order_send rejection.
+    terminal_trade_allowed: bool = True
 
 
 @dataclass(frozen=True)

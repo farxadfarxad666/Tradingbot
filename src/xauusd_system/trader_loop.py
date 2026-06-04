@@ -102,6 +102,11 @@ class AutonomousTraderLoop:
         self._started_at = datetime.now(timezone.utc).isoformat()
         self._run_count = 0
         self._last_heartbeat: dict[str, Any] = {}
+        self._last_autotrading_alert_at: datetime | None = None
+        # State edge-detection: only alert on transitions (allowed -> blocked
+        # and blocked -> allowed) plus a periodic re-alert every hour while
+        # the block persists. Avoids spamming runtime_alerts every 60-180s.
+        self._last_known_trade_allowed: bool | None = None
 
     def run_once(self) -> ExecutionResult:
         try:
@@ -125,6 +130,7 @@ class AutonomousTraderLoop:
                     print(f"outcome_tracker recorded={outcomes}", flush=True)
         snapshot = self.live_source.snapshot(symbol=self.loop_config.symbol)
         account = self._account_state()
+        self._monitor_terminal_trade_allowed(account)
         ai_context = (
             build_ai_memory_context(
                 snapshot=snapshot,
@@ -321,6 +327,63 @@ class AutonomousTraderLoop:
                 equity=self.app_config.default_account_balance,
                 is_demo=False,
             )
+
+    def _monitor_terminal_trade_allowed(self, account: AccountState) -> None:
+        """Alert when the operator toggles the MT5 AutoTrading button off.
+
+        Without this surveillance the bot would only discover the off-state
+        when an order_send is rejected with "AutoTrading disabled by client"
+        — and only then if it actually tried to send. Long quiet periods
+        between signals would let an unintentional off-state persist for
+        hours. Edge-detect transitions and re-alert hourly while blocked
+        so the operator sees both the moment it happens and a periodic
+        reminder, without spamming every 60-180s tick.
+        """
+        allowed = bool(getattr(account, "terminal_trade_allowed", True))
+        now = datetime.now(timezone.utc)
+        previous = self._last_known_trade_allowed
+        self._last_known_trade_allowed = allowed
+        if not allowed:
+            transitioned = previous is None or previous is True
+            stale_since_last_alert = (
+                self._last_autotrading_alert_at is None
+                or (now - self._last_autotrading_alert_at).total_seconds() >= 3600
+            )
+            if transitioned or stale_since_last_alert:
+                append_runtime_alert(
+                    "autotrading_disabled",
+                    (
+                        "MT5 client-side AutoTrading is disabled — every "
+                        "order_send and position modify will be rejected. "
+                        "Enable the AutoTrading button in the terminal."
+                    ),
+                    severity="warning",
+                    horizon=self.loop_config.horizon.value,
+                    symbol=self.loop_config.symbol,
+                )
+                print(
+                    f"trader_loop=autotrading_disabled horizon={self.loop_config.horizon.value} "
+                    "symbol={} previous_state={}".format(
+                        self.loop_config.symbol,
+                        "True" if previous is True else "unknown",
+                    ),
+                    flush=True,
+                )
+                self._last_autotrading_alert_at = now
+        else:
+            if previous is False:
+                append_runtime_alert(
+                    "autotrading_restored",
+                    "MT5 client-side AutoTrading restored.",
+                    severity="info",
+                    horizon=self.loop_config.horizon.value,
+                    symbol=self.loop_config.symbol,
+                )
+                print(
+                    f"trader_loop=autotrading_restored horizon={self.loop_config.horizon.value}",
+                    flush=True,
+                )
+                self._last_autotrading_alert_at = None
 
     def _live_guard(self, action: str, current_price: float | None = None) -> ExecutionResult | None:
         if self.loop_config.live_order_cooldown_seconds <= 0:
