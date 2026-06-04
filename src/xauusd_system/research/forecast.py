@@ -39,6 +39,13 @@ DEFAULT_HORIZONS_MINUTES = (15, 60, 240, 1440)
 DEFAULT_LOOKBACK_DAYS = 30
 DEFAULT_MIN_SAMPLES = 30
 
+# Process-level cache so a busy /dashboard refresh doesn't re-scan 400k
+# outcomes every 30s. Keyed by (sorted horizons, lookback_days). TTL is
+# 10 minutes — well below the timescale on which the hit-rate distribution
+# of a 30-day window can meaningfully shift.
+_HIT_RATE_CACHE: dict[tuple[tuple[int, ...], int], tuple[float, dict[tuple[str, int], dict[str, Any]]]] = {}
+_HIT_RATE_TTL_SECONDS = 600.0
+
 
 def forecast_direction_probabilities(
     *,
@@ -218,8 +225,23 @@ def _load_per_agent_hit_rates(
     *,
     horizons: tuple[int, ...],
     lookback_days: int,
+    use_cache: bool = True,
 ) -> dict[tuple[str, int], dict[str, Any]]:
-    """Compute per-(agent, horizon) hit rate by joining decisions/outcomes."""
+    """Compute per-(agent, horizon) hit rate by joining decisions/outcomes.
+
+    Process-level TTL cache makes the second-and-subsequent dashboard hit
+    cheap. The journal scan can read ~400k rows on a 30-day window and
+    parse payload_json for each — that's tens of seconds wall-clock on a
+    busy box. Operators who want to bypass the cache can pass
+    ``use_cache=False``.
+    """
+    cache_key = (tuple(sorted(horizons)), lookback_days)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if use_cache:
+        cached = _HIT_RATE_CACHE.get(cache_key)
+        if cached is not None and now_ts - cached[0] < _HIT_RATE_TTL_SECONDS:
+            return cached[1]
+
     cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
     aggregates: dict[tuple[str, int], dict[str, int]] = defaultdict(
         lambda: {"samples": 0, "hits": 0}
@@ -266,7 +288,7 @@ def _load_per_agent_hit_rates(
                     stats["samples"] += 1
                     if agent_direction == realized:
                         stats["hits"] += 1
-    return {
+    result = {
         key: {
             "samples": stats["samples"],
             "hits": stats["hits"],
@@ -274,6 +296,9 @@ def _load_per_agent_hit_rates(
         }
         for key, stats in aggregates.items()
     }
+    if use_cache:
+        _HIT_RATE_CACHE[cache_key] = (now_ts, result)
+    return result
 
 
 def _bias_value(decision: Any) -> str:
