@@ -54,7 +54,7 @@ Edit `.env`:
 ```text
 MT5_PATH=C:\Path\To\terminal64.exe
 OPENAI_API_KEY=your_key_if_ai_is_enabled
-OPENAI_MODEL=gpt-5.4-mini
+OPENAI_MODEL=gpt-5.4
 LIVE_TRADING=true
 ```
 

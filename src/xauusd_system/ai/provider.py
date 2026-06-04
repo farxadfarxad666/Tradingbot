@@ -109,7 +109,7 @@ class OpenAILLMProvider:
         request_timeout: float | None = None,
         max_retries: int | None = None,
     ) -> None:
-        self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+        self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4")
         self.request_timeout = (
             float(request_timeout) if request_timeout is not None else DEFAULT_REQUEST_TIMEOUT_SECONDS
         )
