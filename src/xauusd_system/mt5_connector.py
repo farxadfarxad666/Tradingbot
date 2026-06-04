@@ -7,6 +7,9 @@ from typing import Any
 
 from xauusd_system.models import Candle, ExecutionResult, Tick, TradeRequest
 
+BOT_MAGIC = 260427
+BOT_COMMENT_MARKER = "xauusd"
+
 
 class MT5Connector:
     def __init__(self, symbol_candidates: tuple[str, ...], terminal_path: str | None = None) -> None:
@@ -148,6 +151,18 @@ class MT5Connector:
         """
         mt5 = self._require_mt5()
         symbol = self._require_symbol()
+        # Bot ownership preflight: every autonomous order must carry the
+        # "xauusd" comment marker so that mt5_account / position_manager /
+        # mt5_deals / journal can reliably identify it as bot-owned. A
+        # blank or wrong-marker comment would create an invisible orphan
+        # position that escapes risk accounting and emergency-close logic.
+        comment = request.comment or ""
+        if BOT_COMMENT_MARKER not in comment.lower():
+            return ExecutionResult(
+                False,
+                None,
+                f"preflight failed: comment marker '{BOT_COMMENT_MARKER}' missing (got {comment!r})",
+            )
         preflight_error = _trade_preflight_error(mt5)
         if preflight_error is not None:
             return ExecutionResult(False, None, preflight_error)
@@ -168,7 +183,7 @@ class MT5Connector:
             "sl": request.stop_loss,
             "tp": request.take_profit,
             "deviation": base_deviation,
-            "magic": 260427,
+            "magic": BOT_MAGIC,
             "comment": request.comment,
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
