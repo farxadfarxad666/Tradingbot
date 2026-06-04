@@ -411,6 +411,82 @@ def test_trader_loop_skips_heartbeat_when_status_path_empty(tmp_path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
+def test_trader_loop_emits_autotrading_alert_on_transition(monkeypatch) -> None:
+    """First tick that observes AutoTrading off must fire a runtime alert.
+    Without this the operator only discovers the off-state on the next
+    order_send rejection — which during quiet periods could be hours."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    account_off = AccountState(balance=10_000.0, equity=10_000.0, terminal_trade_allowed=False)
+
+    loop._monitor_terminal_trade_allowed(account_off)
+
+    assert len(alerts) == 1
+    args, kwargs = alerts[0]
+    assert args[0] == "autotrading_disabled"
+    assert "AutoTrading is disabled" in args[1]
+    assert kwargs["severity"] == "warning"
+
+
+def test_trader_loop_autotrading_alert_not_duplicated_each_tick(monkeypatch) -> None:
+    """Once AutoTrading is observed off, the alert must not re-fire on every
+    subsequent tick — only on transitions or after a 1h cooldown."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    off = AccountState(balance=10_000.0, equity=10_000.0, terminal_trade_allowed=False)
+
+    loop._monitor_terminal_trade_allowed(off)
+    loop._monitor_terminal_trade_allowed(off)
+    loop._monitor_terminal_trade_allowed(off)
+
+    assert len(alerts) == 1
+
+
+def test_trader_loop_emits_restoration_alert(monkeypatch) -> None:
+    """When AutoTrading flips back to on, surface an info alert so the
+    operator sees the system can trade again."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    off = AccountState(balance=10_000.0, equity=10_000.0, terminal_trade_allowed=False)
+    on = AccountState(balance=10_000.0, equity=10_000.0, terminal_trade_allowed=True)
+
+    loop._monitor_terminal_trade_allowed(off)
+    loop._monitor_terminal_trade_allowed(on)
+
+    assert len(alerts) == 2
+    assert alerts[0][0][0] == "autotrading_disabled"
+    assert alerts[1][0][0] == "autotrading_restored"
+    assert alerts[1][1]["severity"] == "info"
+
+
+def test_trader_loop_no_alert_when_autotrading_always_on(monkeypatch) -> None:
+    """Steady-state on must produce zero alerts."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    on = AccountState(balance=10_000.0, equity=10_000.0, terminal_trade_allowed=True)
+
+    loop._monitor_terminal_trade_allowed(on)
+    loop._monitor_terminal_trade_allowed(on)
+
+    assert alerts == []
+
+
 def test_trader_loop_heartbeat_is_atomic(tmp_path) -> None:
     """Heartbeat write must use temp + rename so supervisor never observes a
     half-written file. Verify no .tmp file is left behind after a write."""
