@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -729,12 +731,41 @@ def save_runtime_app_config(
     *,
     risk_mode: str | None = None,
 ) -> None:
+    """Atomically persist runtime risk config to ``path``.
+
+    trader_loop / position_guard / api each reload this file on every
+    iteration. A non-atomic ``write_text`` would let a reader observe
+    truncated/partial JSON during a dashboard config edit — at best
+    JSONDecodeError silently drops all runtime overrides for that tick,
+    at worst a parsed-but-mixed state is used to size a live trade.
+
+    The write goes to a sibling temp file in the same directory and
+    is renamed via ``os.replace`` which is atomic on Windows and POSIX
+    when source and destination share a filesystem.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     risk_payload = {key: value for key, value in asdict(config.risk).items() if key in RUNTIME_RISK_FIELDS}
     payload: dict[str, Any] = {"risk": risk_payload}
     if risk_mode is not None:
         payload["risk_mode"] = risk_mode
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    serialized = json.dumps(payload, indent=2)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_runtime_risk_mode(
