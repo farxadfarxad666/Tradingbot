@@ -47,6 +47,58 @@ _HIT_RATE_CACHE: dict[tuple[tuple[int, ...], int], tuple[float, dict[tuple[str, 
 _HIT_RATE_TTL_SECONDS = 600.0
 
 
+def load_hit_rates_from_artifact(
+    artifacts_dir: str | Path = "artifacts",
+    horizons_minutes: Iterable[int] = DEFAULT_HORIZONS_MINUTES,
+) -> dict[tuple[str, int], dict[str, Any]] | None:
+    """Read per-(agent, horizon) hit rates from CLI-generated artifact files.
+
+    The agent_performance CLI writes one report per horizon as
+    ``artifacts/agent_performance_{horizon}.json`` (plus a default 60min
+    file at ``artifacts/agent_performance.json``). Loading those files is
+    O(milliseconds) compared to the multi-tens-of-seconds journal scan
+    the dashboard cannot afford on every refresh.
+
+    Returns None if no artifact is found so the caller can fall back to
+    the live computation.
+    """
+    base = Path(artifacts_dir)
+    result: dict[tuple[str, int], dict[str, Any]] = {}
+    found_any = False
+    for horizon in horizons_minutes:
+        candidates = [
+            base / f"agent_performance_{int(horizon)}.json",
+        ]
+        if int(horizon) == 60:
+            candidates.append(base / "agent_performance.json")
+        report = None
+        for candidate in candidates:
+            if not candidate.exists():
+                continue
+            try:
+                payload = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get("status") == "agent-performance-ready":
+                report = payload
+                break
+        if report is None:
+            continue
+        found_any = True
+        agents = report.get("agents") or {}
+        for name, row in agents.items():
+            samples = int(row.get("samples") or 0)
+            hit_rate_pct = row.get("hit_rate_pct")
+            if samples <= 0 or hit_rate_pct is None:
+                continue
+            result[(str(name), int(horizon))] = {
+                "samples": samples,
+                "hits": int(round(samples * float(hit_rate_pct) / 100.0)),
+                "hit_rate": float(hit_rate_pct) / 100.0,
+            }
+    return result if found_any else None
+
+
 def forecast_direction_probabilities(
     *,
     signal: CompositeSignal,
@@ -54,6 +106,8 @@ def forecast_direction_probabilities(
     horizons_minutes: Iterable[int] = DEFAULT_HORIZONS_MINUTES,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     min_samples: int = DEFAULT_MIN_SAMPLES,
+    artifacts_dir: str | Path = "artifacts",
+    prefer_artifact: bool = True,
 ) -> dict[str, Any]:
     """Multi-horizon P(up) probability for the current composite signal.
 
@@ -68,11 +122,18 @@ def forecast_direction_probabilities(
     biases and low-sample agents contribute zero. The output is a small
     JSON-shaped dict suitable for /forecast.
     """
-    journal = journal or TradeJournal()
     horizons = tuple(int(h) for h in horizons_minutes)
-    hit_rates = _load_per_agent_hit_rates(
-        journal, horizons=horizons, lookback_days=lookback_days
-    )
+    hit_rates: dict[tuple[str, int], dict[str, Any]] | None = None
+    source = "live_journal"
+    if prefer_artifact:
+        hit_rates = load_hit_rates_from_artifact(artifacts_dir, horizons)
+        if hit_rates is not None:
+            source = "artifact"
+    if hit_rates is None:
+        journal = journal or TradeJournal()
+        hit_rates = _load_per_agent_hit_rates(
+            journal, horizons=horizons, lookback_days=lookback_days
+        )
     timeseries: list[dict[str, Any]] = []
     for horizon in horizons:
         log_odds = 0.0
@@ -133,6 +194,7 @@ def forecast_direction_probabilities(
         "horizons": list(horizons),
         "signal_action": signal.action.value,
         "signal_score": signal.score,
+        "hit_rate_source": source,
         "forecast": timeseries,
     }
 
