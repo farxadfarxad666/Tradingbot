@@ -1357,6 +1357,326 @@ def test_risk_engine_tp_sanity_cap_prevents_negative_take_profit() -> None:
             f"TP should be within 50% of entry, got {risk.take_profit}"
 
 
+def test_risk_engine_technical_sl_clamped_when_structure_too_far() -> None:
+    """SL sanity clamp: when technical structure metadata claims a stop
+    distance > max(5×ATR, 3%×price), the engine discards the technical
+    stop and falls back to ATR. Without this, the journal id 14210 bug
+    repeats: bogus support_m15 / resistance_m15 produces ridiculous lots
+    or negative TPs downstream."""
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    tick = Tick(time=snapshot.tick.time, bid=4500.00, ask=4500.55)
+    snapshot_with_tick = replace(snapshot, tick=tick)
+
+    # ATR=10 → 5×ATR=50, 3%×4500=135. cap = max(50, 135) = 135.
+    # Set support 4000 below entry → stop distance ~500, > cap.
+    bogus_technical = AgentDecision(
+        agent="technical",
+        symbol=snapshot.symbol,
+        bias=Bias.BUY,
+        confidence=75,
+        risk_level=RiskLevel.MEDIUM,
+        reason="BUY with bogus far support",
+        valid_until=tick.time + timedelta(minutes=15),
+        metadata={
+            "adx_h1": 32.0,
+            "rsi_m15": 50.0,
+            "atr_m15": 10.0,
+            "support_m15": 4000.0,
+            "resistance_m15": 4700.0,
+        },
+    )
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.BUY,
+        score=90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["bogus support test"],
+        agent_decisions=[bogus_technical],
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot_with_tick, account)
+
+    assert any(
+        "technical SL clamped" in control for control in (risk.controls or [])
+    ), f"expected technical SL clamp control, got {risk.controls}"
+    assert any(
+        "falling back to ATR-based" in control for control in (risk.controls or [])
+    )
+
+
+def test_risk_engine_technical_sl_used_when_structure_within_cap() -> None:
+    """Positive path: when technical structure is within sanity bounds the
+    engine uses it as the stop instead of falling back to ATR."""
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    tick = Tick(time=snapshot.tick.time, bid=4500.00, ask=4500.55)
+    snapshot_with_tick = replace(snapshot, tick=tick)
+
+    # ATR=10 → cap = max(50, 135) = 135. Support 4400 (100 below entry) is within cap.
+    technical = AgentDecision(
+        agent="technical",
+        symbol=snapshot.symbol,
+        bias=Bias.BUY,
+        confidence=75,
+        risk_level=RiskLevel.MEDIUM,
+        reason="BUY with valid support",
+        valid_until=tick.time + timedelta(minutes=15),
+        metadata={
+            "adx_h1": 32.0,
+            "rsi_m15": 50.0,
+            "atr_m15": 10.0,
+            "support_m15": 4400.0,
+            "resistance_m15": 4700.0,
+        },
+    )
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.BUY,
+        score=90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["valid support test"],
+        agent_decisions=[technical],
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot_with_tick, account)
+
+    assert any(
+        "technical SL from structure" in control for control in (risk.controls or [])
+    ), f"expected technical SL used control, got {risk.controls}"
+    # No clamp should fire on this path.
+    assert not any("technical SL clamped" in control for control in (risk.controls or []))
+
+
+def test_risk_engine_tp_sanity_clamp_emits_control_when_fallback_explodes() -> None:
+    """Strengthens the existing TP sanity-cap test by asserting the
+    `TP sanity-clamped` control message fires when fallback TP would
+    exceed ±50% of entry price."""
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    tick = Tick(time=snapshot.tick.time, bid=4500.00, ask=4500.55)
+    snapshot_with_tick = replace(snapshot, tick=tick)
+
+    # No technical agent → technical_stop is None → fallback uses
+    # atr_stop_distance × R-multiple. Force a huge ATR so the fallback
+    # TP overshoots 50% of entry price.
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.BUY,
+        score=90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["huge atr test"],
+        agent_decisions=[
+            AgentDecision(
+                agent="technical",
+                symbol=snapshot.symbol,
+                bias=Bias.BUY,
+                confidence=75,
+                risk_level=RiskLevel.MEDIUM,
+                reason="huge atr, no structure",
+                valid_until=tick.time + timedelta(minutes=15),
+                # ATR 5000 → atr_stop = 5000 × 1.5 = 7500. Fallback TP = price + 7500×R.
+                # That's > 50% of 4500.
+                metadata={"atr_m15": 5000.0, "rsi_m15": 50.0, "adx_h1": 30.0},
+            )
+        ],
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0)
+
+    risk = RiskEngine(config.symbol, config.risk).evaluate(signal, snapshot_with_tick, account)
+
+    # Either the TP got clamped OR the trade was rejected earlier (e.g. lot=0).
+    # If allowed, TP must be sane.
+    if risk.allowed:
+        assert any(
+            "TP sanity-clamped" in control for control in (risk.controls or [])
+        ), f"expected TP sanity-clamp control, got {risk.controls}"
+        assert risk.take_profit is not None and risk.take_profit > 0
+        assert abs(risk.take_profit - tick.ask) <= tick.ask * 0.5
+
+
+def test_risk_engine_micro_balance_caps_stop_distance() -> None:
+    """micro_balance_mode + no technical_stop → stop_distance is capped to
+    micro_balance_stop_distance so a $200 account can't accidentally take
+    a $50 stop from a huge ATR."""
+    config = AppConfig()
+    risk_config = replace(
+        config.risk,
+        micro_balance_mode=True,
+        micro_balance_stop_distance=3.0,  # $3 cap on gold
+        atr_stop_multiplier=1.5,
+    )
+    snapshot = MockMarketData().snapshot()
+    tick = Tick(time=snapshot.tick.time, bid=4500.00, ask=4500.55)
+    snapshot_with_tick = replace(snapshot, tick=tick)
+
+    # No technical_stop → falls back to ATR. ATR=50 → atr_stop_distance = 75
+    # which exceeds the $3 micro cap.
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.BUY,
+        score=90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["micro account test"],
+        agent_decisions=[
+            AgentDecision(
+                agent="technical",
+                symbol=snapshot.symbol,
+                bias=Bias.BUY,
+                confidence=75,
+                risk_level=RiskLevel.MEDIUM,
+                reason="big atr, no structure",
+                valid_until=tick.time + timedelta(minutes=15),
+                metadata={"atr_m15": 50.0, "rsi_m15": 50.0, "adx_h1": 30.0},
+            )
+        ],
+    )
+    account = AccountState(balance=200.0, equity=200.0)
+
+    risk = RiskEngine(config.symbol, risk_config).evaluate(signal, snapshot_with_tick, account)
+
+    assert any(
+        "micro balance stop cap" in control for control in (risk.controls or [])
+    ), f"expected micro balance stop cap control, got {risk.controls}"
+
+
+def test_risk_engine_micro_balance_skipped_when_technical_stop_present() -> None:
+    """When technical_stop is present (structure-based), micro_balance does
+    NOT cap it — the operator-set structure stop wins."""
+    config = AppConfig()
+    risk_config = replace(
+        config.risk,
+        micro_balance_mode=True,
+        micro_balance_stop_distance=3.0,
+    )
+    snapshot = MockMarketData().snapshot()
+    tick = Tick(time=snapshot.tick.time, bid=4500.00, ask=4500.55)
+    snapshot_with_tick = replace(snapshot, tick=tick)
+
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.BUY,
+        score=90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["structure stop test"],
+        agent_decisions=[
+            AgentDecision(
+                agent="technical",
+                symbol=snapshot.symbol,
+                bias=Bias.BUY,
+                confidence=75,
+                risk_level=RiskLevel.MEDIUM,
+                reason="valid structure",
+                valid_until=tick.time + timedelta(minutes=15),
+                metadata={
+                    "atr_m15": 10.0,
+                    "rsi_m15": 50.0,
+                    "adx_h1": 30.0,
+                    "support_m15": 4480.0,
+                    "resistance_m15": 4600.0,
+                },
+            )
+        ],
+    )
+    account = AccountState(balance=200.0, equity=200.0)
+
+    risk = RiskEngine(config.symbol, risk_config).evaluate(signal, snapshot_with_tick, account)
+
+    # Technical SL is used; micro cap branch only runs when technical_stop is None.
+    assert not any(
+        "micro balance stop cap" in control for control in (risk.controls or [])
+    )
+
+
+def test_risk_engine_position_slot_budget_overrun_surfaces_control() -> None:
+    """When position_risk_budget_pcts has fewer slots than the current
+    open_positions count, the engine reuses the last budget. Without an
+    explicit control note, that misconfig is invisible — the operator
+    wrote 3 budgets, allowed 8 concurrent positions, and slots 4-8
+    silently inherit slot 3's risk."""
+    config = AppConfig()
+    risk_config = replace(
+        config.risk,
+        position_risk_budget_pcts=(2.0, 1.5, 1.0),  # only 3 slots
+        max_open_positions=8,
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.BUY,
+        score=90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["slot 5 trade"],
+        agent_decisions=[
+            AgentDecision(
+                agent="technical",
+                symbol=snapshot.symbol,
+                bias=Bias.BUY,
+                confidence=75,
+                risk_level=RiskLevel.MEDIUM,
+                reason="slot test",
+                valid_until=snapshot.tick.time + timedelta(minutes=15),
+                metadata={"atr_m15": 10.0, "rsi_m15": 50.0, "adx_h1": 30.0},
+            )
+        ],
+    )
+    # account has 4 open positions → asking for slot 5 (index 4), array has 3
+    account = AccountState(balance=200_000.0, equity=200_000.0, open_positions=4)
+
+    risk = RiskEngine(config.symbol, risk_config).evaluate(signal, snapshot, account)
+
+    assert any(
+        "position_slot_risk_budget_overrun" in control for control in (risk.controls or [])
+    ), f"expected slot overrun control, got {risk.controls}"
+    assert any("slot #5" in control for control in (risk.controls or []))
+
+
+def test_risk_engine_position_slot_budget_no_overrun_when_within_array() -> None:
+    """No overrun control when current slot is within the configured array."""
+    config = AppConfig()
+    risk_config = replace(
+        config.risk,
+        position_risk_budget_pcts=(2.0, 1.5, 1.0, 0.75, 0.5),  # 5 slots
+        max_open_positions=8,
+    )
+    snapshot = MockMarketData().snapshot()
+    signal = CompositeSignal(
+        symbol=snapshot.symbol,
+        action=TradeAction.BUY,
+        score=90.0,
+        confidence=90,
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["slot 2 trade"],
+        agent_decisions=[
+            AgentDecision(
+                agent="technical",
+                symbol=snapshot.symbol,
+                bias=Bias.BUY,
+                confidence=75,
+                risk_level=RiskLevel.MEDIUM,
+                reason="slot test",
+                valid_until=snapshot.tick.time + timedelta(minutes=15),
+                metadata={"atr_m15": 10.0, "rsi_m15": 50.0, "adx_h1": 30.0},
+            )
+        ],
+    )
+    account = AccountState(balance=200_000.0, equity=200_000.0, open_positions=1)
+
+    risk = RiskEngine(config.symbol, risk_config).evaluate(signal, snapshot, account)
+
+    assert not any(
+        "position_slot_risk_budget_overrun" in control for control in (risk.controls or [])
+    )
+
+
 def test_risk_engine_session_gate_blocks_configured_utc_hours() -> None:
     """When session_gate_enabled=True, entries at blocked UTC hours return NO_TRADE.
 

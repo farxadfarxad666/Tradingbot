@@ -396,6 +396,8 @@ class RiskEngine:
         if stop_distance <= 0:
             return RiskDecision(False, TradeAction.NO_TRADE, "invalid stop distance")
 
+        self._slot_budget_overrun_last_slot = None
+        self._slot_budget_overrun_array_len = None
         slot_risk_pct = self._position_slot_risk_pct(account.open_positions)
         base_trade_risk_pct = min(self.risk_config.risk_per_trade_pct, slot_risk_pct)
         base_risk_amount = account.equity * (base_trade_risk_pct / 100.0)
@@ -404,6 +406,16 @@ class RiskEngine:
                 f"position risk slot #{account.open_positions + 1}: "
                 f"{base_trade_risk_pct:.2f}% cap"
             )
+            if self._slot_budget_overrun_last_slot is not None:
+                # Operator configured fewer per-slot budgets than the
+                # max_open_positions cap allows. Without this control note,
+                # slot N+1..max would silently inherit slot N's risk budget.
+                controls.append(
+                    "position_slot_risk_budget_overrun: slot "
+                    f"#{self._slot_budget_overrun_last_slot + 1} requested but only "
+                    f"{self._slot_budget_overrun_array_len} budgets configured; "
+                    "reusing last budget"
+                )
         risk_amount = base_risk_amount * risk_multiplier
         total_risk_limit = account.equity * (self.risk_config.max_total_open_risk_pct / 100.0)
         available_portfolio_risk = max(total_risk_limit - account.open_risk_amount, 0.0)
@@ -566,6 +578,14 @@ class RiskEngine:
         slot = max(int(open_positions), 0)
         if slot < len(budgets):
             return budgets[slot]
+        # Caller is past the end of the configured per-slot budget array.
+        # Returning the last element preserves bounded risk but is a misconfig
+        # — the operator wrote N budgets but allows >N concurrent positions.
+        # We expose this through `position_slot_risk_budget_overrun` so it
+        # surfaces in controls / journal, rather than silently shrinking
+        # the per-position risk on the 6th, 7th, ... slot.
+        self._slot_budget_overrun_last_slot = slot
+        self._slot_budget_overrun_array_len = len(budgets)
         return budgets[-1]
 
     @staticmethod
