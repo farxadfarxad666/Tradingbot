@@ -867,6 +867,23 @@ def test_trade_journal_records_full_provenance(tmp_path) -> None:
     assert prov["risk_mode"] in {"safe", "normal", "berserk", "custom"}
 
 
+def test_trade_journal_sqlite_warning_only_once_per_process(tmp_path, capsys, monkeypatch) -> None:
+    """SQLite-backend warning must fire exactly once per process so it is
+    visible at startup but doesn't spam each TradeJournal instantiation."""
+    import xauusd_system.journal as journal_module
+
+    monkeypatch.setattr(journal_module, "_SQLITE_PRODUCTION_WARNING_EMITTED", False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    TradeJournal(tmp_path / "a.sqlite3")
+    TradeJournal(tmp_path / "b.sqlite3")
+    TradeJournal(tmp_path / "c.sqlite3")
+
+    captured = capsys.readouterr()
+    assert captured.err.count("WARNING five concurrent writers") == 1
+
+
 def test_trade_journal_provenance_without_app_config(tmp_path) -> None:
     """When no app_config is supplied, provenance still captures
     process / code metadata — config_snapshot and risk_mode are omitted."""

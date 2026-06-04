@@ -157,6 +157,37 @@ class _JournalConnection:
         return self._connection.executemany(query, params)
 
 
+_SQLITE_PRODUCTION_WARNING_EMITTED = False
+
+
+def _maybe_warn_sqlite_multiwriter() -> None:
+    """Print a one-time stderr warning when the journal falls back to SQLite.
+
+    Production deployments run five concurrent writers (api, data_monitor,
+    trader_long, trader_short, position_guard). SQLite + WAL mode handles
+    this, but writes serialize on the WAL lock and can stall under bursty
+    load; Postgres is the documented production backend. We only print
+    once per process so tests that create many TradeJournal instances stay
+    quiet, and we route to stderr so the message is visible alongside the
+    other startup lines.
+    """
+    global _SQLITE_PRODUCTION_WARNING_EMITTED
+    if _SQLITE_PRODUCTION_WARNING_EMITTED:
+        return
+    # Skip during pytest collection so the test suite stays free of warnings.
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        _SQLITE_PRODUCTION_WARNING_EMITTED = True
+        return
+    _SQLITE_PRODUCTION_WARNING_EMITTED = True
+    import sys as _sys
+    _sys.stderr.write(
+        "journal=sqlite_backend WARNING five concurrent writers (api / "
+        "data_monitor / trader_long / trader_short / position_guard) all "
+        "serialize on the same SQLite WAL lock. Set DATABASE_URL to a "
+        "Postgres instance for production. See docs/SERVER_DATABASE.md.\n"
+    )
+
+
 class TradeJournal:
     def __init__(
         self,
@@ -171,6 +202,7 @@ class TradeJournal:
         self.instance_id = instance_id or _env_value("INSTANCE_ID") or "local"
         if self.backend == "sqlite":
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            _maybe_warn_sqlite_multiwriter()
         self._init_db()
 
     def _connect(self):
