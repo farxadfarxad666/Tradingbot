@@ -3260,7 +3260,11 @@ def set_risk_mode(request: RiskModeRequest) -> dict[str, Any]:
 @app.post("/analyze")
 def analyze(request: AnalyzeRequest) -> dict[str, Any]:
     snapshot, result = _evaluate(request)
-    journal_id = _journal.record_decision(snapshot, result, "api.analyze") if request.record_journal else None
+    journal_id = (
+        _journal.record_decision(snapshot, result, "api.analyze", app_config=_config)
+        if request.record_journal
+        else None
+    )
     return {
         "journal_id": journal_id,
         "symbol": snapshot.symbol,
@@ -3293,7 +3297,7 @@ def risk_check(request: AnalyzeRequest) -> dict[str, Any]:
 def trader_decide(request: AnalyzeRequest) -> dict[str, Any]:
     snapshot, result = _evaluate(request)
     journal_id = (
-        _journal.record_decision(snapshot, result, "api.trader_decide")
+        _journal.record_decision(snapshot, result, "api.trader_decide", app_config=_config)
         if request.record_journal
         else None
     )
