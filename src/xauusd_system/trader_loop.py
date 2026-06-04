@@ -86,6 +86,11 @@ class TraderLoopConfig:
     # network waits where the process stays alive but stops trading. An
     # empty string disables heartbeat writes (for one-shot tests).
     status_path: str = ""
+    # AI provider degradation alerting (P3 #16). Rolling 1-hour window of
+    # AI agent provider tags. Once failure_pct exceeds the threshold and
+    # we have at least min_samples observations, fire a runtime_alert.
+    ai_failure_rate_alert_pct: float = 30.0
+    ai_failure_rate_min_samples: int = 10
 
 
 class AutonomousTraderLoop:
@@ -109,6 +114,14 @@ class AutonomousTraderLoop:
         self._last_known_trade_allowed: bool | None = None
         self._last_bot_orphan_alert_at: datetime | None = None
         self._last_bot_orphan_count: int = 0
+        # AI provider failure tracking: rolling 1-hour window of (timestamp,
+        # was_failure) tuples. Failure = provider in {"error", "mock"}
+        # (excluding "disabled" which means the agent intentionally wasn't
+        # called). Used by _monitor_ai_provider_health to detect sustained
+        # OpenAI degradation before the operator notices via journal greps.
+        self._ai_provider_window: list[tuple[datetime, bool]] = []
+        self._last_ai_degraded_alert_at: datetime | None = None
+        self._ai_degraded_active: bool = False
 
     def run_once(self) -> ExecutionResult:
         try:
@@ -152,6 +165,7 @@ class AutonomousTraderLoop:
             trading_horizon=self.loop_config.horizon,
         )
         result = self._with_promotion_audit(result)
+        self._monitor_ai_provider_health(result)
         execution = result.execution
         if self.loop_config.demo_live and result.trade_request is not None:
             current_price = snapshot.tick.ask if result.signal.action.value == "BUY" else snapshot.tick.bid
@@ -387,6 +401,101 @@ class AutonomousTraderLoop:
                     flush=True,
                 )
                 self._last_autotrading_alert_at = None
+
+    def _monitor_ai_provider_health(self, result: Any) -> None:
+        """Surface sustained AI degradation as a runtime alert.
+
+        AIJsonAgent silently downgrades to provider="error" (API exception)
+        or provider="mock" (no OPENAI_API_KEY / SDK import failure) and the
+        aggregator zeroes their weight. From the live signal's perspective
+        that's a quiet capacity loss — the bot keeps trading, but with the
+        ensemble's three AI agents effectively removed. Without an alert
+        the operator only discovers it by reading individual journal
+        payloads.
+
+        We keep a rolling 1-hour ring of (timestamp, was_failure) samples,
+        one per AI agent per evaluate_once call. When failure_rate exceeds
+        ``ai_failure_rate_alert_pct`` (default 30%) and there are at least
+        ``ai_failure_rate_min_samples`` observations, emit
+        'ai_provider_degraded'. Restoration fires when the rate drops back
+        below half the threshold.
+        """
+        if not self.loop_config.enable_ai:
+            return
+        threshold_pct = float(
+            getattr(self.loop_config, "ai_failure_rate_alert_pct", 30.0)
+        )
+        min_samples = int(
+            getattr(self.loop_config, "ai_failure_rate_min_samples", 10)
+        )
+        signal = getattr(result, "signal", None)
+        agents = getattr(signal, "agent_decisions", None) if signal is not None else None
+        if not agents:
+            return
+        now = datetime.now(timezone.utc)
+        # Drop samples older than 1 hour.
+        cutoff = now - timedelta(hours=1)
+        self._ai_provider_window = [
+            (ts, was_failure) for ts, was_failure in self._ai_provider_window if ts >= cutoff
+        ]
+        for decision in agents:
+            agent_name = getattr(decision, "agent", "") or ""
+            if not agent_name.startswith("ai_"):
+                continue
+            metadata = getattr(decision, "metadata", None) or {}
+            provider = metadata.get("provider")
+            if provider == "disabled":
+                continue
+            self._ai_provider_window.append((now, provider != "openai"))
+        total = len(self._ai_provider_window)
+        if total < min_samples:
+            return
+        failures = sum(1 for _, was_failure in self._ai_provider_window if was_failure)
+        failure_pct = 100.0 * failures / total
+        if failure_pct >= threshold_pct:
+            stale_since_last_alert = (
+                self._last_ai_degraded_alert_at is None
+                or (now - self._last_ai_degraded_alert_at).total_seconds() >= 3600
+            )
+            transitioned = not self._ai_degraded_active
+            if transitioned or stale_since_last_alert:
+                append_runtime_alert(
+                    "ai_provider_degraded",
+                    (
+                        f"AI provider failure rate {failure_pct:.1f}% over "
+                        f"last {total} samples (threshold {threshold_pct:.1f}%). "
+                        "AI agents contribute zero weight to the signal until "
+                        "they recover — verify OPENAI_API_KEY, model name, "
+                        "and rate-limit headroom."
+                    ),
+                    severity="warning",
+                    horizon=self.loop_config.horizon.value,
+                    failure_pct=round(failure_pct, 1),
+                    samples=total,
+                    failures=failures,
+                )
+                print(
+                    f"trader_loop=ai_provider_degraded horizon={self.loop_config.horizon.value} "
+                    f"failure_pct={failure_pct:.1f}% samples={total}",
+                    flush=True,
+                )
+                self._last_ai_degraded_alert_at = now
+            self._ai_degraded_active = True
+        elif self._ai_degraded_active and failure_pct < threshold_pct / 2:
+            append_runtime_alert(
+                "ai_provider_recovered",
+                (
+                    f"AI provider failure rate fell to {failure_pct:.1f}% "
+                    f"over last {total} samples — back below "
+                    f"{threshold_pct / 2:.1f}% recovery threshold."
+                ),
+                severity="info",
+                horizon=self.loop_config.horizon.value,
+                failure_pct=round(failure_pct, 1),
+                samples=total,
+            )
+            self._ai_degraded_active = False
+            self._last_ai_degraded_alert_at = None
 
     def _monitor_bot_positions_unprotected(self, account: AccountState) -> None:
         """Alert when a bot-owned position is missing its SL.

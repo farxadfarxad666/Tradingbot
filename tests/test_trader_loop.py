@@ -588,6 +588,132 @@ def test_trader_loop_no_orphan_alert_when_zero(monkeypatch) -> None:
     assert alerts == []
 
 
+def _ai_decision(provider: str) -> dict:
+    """Build a minimal AgentDecision-like object for the AI monitor test."""
+    from types import SimpleNamespace
+    return SimpleNamespace(agent="ai_technical", metadata={"provider": provider})
+
+
+def _result_with_ai(providers: list[str]):
+    """Build a minimal EngineResult-like object with the given AI providers."""
+    from types import SimpleNamespace
+    decisions = [_ai_decision(p) for p in providers]
+    return SimpleNamespace(signal=SimpleNamespace(agent_decisions=decisions))
+
+
+def test_trader_loop_alerts_when_ai_failure_rate_exceeds_threshold(monkeypatch) -> None:
+    """When >30% of AI provider tags in the 1h window are error/mock and
+    we have at least 10 samples, fire a degraded alert. This protects
+    against the silent NEUTRAL fallback when OpenAI is rate-limited."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(
+            enable_ai=True,
+            ai_failure_rate_alert_pct=30.0,
+            ai_failure_rate_min_samples=4,
+        )
+    )
+
+    # 3 success + 3 error in the same tick → 50% failure, exceeds 30%.
+    loop._monitor_ai_provider_health(_result_with_ai(["openai", "openai", "openai"]))
+    loop._monitor_ai_provider_health(_result_with_ai(["error", "error", "mock"]))
+
+    assert len(alerts) == 1
+    args, kwargs = alerts[0]
+    assert args[0] == "ai_provider_degraded"
+    assert kwargs["failure_pct"] >= 30.0
+    assert kwargs["samples"] == 6
+
+
+def test_trader_loop_no_ai_alert_below_min_samples(monkeypatch) -> None:
+    """A burst of failures shorter than min_samples must not trigger early."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(
+            enable_ai=True,
+            ai_failure_rate_alert_pct=30.0,
+            ai_failure_rate_min_samples=20,
+        )
+    )
+
+    # 100% failure but only 3 samples — should not alert yet.
+    loop._monitor_ai_provider_health(_result_with_ai(["error", "error", "error"]))
+
+    assert alerts == []
+
+
+def test_trader_loop_no_ai_alert_when_disabled(monkeypatch) -> None:
+    """When enable_ai=False, the monitor is a no-op even with failures."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(loop_config=TraderLoopConfig(enable_ai=False))
+
+    for _ in range(20):
+        loop._monitor_ai_provider_health(_result_with_ai(["error", "error", "error"]))
+
+    assert alerts == []
+
+
+def test_trader_loop_ai_alert_not_spammed_in_same_window(monkeypatch) -> None:
+    """Repeated ticks within the degradation window must not re-fire."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(
+            enable_ai=True,
+            ai_failure_rate_alert_pct=30.0,
+            ai_failure_rate_min_samples=3,
+        )
+    )
+
+    for _ in range(5):
+        loop._monitor_ai_provider_health(_result_with_ai(["error", "error", "error"]))
+
+    assert len(alerts) == 1
+
+
+def test_trader_loop_ai_recovery_alert(monkeypatch) -> None:
+    """When failure rate drops below threshold/2 after a degraded period,
+    fire a recovery alert so the operator sees the system is healthy again."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(
+            enable_ai=True,
+            ai_failure_rate_alert_pct=30.0,
+            ai_failure_rate_min_samples=3,
+        )
+    )
+
+    # 100% failure for 4 ticks (12 samples) → degraded.
+    for _ in range(4):
+        loop._monitor_ai_provider_health(_result_with_ai(["error", "error", "error"]))
+    # Then 100 successes — failure_pct drops to 12/112 = 10.7% < 15% (threshold/2).
+    for _ in range(100):
+        loop._monitor_ai_provider_health(_result_with_ai(["openai", "openai", "openai"]))
+
+    kinds = [args[0] for args, _ in alerts]
+    assert "ai_provider_degraded" in kinds
+    assert "ai_provider_recovered" in kinds
+
+
 def test_trader_loop_heartbeat_is_atomic(tmp_path) -> None:
     """Heartbeat write must use temp + rename so supervisor never observes a
     half-written file. Verify no .tmp file is left behind after a write."""
