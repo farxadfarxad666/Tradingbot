@@ -714,6 +714,143 @@ def test_trader_loop_ai_recovery_alert(monkeypatch) -> None:
     assert "ai_provider_recovered" in kinds
 
 
+def test_check_per_job_staleness_emits_advisory_alert(monkeypatch) -> None:
+    """A non-critical monitor job (fundamentals, political_news, political)
+    that hasn't run in > 3 × its scheduled interval emits an advisory alert
+    but does NOT block live execution. Without this, a silently broken
+    advisory job leaves ok=True forever and the bot trades on cached data."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    now = datetime.now(timezone.utc)
+    schedule = {"fundamentals_seconds": 3600}
+    jobs = {
+        "fundamentals": {
+            "last_run": (now - timedelta(hours=4)).isoformat(),
+            "ok": True,
+        }
+    }
+
+    stale_critical = loop._check_per_job_staleness(jobs, schedule)
+
+    assert stale_critical == []  # fundamentals is advisory, not critical
+    assert len(alerts) == 1
+    args, kwargs = alerts[0]
+    assert args[0] == "monitor_job_stale_advisory"
+    assert "fundamentals" in args[1]
+    assert kwargs["severity"] == "info"
+    assert kwargs["critical"] is False
+
+
+def test_check_per_job_staleness_returns_critical_jobs_for_blocking(monkeypatch) -> None:
+    """A critical monitor job (prices, calendar, db_import) that goes stale
+    must be returned so the caller can block live execution."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    now = datetime.now(timezone.utc)
+    schedule = {"calendar_seconds": 300}
+    jobs = {
+        "calendar": {
+            "last_run": (now - timedelta(hours=2)).isoformat(),
+            "ok": True,
+        }
+    }
+
+    stale_critical = loop._check_per_job_staleness(jobs, schedule)
+
+    assert "calendar" in stale_critical
+    assert len(alerts) == 1
+    args, kwargs = alerts[0]
+    assert args[0] == "monitor_job_stale_critical"
+    assert kwargs["severity"] == "warning"
+    assert kwargs["critical"] is True
+
+
+def test_check_per_job_staleness_fresh_jobs_silent(monkeypatch) -> None:
+    """Jobs running within tolerance produce no alerts and no blocks."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    now = datetime.now(timezone.utc)
+    schedule = {"fundamentals_seconds": 3600, "calendar_seconds": 300}
+    jobs = {
+        "fundamentals": {
+            "last_run": (now - timedelta(minutes=30)).isoformat(),
+            "ok": True,
+        },
+        "calendar": {
+            "last_run": (now - timedelta(seconds=120)).isoformat(),
+            "ok": True,
+        },
+    }
+
+    stale_critical = loop._check_per_job_staleness(jobs, schedule)
+
+    assert stale_critical == []
+    assert alerts == []
+
+
+def test_check_per_job_staleness_recovery_alert(monkeypatch) -> None:
+    """When a previously-stale job becomes fresh again, emit a recovery alert
+    so the operator knows the situation is resolved."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    now = datetime.now(timezone.utc)
+    schedule = {"fundamentals_seconds": 3600}
+
+    # Step 1: stale
+    loop._check_per_job_staleness(
+        {"fundamentals": {"last_run": (now - timedelta(hours=4)).isoformat(), "ok": True}},
+        schedule,
+    )
+    # Step 2: fresh again
+    loop._check_per_job_staleness(
+        {"fundamentals": {"last_run": (now - timedelta(minutes=10)).isoformat(), "ok": True}},
+        schedule,
+    )
+
+    kinds = [args[0] for args, _ in alerts]
+    assert "monitor_job_stale_advisory" in kinds
+    assert "monitor_job_recovered" in kinds
+
+
+def test_check_per_job_staleness_no_double_alert(monkeypatch) -> None:
+    """A persistently stale job must not re-alert on every poll."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop()
+    now = datetime.now(timezone.utc)
+    schedule = {"fundamentals_seconds": 3600}
+    jobs = {
+        "fundamentals": {
+            "last_run": (now - timedelta(hours=4)).isoformat(),
+            "ok": True,
+        }
+    }
+
+    for _ in range(5):
+        loop._check_per_job_staleness(jobs, schedule)
+
+    assert len(alerts) == 1
+
+
 def test_trader_loop_heartbeat_is_atomic(tmp_path) -> None:
     """Heartbeat write must use temp + rename so supervisor never observes a
     half-written file. Verify no .tmp file is left behind after a write."""
