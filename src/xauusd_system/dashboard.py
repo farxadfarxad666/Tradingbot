@@ -123,25 +123,27 @@ def _build_dashboard_impl(symbol: str = "GOLD", *, include_heavy: bool = False) 
 def _forecast_panel(*, snapshot: Any, journal: Any, config: Any, account: Any) -> dict[str, Any]:
     """Per-horizon P(up) + 24h Monte Carlo fan chart for the dashboard.
 
-    The forecast module talks to the journal (per-agent hit rates) and runs
-    a small Monte Carlo (200 paths, deterministic seed) so the panel cost
-    stays bounded — a single dashboard call is well under a second on the
-    live database. Any exception falls back to a status payload that
-    downstream UI can render as "unavailable" without breaking the page.
+    Uses the latest *journaled* decision as the current signal source so the
+    panel doesn't pay for 3 fresh OpenAI calls every dashboard refresh.
+    Trader_loop journals a decision every 180s anyway, so the data is
+    fresh enough for a 30-second-refresh dashboard. The standalone
+    /forecast endpoint still does a fresh evaluate_once when the
+    operator hits it directly.
     """
     try:
-        from xauusd_system.core.engine import TradingEngine
         from xauusd_system.research.forecast import (
             forecast_direction_probabilities,
             forecast_fan_chart,
         )
 
-        # Use a quick non-recording evaluate to get the current signal that
-        # the forecast probabilities should be weighted against.
-        engine_account = account or _default_account_for_forecast(config)
-        result = TradingEngine(config).evaluate_once(snapshot, engine_account)
+        signal = _build_signal_from_latest_decision(journal)
+        if signal is None:
+            return {
+                "status": "forecast-unavailable",
+                "error": "no recent journaled decision available",
+            }
         direction = forecast_direction_probabilities(
-            signal=result.signal,
+            signal=signal,
             journal=journal,
             horizons_minutes=(15, 60, 240, 1440),
             # 7-day window keeps the dashboard journal scan bounded; the
@@ -168,16 +170,63 @@ def _forecast_panel(*, snapshot: Any, journal: Any, config: Any, account: Any) -
         }
 
 
-def _default_account_for_forecast(config: Any) -> Any:
-    """Cheap synthetic AccountState so the forecast engine call never crashes
-    when MT5 is briefly unavailable. The forecast doesn't size positions,
-    only reads the signal direction/score."""
-    from xauusd_system.models import AccountState
+def _build_signal_from_latest_decision(journal: Any) -> Any:
+    """Reconstruct a minimal CompositeSignal from the latest journal row.
 
-    return AccountState(
-        balance=getattr(config, "default_account_balance", 200.0),
-        equity=getattr(config, "default_account_balance", 200.0),
-        is_demo=False,
+    We only need the agent_decisions list and a couple of summary fields
+    for the forecast — full Engine state is not required."""
+    from datetime import timedelta as _td
+
+    from xauusd_system.models import (
+        AgentDecision,
+        Bias,
+        CompositeSignal,
+        RiskLevel,
+        TradeAction,
+    )
+
+    explanations = journal.latest_explanations(limit=1)
+    if not explanations:
+        return None
+    explanation = explanations[0]
+    votes = explanation.get("agent_votes") if isinstance(explanation.get("agent_votes"), list) else []
+    valid_until = datetime.now(timezone.utc) + _td(minutes=15)
+    agent_decisions = []
+    for vote in votes:
+        name = vote.get("agent")
+        bias_text = str(vote.get("bias") or "NEUTRAL").upper()
+        try:
+            bias = Bias(bias_text)
+        except ValueError:
+            bias = Bias.NEUTRAL
+        confidence = int(vote.get("confidence") or 0)
+        if not name:
+            continue
+        agent_decisions.append(
+            AgentDecision(
+                agent=str(name),
+                symbol=str(explanation.get("symbol") or "GOLD"),
+                bias=bias,
+                confidence=confidence,
+                risk_level=RiskLevel.MEDIUM,
+                reason=str(vote.get("reason") or "journal-replay"),
+                valid_until=valid_until,
+                metadata={},
+            )
+        )
+    action_text = str(explanation.get("action") or "NO_TRADE")
+    try:
+        action = TradeAction(action_text)
+    except ValueError:
+        action = TradeAction.NO_TRADE
+    return CompositeSignal(
+        symbol=str(explanation.get("symbol") or "GOLD"),
+        action=action,
+        score=float(explanation.get("score") or 0.0),
+        confidence=int(explanation.get("confidence") or 0),
+        risk_level=RiskLevel.MEDIUM,
+        reasons=["journal-replay"],
+        agent_decisions=agent_decisions,
     )
 
 
