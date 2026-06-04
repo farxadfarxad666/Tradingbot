@@ -1324,6 +1324,70 @@ def dashboard(response: Response, symbol: str = "GOLD", full: bool = False) -> d
     return _to_json(build_dashboard(symbol))
 
 
+@app.get("/forecast")
+def forecast_direction(
+    response: Response,
+    symbol: str = "GOLD",
+    horizons: str = "15,60,240,1440",
+    lookback_days: int = 30,
+    min_samples: int = 30,
+) -> dict[str, Any]:
+    """Multi-horizon P(direction) for the current composite signal.
+
+    Aggregates each agent's current bias weighted by the agent's historical
+    hit rate at the requested horizon (from journal outcomes). Pure
+    interpretability — does not change live action."""
+    response.headers["Cache-Control"] = "no-store"
+    from xauusd_system.core.engine import TradingEngine
+    from xauusd_system.data.live_source import LiveDataSource
+    from xauusd_system.models import AccountState
+    from xauusd_system.research.forecast import forecast_direction_probabilities
+
+    horizons_tuple = tuple(int(h.strip()) for h in horizons.split(",") if h.strip())
+    snap = LiveDataSource(_config).snapshot(symbol=symbol)
+    account = AccountState(
+        balance=getattr(_config, "default_account_balance", 200.0),
+        equity=getattr(_config, "default_account_balance", 200.0),
+        is_demo=False,
+    )
+    result = TradingEngine(_config).evaluate_once(snap, account)
+    report = forecast_direction_probabilities(
+        signal=result.signal,
+        journal=_journal,
+        horizons_minutes=horizons_tuple,
+        lookback_days=lookback_days,
+        min_samples=min_samples,
+    )
+    return _to_json(report)
+
+
+@app.get("/forecast/fan")
+def forecast_fan(
+    response: Response,
+    symbol: str = "GOLD",
+    hours: int = 24,
+    n_paths: int = 500,
+    seed: int | None = 42,
+) -> dict[str, Any]:
+    """24-hour Monte Carlo fan chart from realised M15 returns.
+
+    GBM percentile bands (5/25/50/75/95) at hourly checkpoints. Useful for
+    max-likely-move sizing checks and visual range expectations. Does not
+    bias direction — combine with /forecast for that."""
+    response.headers["Cache-Control"] = "no-store"
+    from xauusd_system.data.live_source import LiveDataSource
+    from xauusd_system.research.forecast import forecast_fan_chart
+
+    snap = LiveDataSource(_config).snapshot(symbol=symbol)
+    report = forecast_fan_chart(
+        snapshot=snap,
+        hours=hours,
+        n_paths=n_paths,
+        seed=seed,
+    )
+    return _to_json(report)
+
+
 @app.get("/entry-conditions")
 def entry_conditions(response: Response, symbol: str = "GOLD") -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -1400,6 +1464,7 @@ def dashboard_ui() -> str:
     <section class="span-3"><h2>Позиции</h2><div id="positions-count" class="value">...</div><div id="positions-meta" class="muted"></div></section>
     <section class="span-7"><h2>Live PnL / Risk / Next action</h2><div id="live-summary"></div></section>
     <section class="span-5"><h2>Daily report</h2><div id="daily-report"></div></section>
+    <section class="span-12"><h2>Forecast (interpretability — does not change action)</h2><div id="forecast"></div></section>
     <section class="span-12"><h2>Entry Conditions</h2><div id="entry-conditions"></div></section>
     <section class="span-7"><h2>Почему сейчас не торгует / что мешает</h2><div id="why-no-trade"></div></section>
     <section class="span-5"><h2>Риск и лимиты</h2><div id="risk-dashboard"></div></section>
@@ -1711,6 +1776,66 @@ def dashboard_ui() -> str:
       <div style="margin-top:8px">${blocks || '<span class="muted">No blocks today</span>'}</div>
       <div style="margin-top:8px">${entries || '<span class="muted">No accepted entries today</span>'}</div>`;
     }
+    function renderForecast(panel) {
+      if (!panel || panel.status === 'forecast-unavailable') {
+        return `<div class="muted">forecast unavailable: ${text(panel?.error || 'no data')}</div>`;
+      }
+      const dir = panel.direction || {};
+      const fan = panel.fan_chart || {};
+      const horizonsHtml = (dir.forecast || []).map(row => {
+        const pUp = (row.probability_up * 100).toFixed(1);
+        const pDown = (row.probability_down * 100).toFixed(1);
+        const tilt = row.probability_up > 0.55 ? 'good' : row.probability_up < 0.45 ? 'bad' : 'muted';
+        const evidence = (row.contributions || []).filter(c => !c.skipped);
+        const evidenceText = evidence.length === 0
+          ? '<span class="muted">no agents with enough history</span>'
+          : evidence.slice(0, 4).map(c => `<span class="muted" style="margin-right:8px">${c.agent} ${c.bias} @ ${c.hit_rate_pct}%</span>`).join('');
+        return `
+          <tr>
+            <td><b>${row.horizon_minutes}m</b></td>
+            <td class="${tilt}"><b>${pUp}%</b> up</td>
+            <td class="muted">${pDown}% down</td>
+            <td class="muted">log-odds ${row.log_odds >= 0 ? '+' : ''}${row.log_odds.toFixed(2)}</td>
+            <td>${evidenceText}</td>
+          </tr>`;
+      }).join('');
+      const bands = fan.bands || [];
+      const current = fan.current_price || 0;
+      const bandsHtml = bands.filter((_, i) => i % 4 === 0 || i === bands.length - 1).map(b => `
+        <tr>
+          <td><b>+${b.hour}h</b></td>
+          <td class="bad">${b.p5.toFixed(2)}</td>
+          <td class="muted">${b.p25.toFixed(2)}</td>
+          <td><b>${b.p50.toFixed(2)}</b></td>
+          <td class="muted">${b.p75.toFixed(2)}</td>
+          <td class="good">${b.p95.toFixed(2)}</td>
+          <td class="muted">range ${(b.p95 - b.p5).toFixed(2)}pt</td>
+        </tr>`).join('');
+      const annualVol = fan.annualised_vol_pct !== undefined ? `${fan.annualised_vol_pct}%` : 'n/a';
+      return `
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+          <div>
+            <h3 style="margin:0 0 6px 0">Direction P(up) by horizon</h3>
+            <div class="muted" style="margin-bottom:6px">Per-agent historical hit rate × current bias × confidence. log-odds &gt; 0 = up, &lt; 0 = down.</div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Horizon</th><th>P(up)</th><th>P(down)</th><th>log-odds</th><th>Top contributors</th></tr></thead>
+                <tbody>${horizonsHtml || '<tr><td colspan="5" class="muted">no data</td></tr>'}</tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <h3 style="margin:0 0 6px 0">24h Monte Carlo fan (current ${current.toFixed(2)})</h3>
+            <div class="muted" style="margin-bottom:6px">GBM from M15 realised vol. Annualised vol ${annualVol}.</div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>+h</th><th>p5</th><th>p25</th><th>p50</th><th>p75</th><th>p95</th><th>spread</th></tr></thead>
+                <tbody>${bandsHtml || '<tr><td colspan="7" class="muted">no data</td></tr>'}</tbody>
+              </table>
+            </div>
+          </div>
+        </div>`;
+    }
     function renderEntryConditions(data) {
       if (!data) return '<div class="muted">No entry condition data</div>';
       const setups = (data.setups || []).map(s => `<tr><td>${text(s.name)}</td><td>${statusPill(s.direction)}</td><td>${text(s.trigger ?? 'n/a')}</td><td>${s.remaining_points == null ? 'n/a' : text(s.remaining_points)}</td><td>${s.active ? '<span class="good">active</span>' : '<span class="warn">waiting</span>'}</td><td>${text(s.note)}</td></tr>`).join('');
@@ -1800,6 +1925,7 @@ def dashboard_ui() -> str:
       document.getElementById('positions-meta').textContent = `${data.risk_dashboard?.open_positions ?? data.positions.length} / ${data.risk_dashboard?.max_positions ?? 'n/a'} максимум`;
       document.getElementById('live-summary').innerHTML = renderLiveSummary(data.live_summary);
       document.getElementById('daily-report').innerHTML = renderDailyReport(data.daily_report);
+      document.getElementById('forecast').innerHTML = renderForecast(data.forecast);
       document.getElementById('entry-conditions').innerHTML = renderEntryConditions(data.entry_conditions);
       document.getElementById('risk-dashboard').innerHTML = renderRiskDashboard(data.risk_dashboard) + renderSessionGate(data.session_gate);
       document.getElementById('risk-control').innerHTML = renderRiskControl(data.risk_dashboard, data.risk_mode, data.balance_risk_policies);
