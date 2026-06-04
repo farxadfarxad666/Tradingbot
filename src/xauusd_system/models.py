@@ -150,6 +150,13 @@ class AccountState:
     # account_state() call so trader_loop / position_guard can alert before
     # they discover it the hard way via order_send rejection.
     terminal_trade_allowed: bool = True
+    # Count of positions that carry the bot's magic + comment marker but have
+    # sl == 0. The standard _is_bot_managed_position filter excludes sl=0
+    # positions on purpose (they're treated as manual), so a bot-opened
+    # position whose SL was later removed manually becomes invisible to the
+    # risk engine and the emergency-close logic. Surfacing this count keeps
+    # the dead-zone observable.
+    bot_positions_unprotected: int = 0
 
 
 @dataclass(frozen=True)

@@ -51,6 +51,16 @@ class MT5AccountReader:
 
         all_positions = list(mt5.positions_get(symbol=self.symbol) or [])
         positions = [position for position in all_positions if _is_bot_managed_position(position)]
+        # Bot-owned positions whose SL was removed (manually or by error) are
+        # excluded from `positions` above — they look manual to the bot, so
+        # neither the risk engine nor position_guard touches them. Counting
+        # them separately keeps that dead-zone observable to operators.
+        bot_unprotected = sum(
+            1
+            for position in all_positions
+            if _has_bot_identity(position)
+            and float(getattr(position, "sl", 0.0) or 0.0) <= 0
+        )
         now = datetime.now(timezone.utc)
         day_start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
         month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
@@ -86,6 +96,7 @@ class MT5AccountReader:
             consecutive_losses_today=_consecutive_losses_today(day_deals, self.symbol),
             is_demo=account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO,
             terminal_trade_allowed=terminal_trade_allowed,
+            bot_positions_unprotected=bot_unprotected,
         )
 
     def _resolve_symbol(self) -> str:
