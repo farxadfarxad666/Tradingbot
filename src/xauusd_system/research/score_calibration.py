@@ -71,6 +71,41 @@ def build_score_calibration_report(
     return report
 
 
+def write_calibration_mapping(
+    *,
+    journal_path: str | Path = "data/journal/trades.sqlite3",
+    output_path: str | Path = "artifacts/calibration_mapping.json",
+    symbol: str | None = "GOLD",
+    min_sample: int = 30,
+) -> dict[str, Any] | None:
+    """Generate the slim isotonic mapping artifact the aggregator consumes.
+
+    The full score_calibration report is a multi-page diagnostic; the
+    aggregator only needs the (raw_probability, calibrated_probability)
+    pairs. This helper builds that subset so the live engine doesn't have
+    to parse the larger report. Returns the written payload or None when
+    the sample is too small / sklearn is missing.
+    """
+    rows = _load_rows(Path(journal_path), symbol=symbol)
+    labeled = [row for row in (_row_features(row) for row in rows) if row["label"] is not None]
+    isotonic = _isotonic_report(labeled, min_sample=min_sample)
+    if not isotonic.get("available"):
+        return None
+    payload = {
+        "status": "calibration-mapping-ready",
+        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "sample_count": isotonic["sample_count"],
+        "in_sample_brier": isotonic["brier"],
+        "warning": isotonic["warning"],
+        "scope": {"symbol": symbol},
+        "mapping_points": isotonic["mapping_points"],
+    }
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
 def _load_rows(path: Path, *, symbol: str | None) -> list[dict[str, object]]:
     where = "WHERE t.symbol = ?" if symbol else ""
     params: tuple[object, ...] = (symbol,) if symbol else ()

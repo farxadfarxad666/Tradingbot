@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from xauusd_system.core.setup_identity import build_setup_identity, cluster_for
@@ -9,10 +12,82 @@ from xauusd_system.models import AgentDecision, Bias, CompositeSignal, RiskLevel
 
 
 SIGNAL_CONTRACT_VERSION = "signal-contract.v1"
+CALIBRATION_MAPPING_PATH = Path("artifacts/calibration_mapping.json")
+
+
+def _load_calibration_mapping(path: Path = CALIBRATION_MAPPING_PATH) -> list[tuple[float, float]] | None:
+    """Load isotonic mapping points from ``artifacts/calibration_mapping.json``.
+
+    Returns a list of (raw_probability, calibrated_probability) tuples sorted
+    by raw probability, or None if the artifact is absent / malformed / the
+    sample size flag below an explicit safety threshold. The aggregator
+    consumes this purely as an observability layer — calibrated_confidence
+    appears in math_breakdown alongside final_confidence, but the engine
+    still uses raw confidence for its threshold / action decision until a
+    walk-forward validation justifies switching the source of truth.
+    """
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("status") != "calibration-mapping-ready":
+        return None
+    raw_points = payload.get("mapping_points")
+    if not isinstance(raw_points, list):
+        return None
+    points: list[tuple[float, float]] = []
+    for entry in raw_points:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("raw_probability")
+        cal = entry.get("calibrated_probability")
+        if raw is None or cal is None:
+            continue
+        try:
+            points.append((float(raw), float(cal)))
+        except (TypeError, ValueError):
+            continue
+    if len(points) < 2:
+        return None
+    points.sort(key=lambda x: x[0])
+    return points
+
+
+def _apply_calibration(raw_pct: float, points: list[tuple[float, float]]) -> float:
+    """Linear interpolation between mapping points.
+
+    raw_pct is on the 0-100 confidence scale used by the rest of the
+    aggregator; the points are 0-1 probabilities, so we convert both ways.
+    """
+    raw_prob = max(0.0, min(1.0, raw_pct / 100.0))
+    # Clip below / above the mapping domain.
+    if raw_prob <= points[0][0]:
+        return round(points[0][1] * 100.0, 2)
+    if raw_prob >= points[-1][0]:
+        return round(points[-1][1] * 100.0, 2)
+    # Find the bracketing pair.
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x0 <= raw_prob <= x1:
+            if x1 == x0:
+                return round(y0 * 100.0, 2)
+            frac = (raw_prob - x0) / (x1 - x0)
+            calibrated_prob = y0 + frac * (y1 - y0)
+            return round(calibrated_prob * 100.0, 2)
+    return round(raw_pct, 2)
 
 
 class SignalAggregator:
-    def __init__(self, weights: AgentWeights) -> None:
+    def __init__(self, weights: AgentWeights, calibration_path: Path | str | None = None) -> None:
+        # Calibration is OBSERVABILITY-ONLY in this commit. The aggregator
+        # records both raw and calibrated confidence in math_breakdown but
+        # still uses raw confidence to decide action / threshold. Live use
+        # requires walk-forward validation that the calibration generalises.
+        path = Path(calibration_path) if calibration_path is not None else CALIBRATION_MAPPING_PATH
+        self._calibration_points = _load_calibration_mapping(path)
         self._weights = {
             "technical": weights.technical,
             "gold_regime": weights.gold_regime,
@@ -239,6 +314,18 @@ class SignalAggregator:
         math["confidence_pre_cap"] = round(confidence_pre_cap, 2)
         math["confidence_capped"] = confidence_pre_cap != confidence
         math["final_confidence"] = round(confidence, 2)
+        # Observability-only score calibration. The mapping is loaded once
+        # at SignalAggregator construction; if the artifact is absent we
+        # surface that explicitly so post-mortem analysis can distinguish
+        # "no mapping loaded" from "mapping says raw == calibrated".
+        if self._calibration_points is not None:
+            calibrated = _apply_calibration(confidence, self._calibration_points)
+            math["calibrated_confidence"] = calibrated
+            math["calibration_gap"] = round(calibrated - confidence, 2)
+            math["calibration_source"] = "isotonic_mapping_artifact"
+        else:
+            math["calibrated_confidence"] = None
+            math["calibration_source"] = "absent"
         score = confidence * forecast_direction
         math["final_score"] = round(score, 2)
         math["direction"] = "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL"
