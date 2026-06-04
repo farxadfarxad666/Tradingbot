@@ -144,8 +144,11 @@ def _forecast_panel(*, snapshot: Any, journal: Any, config: Any, account: Any) -
             signal=result.signal,
             journal=journal,
             horizons_minutes=(15, 60, 240, 1440),
-            lookback_days=30,
-            min_samples=30,
+            # 7-day window keeps the dashboard journal scan bounded; the
+            # /forecast endpoint can be called with longer lookbacks when
+            # the operator wants a slower / deeper view.
+            lookback_days=7,
+            min_samples=15,
         )
         fan = forecast_fan_chart(
             snapshot=snapshot,
