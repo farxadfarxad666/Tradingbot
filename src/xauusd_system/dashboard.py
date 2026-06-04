@@ -25,7 +25,11 @@ from xauusd_system.position_manager import PositionManager
 from xauusd_system.runtime_alerts import latest_runtime_alerts
 
 
-def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dict[str, Any]:
+def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dict[str, Any]:  # noqa: C901
+    return _build_dashboard_impl(symbol=symbol, include_heavy=include_heavy)
+
+
+def _build_dashboard_impl(symbol: str = "GOLD", *, include_heavy: bool = False) -> dict[str, Any]:
     config = load_runtime_app_config()
     snapshot = LiveDataSource().snapshot(symbol=symbol)
     with PositionManager(symbol) as manager:
@@ -112,7 +116,66 @@ def build_dashboard(symbol: str = "GOLD", *, include_heavy: bool = False) -> dic
             "runtime": _runtime_status(),
         },
         "backtest_summary": _backtest_summary(),
+        "forecast": _forecast_panel(snapshot=snapshot, journal=journal, config=config, account=account),
     }
+
+
+def _forecast_panel(*, snapshot: Any, journal: Any, config: Any, account: Any) -> dict[str, Any]:
+    """Per-horizon P(up) + 24h Monte Carlo fan chart for the dashboard.
+
+    The forecast module talks to the journal (per-agent hit rates) and runs
+    a small Monte Carlo (200 paths, deterministic seed) so the panel cost
+    stays bounded — a single dashboard call is well under a second on the
+    live database. Any exception falls back to a status payload that
+    downstream UI can render as "unavailable" without breaking the page.
+    """
+    try:
+        from xauusd_system.core.engine import TradingEngine
+        from xauusd_system.research.forecast import (
+            forecast_direction_probabilities,
+            forecast_fan_chart,
+        )
+
+        # Use a quick non-recording evaluate to get the current signal that
+        # the forecast probabilities should be weighted against.
+        engine_account = account or _default_account_for_forecast(config)
+        result = TradingEngine(config).evaluate_once(snapshot, engine_account)
+        direction = forecast_direction_probabilities(
+            signal=result.signal,
+            journal=journal,
+            horizons_minutes=(15, 60, 240, 1440),
+            lookback_days=30,
+            min_samples=30,
+        )
+        fan = forecast_fan_chart(
+            snapshot=snapshot,
+            hours=24,
+            n_paths=200,
+            seed=42,
+        )
+        return {
+            "status": "forecast-ready",
+            "direction": direction,
+            "fan_chart": fan,
+        }
+    except Exception as exc:  # pragma: no cover - defensive panel
+        return {
+            "status": "forecast-unavailable",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _default_account_for_forecast(config: Any) -> Any:
+    """Cheap synthetic AccountState so the forecast engine call never crashes
+    when MT5 is briefly unavailable. The forecast doesn't size positions,
+    only reads the signal direction/score."""
+    from xauusd_system.models import AccountState
+
+    return AccountState(
+        balance=getattr(config, "default_account_balance", 200.0),
+        equity=getattr(config, "default_account_balance", 200.0),
+        is_demo=False,
+    )
 
 
 def _entry_conditions(
