@@ -201,12 +201,33 @@ class RiskEngine:
         # MTF D1 trend filter. BUY only when D1 close > D1 EMA(period);
         # SELL only when D1 close < D1 EMA(period). Published WR uplift on
         # COMEX gold 2010-2023: 54% → 67% with D1 alignment (MQL5 ICT
-        # Golden Confluence 2025). Skips silently if `candles_d1` is
-        # missing or too short for the EMA period. Round-3 audit #4.
+        # Golden Confluence 2025). Round-3 audit #4.
+        #
+        # When the gate is enabled but D1 candles are missing / too short,
+        # `require_d1_candles_for_mtf_filter` controls behaviour: True
+        # (default, safer) rejects the trade with an explicit reason so a
+        # data-source outage cannot invisibly disable a configured filter.
+        # False reproduces the legacy silent-skip for operators who want
+        # best-effort filtering.
         if getattr(self.risk_config, "enable_mtf_d1_trend_filter", False):
             d1_candles = getattr(snapshot, "candles_d1", None) or []
             period = int(getattr(self.risk_config, "mtf_d1_ema_period", 200) or 200)
-            if len(d1_candles) >= period:
+            if len(d1_candles) < period:
+                require_d1 = bool(
+                    getattr(self.risk_config, "require_d1_candles_for_mtf_filter", True)
+                )
+                if require_d1:
+                    return RiskDecision(
+                        False,
+                        TradeAction.NO_TRADE,
+                        (
+                            f"MTF D1 filter required but only {len(d1_candles)} D1 candles "
+                            f"available (need >= {period}); data source likely degraded"
+                        ),
+                        controls=["mtf_d1_filter_insufficient_data"],
+                    )
+                # silent-skip path: fall through, no D1 check applied.
+            else:
                 d1_closes = [c.close for c in d1_candles]
                 d1_ema = ema(d1_closes, period)[-1]
                 d1_close = d1_candles[-1].close

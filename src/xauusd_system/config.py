@@ -177,6 +177,13 @@ class RiskConfig:
     # (LiveDataSource provides). Disabled by default to preserve back-compat.
     enable_mtf_d1_trend_filter: bool = False
     mtf_d1_ema_period: int = 200
+    # When MTF D1 filter is enabled but the snapshot has no/insufficient D1
+    # candles, the legacy behaviour silently skipped the gate. That made a
+    # data-source outage invisibly disable a configured safety filter. With
+    # this flag True (default), the engine instead rejects the trade and
+    # surfaces the data gap. Operators can set False to opt into the legacy
+    # silent-skip if they explicitly want best-effort filtering.
+    require_d1_candles_for_mtf_filter: bool = True
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -234,6 +241,7 @@ class RiskConfig:
             mt5_retry_deviation_step_points=self.mt5_retry_deviation_step_points,
             enable_mtf_d1_trend_filter=self.enable_mtf_d1_trend_filter,
             mtf_d1_ema_period=self.mtf_d1_ema_period,
+            require_d1_candles_for_mtf_filter=self.require_d1_candles_for_mtf_filter,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
