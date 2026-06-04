@@ -8,9 +8,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from xauusd_system.api.schemas import (
     AnalyzeRequest,
@@ -73,6 +74,58 @@ app = FastAPI(
     version="0.1.0",
     description="API layer for technical, fundamental, and political XAUUSD agents.",
 )
+
+
+# Endpoints that bypass auth even when API_TOKEN is set. These are read-only
+# probes used by the supervisor / health checks / scheduled tasks. /health is
+# the standard liveness probe; /supervisor/status drives the bootstrap restart
+# heartbeat check from supervisor_restart.py.
+_AUTH_BYPASS_PATHS = frozenset({"/health"})
+_LOCALHOST_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+class BearerAuthMiddleware(BaseHTTPMiddleware):
+    """Bearer-token gate for the trading API.
+
+    Behaviour:
+      - When ``API_TOKEN`` env is unset the middleware is a no-op. This
+        preserves the existing localhost-only dev/single-VM deployment
+        where the firewall is the only barrier — turning auth on
+        accidentally would lock the operator out of /ui.
+      - When ``API_TOKEN`` is set, every request not on the bypass list
+        must carry ``Authorization: Bearer <token>``. Requests originating
+        from 127.0.0.1 / ::1 / localhost are also let through so the
+        local dashboard keeps working without an explicit token. Anyone
+        binding the server to 0.0.0.0 or proxying it externally then
+        gets the auth wall they expect.
+    """
+
+    def __init__(self, app, token: str | None) -> None:
+        super().__init__(app)
+        self.token = (token or "").strip()
+
+    async def dispatch(self, request: Request, call_next):
+        if not self.token:
+            return await call_next(request)
+        if request.url.path in _AUTH_BYPASS_PATHS:
+            return await call_next(request)
+        client_host = request.client.host if request.client else ""
+        if client_host in _LOCALHOST_HOSTS:
+            return await call_next(request)
+        auth_header = request.headers.get("authorization", "")
+        prefix = "bearer "
+        if auth_header.lower().startswith(prefix):
+            supplied = auth_header[len(prefix):].strip()
+            if supplied == self.token:
+                return await call_next(request)
+        return JSONResponse(
+            {"detail": "unauthorized: bearer token required"},
+            status_code=401,
+        )
+
+
+_api_token = os.getenv("API_TOKEN", "").strip()
+app.add_middleware(BearerAuthMiddleware, token=_api_token)
 
 _config = load_runtime_app_config()
 _political_state: PoliticalState | None = None
