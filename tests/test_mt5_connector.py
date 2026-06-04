@@ -4,7 +4,7 @@ from datetime import timezone
 from types import SimpleNamespace
 
 from xauusd_system.models import TradeAction, TradeRequest
-from xauusd_system.mt5_connector import MT5Connector
+from xauusd_system.mt5_connector import BOT_COMMENT_MARKER, BOT_MAGIC, MT5Connector
 
 
 class _FakeMT5:
@@ -81,7 +81,7 @@ def test_mt5_connector_returns_execution_result_when_order_send_raises() -> None
             lot_size=0.01,
             stop_loss=2295.0,
             take_profit=2310.0,
-            comment="test",
+            comment="xauusd-test",
         )
     )
 
@@ -105,7 +105,7 @@ def test_mt5_connector_records_full_telemetry_for_accepted_order() -> None:
             lot_size=0.01,
             stop_loss=2295.0,
             take_profit=2310.0,
-            comment="test",
+            comment="xauusd-test",
         )
     )
 
@@ -134,7 +134,7 @@ def test_mt5_connector_records_full_telemetry_for_rejected_order() -> None:
             lot_size=0.01,
             stop_loss=2305.0,
             take_profit=2290.0,
-            comment="test",
+            comment="xauusd-test",
         )
     )
 
@@ -161,9 +161,122 @@ def test_mt5_connector_blocks_before_order_check_when_autotrading_disabled() -> 
             lot_size=0.01,
             stop_loss=2295.0,
             take_profit=2310.0,
-            comment="test",
+            comment="xauusd-test",
         )
     )
 
     assert result.accepted is False
     assert result.message == "preflight failed: AutoTrading disabled by client"
+
+
+class _MarkerSentinelMT5(_FakeMT5):
+    """Asserts mt5 entrypoints are not reached when comment marker check fails."""
+
+    def terminal_info(self):  # pragma: no cover - guard
+        raise AssertionError("terminal_info should not run when marker missing")
+
+    def symbol_info_tick(self, symbol: str):  # pragma: no cover - guard
+        raise AssertionError("symbol_info_tick should not run when marker missing")
+
+    def order_check(self, request: dict):  # pragma: no cover - guard
+        raise AssertionError("order_check should not run when marker missing")
+
+    def order_send(self, request: dict):  # pragma: no cover - guard
+        raise AssertionError("order_send should not run when marker missing")
+
+
+def test_mt5_connector_rejects_order_when_comment_marker_missing() -> None:
+    """Bot ownership preflight: an order with a comment that does not contain
+    BOT_COMMENT_MARKER must be rejected before any MT5 call, so that no
+    orphan position can ever appear with the wrong identity."""
+    connector = MT5Connector(("GOLD",))
+    connector.mt5 = _MarkerSentinelMT5()
+    connector.symbol = "GOLD"
+
+    result = connector.send_order(
+        TradeRequest(
+            symbol="GOLD",
+            action=TradeAction.BUY,
+            lot_size=0.01,
+            stop_loss=2295.0,
+            take_profit=2310.0,
+            comment="manual-no-marker",
+        )
+    )
+
+    assert result.accepted is False
+    assert BOT_COMMENT_MARKER in result.message
+    assert "missing" in result.message
+
+
+def test_mt5_connector_rejects_order_when_comment_is_blank() -> None:
+    connector = MT5Connector(("GOLD",))
+    connector.mt5 = _MarkerSentinelMT5()
+    connector.symbol = "GOLD"
+
+    result = connector.send_order(
+        TradeRequest(
+            symbol="GOLD",
+            action=TradeAction.SELL,
+            lot_size=0.01,
+            stop_loss=2305.0,
+            take_profit=2290.0,
+            comment="",
+        )
+    )
+
+    assert result.accepted is False
+    assert BOT_COMMENT_MARKER in result.message
+
+
+def test_mt5_connector_passes_marker_check_when_xauusd_present_anycase() -> None:
+    """Marker check is case-insensitive so 'XAUUSD-system' and 'xauusd-test'
+    both pass through to MT5."""
+    connector = MT5Connector(("GOLD",))
+    connector.mt5 = _AcceptedMT5()
+    connector.symbol = "GOLD"
+
+    result = connector.send_order(
+        TradeRequest(
+            symbol="GOLD",
+            action=TradeAction.BUY,
+            lot_size=0.01,
+            stop_loss=2295.0,
+            take_profit=2310.0,
+            comment="XAUUSD-System",
+        )
+    )
+
+    assert result.accepted is True
+
+
+def test_mt5_connector_uses_bot_magic_constant() -> None:
+    """Magic in the outgoing order must equal BOT_MAGIC so that bot-owned
+    positions are uniformly identifiable by mt5_account/position_manager."""
+
+    captured: dict[str, dict] = {}
+
+    class _CaptureMT5(_AcceptedMT5):
+        def order_send(self, request: dict):
+            captured["request"] = dict(request)
+            return super().order_send(request)
+
+    connector = MT5Connector(("GOLD",))
+    connector.mt5 = _CaptureMT5()
+    connector.symbol = "GOLD"
+
+    connector.send_order(
+        TradeRequest(
+            symbol="GOLD",
+            action=TradeAction.BUY,
+            lot_size=0.01,
+            stop_loss=2295.0,
+            take_profit=2310.0,
+            comment="xauusd-test",
+        )
+    )
+
+    assert captured["request"]["magic"] == BOT_MAGIC
+    assert captured["request"]["sl"] == 2295.0
+    assert captured["request"]["tp"] == 2310.0
+    assert captured["request"]["comment"] == "xauusd-test"
