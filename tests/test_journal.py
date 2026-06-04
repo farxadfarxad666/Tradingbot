@@ -33,7 +33,7 @@ def test_trade_journal_records_decision(tmp_path) -> None:
     assert identity["setup_id"].startswith("setup:v1:gold:")
     assert identity["evidence_id"].startswith("evd_")
     assert "agent_cluster_summary" in identity
-    assert explain[0]["provenance"]["schema_version"] == "decision-payload.v2"
+    assert explain[0]["provenance"]["schema_version"] == "decision-payload.v3"
     assert explain[0]["provenance"]["source"] == "test"
 
 
@@ -826,3 +826,66 @@ def test_trade_journal_finds_pending_outcomes(tmp_path) -> None:
     )
 
     assert len(pending) == 1
+
+
+def test_trade_journal_records_full_provenance(tmp_path) -> None:
+    """Every decision must be fully reconstructible: which code version, on
+    which host/pid, with which runtime risk config, in which horizon.
+    Without this, post-mortem on a losing trade has to guess which gates
+    were active."""
+    import json
+    import os
+
+    from xauusd_system.journal import DECISION_PAYLOAD_SCHEMA_VERSION, STRATEGY_VERSION
+
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    config = AppConfig()
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(config).evaluate_once(snapshot, account)
+
+    journal.record_decision(snapshot, result, "test", app_config=config)
+
+    with journal._connect() as conn:
+        cursor = conn.execute("SELECT payload_json FROM decisions ORDER BY id DESC LIMIT 1")
+        row = cursor.fetchone()
+    payload = json.loads(row[0])
+    prov = payload["provenance"]
+
+    assert prov["schema_version"] == DECISION_PAYLOAD_SCHEMA_VERSION
+    assert prov["strategy_version"] == STRATEGY_VERSION
+    assert prov["source"] == "test"
+    assert prov["symbol"] == snapshot.symbol
+    assert prov["source_pid"] == os.getpid()
+    assert isinstance(prov["source_hostname"], str) and prov["source_hostname"]
+    assert isinstance(prov["python_version"], str) and "." in prov["python_version"]
+    assert isinstance(prov["git_sha"], str) and prov["git_sha"]
+    assert isinstance(prov["config_snapshot"], dict)
+    # config_snapshot is the full RiskConfig — key fields must round-trip.
+    assert "min_signal_score" in prov["config_snapshot"]
+    assert "max_open_positions" in prov["config_snapshot"]
+    assert prov["risk_mode"] in {"safe", "normal", "berserk", "custom"}
+
+
+def test_trade_journal_provenance_without_app_config(tmp_path) -> None:
+    """When no app_config is supplied, provenance still captures
+    process / code metadata — config_snapshot and risk_mode are omitted."""
+    import json
+
+    journal = TradeJournal(tmp_path / "journal.sqlite3")
+    snapshot = MockMarketData().snapshot()
+    account = AccountState(balance=10_000.0, equity=10_000.0)
+    result = TradingEngine(AppConfig()).evaluate_once(snapshot, account)
+
+    journal.record_decision(snapshot, result, "test")  # no app_config
+
+    with journal._connect() as conn:
+        cursor = conn.execute("SELECT payload_json FROM decisions ORDER BY id DESC LIMIT 1")
+        row = cursor.fetchone()
+    payload = json.loads(row[0])
+    prov = payload["provenance"]
+
+    assert prov["source_pid"] > 0
+    assert prov["source_hostname"]
+    assert "config_snapshot" not in prov
+    assert "risk_mode" not in prov

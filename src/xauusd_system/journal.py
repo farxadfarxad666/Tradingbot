@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sqlite3
+import subprocess
+import sys
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -13,7 +16,94 @@ from xauusd_system.core.engine import EngineResult
 from xauusd_system.models import MarketSnapshot
 
 
-DECISION_PAYLOAD_SCHEMA_VERSION = "decision-payload.v2"
+DECISION_PAYLOAD_SCHEMA_VERSION = "decision-payload.v3"
+STRATEGY_VERSION = "xauusd-strategy.v1"
+
+
+def _read_git_sha() -> str:
+    """Return current git HEAD short SHA, or 'unknown' on any failure.
+
+    Cached in module-level _GIT_SHA after first call — the SHA cannot
+    change during a process's lifetime, so re-running git per decision
+    would just burn fork() syscalls. Failures (no .git, no git binary,
+    detached HEAD weirdness) are silently swallowed and produce 'unknown'.
+    """
+    global _GIT_SHA
+    if _GIT_SHA is not None:
+        return _GIT_SHA
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            cwd=Path(__file__).resolve().parent.parent.parent,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            _GIT_SHA = result.stdout.strip()
+            return _GIT_SHA
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _GIT_SHA = "unknown"
+    return _GIT_SHA
+
+
+_GIT_SHA: str | None = None
+_HOSTNAME: str | None = None
+
+
+def _hostname() -> str:
+    """Return process hostname, cached. Failures (rare) return 'unknown'."""
+    global _HOSTNAME
+    if _HOSTNAME is not None:
+        return _HOSTNAME
+    try:
+        _HOSTNAME = socket.gethostname() or "unknown"
+    except OSError:
+        _HOSTNAME = "unknown"
+    return _HOSTNAME
+
+
+def _collect_provenance(
+    *,
+    source: str,
+    snapshot: MarketSnapshot,
+    result: EngineResult,
+    app_config: Any = None,
+) -> dict[str, Any]:
+    """Build the provenance block embedded in every journaled decision.
+
+    Goal: any historical decision must be fully reconstructible from the
+    journal alone — what code was running, on which host, with which
+    runtime risk config, in which horizon. Without this, post-mortem on
+    a losing trade has to guess which gates were active.
+    """
+    provenance: dict[str, Any] = {
+        "schema_version": DECISION_PAYLOAD_SCHEMA_VERSION,
+        "strategy_version": STRATEGY_VERSION,
+        "source": source,
+        "symbol": snapshot.symbol,
+        "signal_contract_version": result.signal.forecast.get("contract_version"),
+        "horizon": result.horizon.horizon.value,
+        "git_sha": _read_git_sha(),
+        "source_pid": os.getpid(),
+        "source_hostname": _hostname(),
+        "python_version": sys.version.split()[0],
+    }
+    if app_config is not None and getattr(app_config, "risk", None) is not None:
+        try:
+            provenance["config_snapshot"] = asdict(app_config.risk)
+        except TypeError:
+            # app_config.risk is not a dataclass (mock, partial); skip silently.
+            provenance["config_snapshot"] = None
+        try:
+            from xauusd_system.config import infer_risk_mode
+
+            provenance["risk_mode"] = infer_risk_mode(app_config.risk)
+        except Exception:
+            provenance["risk_mode"] = None
+    return provenance
 
 
 def _compute_shadow_match(signal: Any) -> dict[str, Any]:
@@ -97,7 +187,13 @@ class TradeJournal:
         connection.execute("PRAGMA synchronous = NORMAL")
         return _JournalConnection(connection, self.backend)
 
-    def record_decision(self, snapshot: MarketSnapshot, result: EngineResult, source: str) -> int:
+    def record_decision(
+        self,
+        snapshot: MarketSnapshot,
+        result: EngineResult,
+        source: str,
+        app_config: Any = None,
+    ) -> int:
         with self._connect() as connection:
             returning = "RETURNING id" if self.backend == "postgres" else ""
             cursor = connection.execute(
@@ -168,13 +264,12 @@ class TradeJournal:
                             "knowledge": asdict(result.knowledge),
                             "horizon": asdict(result.horizon),
                             "shadow_match": _compute_shadow_match(result.signal),
-                            "provenance": {
-                                "schema_version": DECISION_PAYLOAD_SCHEMA_VERSION,
-                                "source": source,
-                                "symbol": snapshot.symbol,
-                                "signal_contract_version": result.signal.forecast.get("contract_version"),
-                                "horizon": result.horizon.horizon.value,
-                            },
+                            "provenance": _collect_provenance(
+                                source=source,
+                                snapshot=snapshot,
+                                result=result,
+                                app_config=app_config,
+                            ),
                         },
                         default=str,
                     ),

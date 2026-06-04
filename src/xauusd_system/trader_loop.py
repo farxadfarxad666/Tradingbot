@@ -152,7 +152,12 @@ class AutonomousTraderLoop:
                 or self._send_demo_order(result.trade_request)
             )
             result = _replace_execution(result, execution)
-        decision_id = self.journal.record_decision(snapshot, result, source="autonomous-trader-loop")
+        decision_id = self.journal.record_decision(
+            snapshot,
+            result,
+            source="autonomous-trader-loop",
+            app_config=self.app_config,
+        )
         print(
             f"decision_id={decision_id} symbol={snapshot.symbol} horizon={self.loop_config.horizon.value} "
             f"action={result.signal.action.value} score={result.signal.score} risk_allowed={result.risk.allowed} "
