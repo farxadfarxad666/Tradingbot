@@ -122,6 +122,14 @@ class AutonomousTraderLoop:
         self._ai_provider_window: list[tuple[datetime, bool]] = []
         self._last_ai_degraded_alert_at: datetime | None = None
         self._ai_degraded_active: bool = False
+        # First-time-seen mock fallback: even a single AI agent silently
+        # downgrading to MockLLMProvider (provider="mock") deserves an
+        # immediate alert — the rolling 30% threshold doesn't fire on a
+        # clean startup-time fallback that stays at a steady mock state.
+        self._mock_provider_alerted: bool = False
+        self._account_read_failure_active: bool = False
+        self._account_read_failure_count: int = 0
+        self._account_read_failure_alert_at: datetime | None = None
         # Per-job stale tracking. Key = job name, value = (last_alert_at,
         # was_stale). Used by _check_per_job_staleness to fire one alert
         # per transition + hourly re-alert while a job stays stale.
@@ -340,14 +348,66 @@ class AutonomousTraderLoop:
     def _account_state(self) -> AccountState:
         try:
             with MT5AccountReader(self.loop_config.symbol, contract_size=self.app_config.symbol.contract_size) as reader:
-                return reader.account_state()
+                state = reader.account_state()
         except Exception as exc:
             print(f"account_state error={type(exc).__name__}: {exc}", flush=True)
+            # A failed MT5 read silently masked AutoTrading-off and bot-orphan
+            # detection because the fallback AccountState returned safe defaults
+            # (terminal_trade_allowed=True, bot_positions_unprotected=0). Alert
+            # once on transition so the operator notices the MT5 connection
+            # is gone before they discover it through a missed-trade post-mortem.
+            self._handle_account_read_failure(exc)
             return AccountState(
                 balance=self.app_config.default_account_balance,
                 equity=self.app_config.default_account_balance,
                 is_demo=False,
             )
+        # Reset the failure-alert latch on first success after a failure.
+        if self._account_read_failure_active:
+            append_runtime_alert(
+                "mt5_account_read_recovered",
+                "MT5 account_state read succeeded again after prior failures.",
+                severity="info",
+                horizon=self.loop_config.horizon.value,
+                symbol=self.loop_config.symbol,
+            )
+            self._account_read_failure_active = False
+            self._account_read_failure_count = 0
+        return state
+
+    def _handle_account_read_failure(self, exc: Exception) -> None:
+        self._account_read_failure_count = (
+            getattr(self, "_account_read_failure_count", 0) + 1
+        )
+        active = getattr(self, "_account_read_failure_active", False)
+        last_alert_at = getattr(self, "_account_read_failure_alert_at", None)
+        now = datetime.now(timezone.utc)
+        stale_since_last_alert = (
+            last_alert_at is None
+            or (now - last_alert_at).total_seconds() >= 3600
+        )
+        if not active or stale_since_last_alert:
+            append_runtime_alert(
+                "mt5_account_read_failed",
+                (
+                    f"MT5 account_state read failed ({type(exc).__name__}: {exc}). "
+                    "The fallback AccountState hides AutoTrading and bot-orphan "
+                    "signals — verify MT5 is connected and the terminal is "
+                    "responsive."
+                ),
+                severity="warning",
+                horizon=self.loop_config.horizon.value,
+                symbol=self.loop_config.symbol,
+                error_type=type(exc).__name__,
+                consecutive_failures=self._account_read_failure_count,
+            )
+            print(
+                f"trader_loop=mt5_account_read_failed horizon={self.loop_config.horizon.value} "
+                f"error={type(exc).__name__} consecutive={self._account_read_failure_count}",
+                flush=True,
+            )
+            self._account_read_failure_alert_at = now
+        self._account_read_failure_active = True
 
     def _monitor_terminal_trade_allowed(self, account: AccountState) -> None:
         """Alert when the operator toggles the MT5 AutoTrading button off.
@@ -442,6 +502,7 @@ class AutonomousTraderLoop:
         self._ai_provider_window = [
             (ts, was_failure) for ts, was_failure in self._ai_provider_window if ts >= cutoff
         ]
+        mock_seen_this_tick: list[str] = []
         for decision in agents:
             agent_name = getattr(decision, "agent", "") or ""
             if not agent_name.startswith("ai_"):
@@ -451,6 +512,32 @@ class AutonomousTraderLoop:
             if provider == "disabled":
                 continue
             self._ai_provider_window.append((now, provider != "openai"))
+            if provider == "mock":
+                mock_seen_this_tick.append(agent_name)
+        # Mock fallback is silent unless we alert on the first observation.
+        # A clean startup where OPENAI_API_KEY is invalid downgrades every
+        # AI agent to mock from tick 1 — the rolling 30% rate triggers
+        # eventually, but the operator deserves to know within seconds.
+        if mock_seen_this_tick and not self._mock_provider_alerted:
+            append_runtime_alert(
+                "ai_provider_mock_fallback",
+                (
+                    "AI agents have silently fallen back to MockLLMProvider — "
+                    "verify OPENAI_API_KEY is set, the model name "
+                    f"({metadata.get('model') or 'unknown'}) is valid for the "
+                    "responses API, and the openai SDK is importable. Affected "
+                    f"agents: {', '.join(sorted(set(mock_seen_this_tick)))}."
+                ),
+                severity="warning",
+                horizon=self.loop_config.horizon.value,
+                agents=sorted(set(mock_seen_this_tick)),
+            )
+            print(
+                f"trader_loop=ai_provider_mock_fallback horizon={self.loop_config.horizon.value} "
+                f"agents={sorted(set(mock_seen_this_tick))}",
+                flush=True,
+            )
+            self._mock_provider_alerted = True
         total = len(self._ai_provider_window)
         if total < min_samples:
             return

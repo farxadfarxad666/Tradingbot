@@ -686,6 +686,165 @@ def test_trader_loop_ai_alert_not_spammed_in_same_window(monkeypatch) -> None:
     assert len(alerts) == 1
 
 
+def test_trader_loop_alerts_immediately_on_mock_provider_fallback(monkeypatch) -> None:
+    """Even a single AI agent downgrading to MockLLMProvider must fire an
+    alert on the first observation — the rolling 30% threshold misses
+    a steady startup-time fallback because the rate never spikes."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(enable_ai=True, ai_failure_rate_min_samples=100),
+    )
+
+    loop._monitor_ai_provider_health(_result_with_ai(["openai", "openai", "mock"]))
+
+    kinds = [args[0] for args, _ in alerts]
+    assert "ai_provider_mock_fallback" in kinds
+    payload = next(a for a in alerts if a[0][0] == "ai_provider_mock_fallback")
+    assert "ai_technical" in payload[1]["agents"]
+
+
+def test_trader_loop_mock_provider_alert_fires_once_per_process(monkeypatch) -> None:
+    """Subsequent ticks with the same mock state must not re-alert."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(enable_ai=True, ai_failure_rate_min_samples=100),
+    )
+
+    for _ in range(5):
+        loop._monitor_ai_provider_health(_result_with_ai(["mock", "mock", "mock"]))
+
+    mock_alerts = [a for a in alerts if a[0][0] == "ai_provider_mock_fallback"]
+    assert len(mock_alerts) == 1
+
+
+def test_trader_loop_account_read_failure_alert_on_first_exception(monkeypatch) -> None:
+    """_account_state's exception handler returned a safe default AccountState
+    silently, which masked AutoTrading-off and bot-orphan detection. Emit a
+    runtime alert on the first failure transition so the operator knows the
+    MT5 connection is gone before discovering it via a missed-trade post-mortem."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+
+    class _BrokenReader:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("MT5 not connected")
+
+        def __enter__(self):  # pragma: no cover - never reached
+            return self
+
+        def __exit__(self, *args):  # pragma: no cover - never reached
+            return None
+
+    monkeypatch.setattr("xauusd_system.trader_loop.MT5AccountReader", _BrokenReader)
+    loop = AutonomousTraderLoop()
+
+    state = loop._account_state()
+
+    # The fallback state still arrives (so callers can keep running) but the
+    # alert must fire so the silent-mask is no longer silent.
+    assert state.balance > 0
+    failure_alerts = [a for a in alerts if a[0][0] == "mt5_account_read_failed"]
+    assert len(failure_alerts) == 1
+    assert failure_alerts[0][1]["error_type"] == "RuntimeError"
+    assert failure_alerts[0][1]["consecutive_failures"] == 1
+
+
+def test_trader_loop_account_read_failure_not_spammed(monkeypatch) -> None:
+    """Subsequent failures within the 1h cooldown must not re-alert, but the
+    consecutive failure counter still advances so a post-mortem can size the
+    outage."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+
+    class _BrokenReader:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("still down")
+
+        def __enter__(self):  # pragma: no cover
+            return self
+
+        def __exit__(self, *args):  # pragma: no cover
+            return None
+
+    monkeypatch.setattr("xauusd_system.trader_loop.MT5AccountReader", _BrokenReader)
+    loop = AutonomousTraderLoop()
+
+    for _ in range(4):
+        loop._account_state()
+
+    failure_alerts = [a for a in alerts if a[0][0] == "mt5_account_read_failed"]
+    assert len(failure_alerts) == 1
+    assert loop._account_read_failure_count == 4
+
+
+def test_trader_loop_account_read_recovery_alert(monkeypatch) -> None:
+    """When a successful read follows a failure, emit a one-shot recovery
+    alert so the operator knows the connection is back."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+
+    state_counter = {"call": 0}
+
+    class _FlakyReader:
+        def __init__(self, *args, **kwargs):
+            state_counter["call"] += 1
+            if state_counter["call"] == 1:
+                raise RuntimeError("transient")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def account_state(self):
+            return AccountState(balance=5000.0, equity=5000.0)
+
+    monkeypatch.setattr("xauusd_system.trader_loop.MT5AccountReader", _FlakyReader)
+    loop = AutonomousTraderLoop()
+
+    loop._account_state()  # fails -> alert
+    loop._account_state()  # succeeds -> recovery alert
+
+    kinds = [args[0] for args, _ in alerts]
+    assert "mt5_account_read_failed" in kinds
+    assert "mt5_account_read_recovered" in kinds
+
+
+def test_trader_loop_no_mock_alert_when_all_openai(monkeypatch) -> None:
+    """Steady-state openai across all agents must not fire mock-fallback alert."""
+    alerts: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        "xauusd_system.trader_loop.append_runtime_alert",
+        lambda *args, **kwargs: alerts.append((args, kwargs)),
+    )
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(enable_ai=True),
+    )
+
+    loop._monitor_ai_provider_health(_result_with_ai(["openai", "openai", "openai"]))
+
+    mock_alerts = [a for a in alerts if a[0][0] == "ai_provider_mock_fallback"]
+    assert mock_alerts == []
+
+
 def test_trader_loop_ai_recovery_alert(monkeypatch) -> None:
     """When failure rate drops below threshold/2 after a degraded period,
     fire a recovery alert so the operator sees the system is healthy again."""
