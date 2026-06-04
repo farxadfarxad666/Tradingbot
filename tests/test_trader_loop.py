@@ -350,3 +350,81 @@ def test_promotion_audit_records_missing_artifact(tmp_path, monkeypatch) -> None
     assert audit["status"] == "missing"
     assert audit["artifact"]["exists"] is False
     assert "promotion_gate.json missing" in audit["rationale"]
+
+
+def test_trader_loop_writes_heartbeat_on_success_path(tmp_path) -> None:
+    """trader_loop._write_heartbeat must produce a valid status file the
+    supervisor watchdog can read to detect a hung-but-pid-alive trader.
+    """
+    status_path = tmp_path / "trader_long_status.json"
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(status_path=str(status_path)),
+    )
+
+    loop._write_heartbeat(
+        last_decision_id=42,
+        last_action="SELL",
+        last_signal_score=-81.5,
+        last_risk_allowed=False,
+        last_execution_accepted=False,
+    )
+
+    assert status_path.exists()
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    assert payload["pid"] > 0
+    assert payload["symbol"] == "GOLD"
+    assert payload["horizon"] == "LONG"
+    assert payload["last_decision_id"] == 42
+    assert payload["last_action"] == "SELL"
+    assert payload["last_signal_score"] == -81.5
+    assert payload["last_risk_allowed"] is False
+    assert payload["last_execution_accepted"] is False
+    assert payload["last_error"] is None
+    assert payload["run_count"] == 1
+    # updated_at is a valid ISO-8601 timestamp.
+    assert "T" in payload["updated_at"]
+    assert payload["updated_at"].endswith("+00:00")
+
+
+def test_trader_loop_writes_heartbeat_with_last_error(tmp_path) -> None:
+    """Failure-path heartbeat must record the error so supervisor can detect
+    a crash-looping trader without it being silently restarted forever."""
+    status_path = tmp_path / "trader_short_status.json"
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(status_path=str(status_path)),
+    )
+
+    loop._write_heartbeat(last_error="RuntimeError: MT5 hung")
+
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    assert payload["last_error"] == "RuntimeError: MT5 hung"
+    assert payload["last_decision_id"] is None
+
+
+def test_trader_loop_skips_heartbeat_when_status_path_empty(tmp_path) -> None:
+    """An empty status_path disables heartbeat writes so unit/integration
+    tests can instantiate the loop without producing runtime files."""
+    loop = AutonomousTraderLoop(loop_config=TraderLoopConfig(status_path=""))
+
+    loop._write_heartbeat(last_decision_id=1, last_action="BUY")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_trader_loop_heartbeat_is_atomic(tmp_path) -> None:
+    """Heartbeat write must use temp + rename so supervisor never observes a
+    half-written file. Verify no .tmp file is left behind after a write."""
+    status_path = tmp_path / "trader_long_status.json"
+    loop = AutonomousTraderLoop(
+        loop_config=TraderLoopConfig(status_path=str(status_path)),
+    )
+
+    loop._write_heartbeat(last_decision_id=10)
+    loop._write_heartbeat(last_decision_id=11)
+    loop._write_heartbeat(last_decision_id=12)
+
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name != status_path.name]
+    assert leftovers == []
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    assert payload["last_decision_id"] == 12
+    assert payload["run_count"] == 3
