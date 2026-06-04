@@ -122,6 +122,10 @@ class AutonomousTraderLoop:
         self._ai_provider_window: list[tuple[datetime, bool]] = []
         self._last_ai_degraded_alert_at: datetime | None = None
         self._ai_degraded_active: bool = False
+        # Per-job stale tracking. Key = job name, value = (last_alert_at,
+        # was_stale). Used by _check_per_job_staleness to fire one alert
+        # per transition + hourly re-alert while a job stays stale.
+        self._monitor_job_state: dict[str, tuple[datetime | None, bool]] = {}
 
     def run_once(self) -> ExecutionResult:
         try:
@@ -786,7 +790,102 @@ class AutonomousTraderLoop:
                     )
                 # degraded-only failures — log as warning via journal but do NOT block live.
                 # (warning surfaces via dashboard/alerts; live continues with cached advisory data.)
+            # Per-job age check: ok=True alone is not enough — a job that
+            # last ran an hour ago for a 5-minute schedule (data_monitor
+            # silently lost its scheduler) leaves ok=True forever. Compare
+            # last_run against the job's configured interval × tolerance and
+            # surface stale jobs as advisory alerts (no block; operator
+            # still trades on the cached value but at least sees the gap).
+            schedule = payload.get("schedule") or {}
+            stale_critical = self._check_per_job_staleness(jobs, schedule)
+            if stale_critical:
+                return self._blocked_live_order(
+                    "monitor_job_stale",
+                    f"live safety guard: critical monitor jobs stale: {', '.join(stale_critical)}",
+                    stale_jobs=stale_critical,
+                )
         return None
+
+    def _check_per_job_staleness(
+        self,
+        jobs: dict[str, Any],
+        schedule: dict[str, Any],
+    ) -> list[str]:
+        """Check each monitor job against its configured interval and emit
+        alerts on transitions. Returns the list of critical jobs that are
+        currently stale so the caller can block live execution.
+
+        Tolerance is 3× the configured interval — a job is "stale" only
+        after it has missed three scheduled runs. That avoids flapping when
+        the scheduler thread is briefly delayed under load.
+        """
+        now = datetime.now(timezone.utc)
+        stale_critical: list[str] = []
+        for name, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+            interval_key = f"{name}_seconds"
+            interval = schedule.get(interval_key)
+            try:
+                interval = int(interval) if interval is not None else None
+            except (TypeError, ValueError):
+                interval = None
+            if not interval or interval <= 0:
+                continue
+            last_run = _parse_utc(job.get("last_run"))
+            if last_run is None:
+                continue
+            age_seconds = (now - last_run).total_seconds()
+            tolerance = max(interval * 3, interval + 60)
+            is_stale = age_seconds > tolerance
+            previous_alert_at, previous_stale = self._monitor_job_state.get(
+                name, (None, False)
+            )
+            is_critical = name in self.loop_config.critical_monitor_jobs
+            if is_stale:
+                if is_critical:
+                    stale_critical.append(name)
+                transitioned = not previous_stale
+                stale_since_last_alert = (
+                    previous_alert_at is None
+                    or (now - previous_alert_at).total_seconds() >= 3600
+                )
+                if transitioned or stale_since_last_alert:
+                    severity = "warning" if is_critical else "info"
+                    kind = (
+                        "monitor_job_stale_critical"
+                        if is_critical
+                        else "monitor_job_stale_advisory"
+                    )
+                    append_runtime_alert(
+                        kind,
+                        (
+                            f"data_monitor job '{name}' last ran "
+                            f"{int(age_seconds)}s ago — exceeds "
+                            f"{tolerance}s tolerance (interval {interval}s × 3)."
+                        ),
+                        severity=severity,
+                        horizon=self.loop_config.horizon.value,
+                        job=name,
+                        age_seconds=int(age_seconds),
+                        interval_seconds=interval,
+                        critical=is_critical,
+                    )
+                    self._monitor_job_state[name] = (now, True)
+                else:
+                    self._monitor_job_state[name] = (previous_alert_at, True)
+            else:
+                if previous_stale:
+                    append_runtime_alert(
+                        "monitor_job_recovered",
+                        f"data_monitor job '{name}' is fresh again "
+                        f"(age={int(age_seconds)}s).",
+                        severity="info",
+                        horizon=self.loop_config.horizon.value,
+                        job=name,
+                    )
+                self._monitor_job_state[name] = (None, False)
+        return sorted(stale_critical)
 
     def _live_quality_guard(self) -> ExecutionResult | None:
         journal_instance_id = getattr(self.journal, "instance_id", None)
