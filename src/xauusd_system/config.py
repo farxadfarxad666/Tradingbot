@@ -208,6 +208,16 @@ class RiskConfig:
     # Default False — calibration stays observability-only until a walk-forward
     # confirms the mapping generalises out-of-sample.
     use_calibrated_confidence: bool = False
+    # Consensus aggregation mode (post-audit, operator request). Instead of the
+    # technical-led forecast, every non-neutral agent votes in its OWN
+    # direction weighted by its confidence; a trade fires only when the
+    # majority side clears both gates: at least `consensus_min_agents` agents
+    # agree AND the net agreement fraction >= `consensus_min_fraction`. No
+    # hit-rate gating, no inversion — all agents play forward, selectivity (not
+    # agent removal) is what makes it effective. Default off.
+    consensus_mode_enabled: bool = False
+    consensus_min_agents: int = 5
+    consensus_min_fraction: float = 0.6
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -270,6 +280,9 @@ class RiskConfig:
             dynamic_agent_weighting_enabled=self.dynamic_agent_weighting_enabled,
             dynamic_weight_min_samples=self.dynamic_weight_min_samples,
             use_calibrated_confidence=self.use_calibrated_confidence,
+            consensus_mode_enabled=self.consensus_mode_enabled,
+            consensus_min_agents=self.consensus_min_agents,
+            consensus_min_fraction=self.consensus_min_fraction,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,

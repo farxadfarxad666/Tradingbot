@@ -102,6 +102,9 @@ class TradingEngine:
             dynamic_weighting=getattr(config.risk, "dynamic_agent_weighting_enabled", True),
             dynamic_weight_min_samples=getattr(config.risk, "dynamic_weight_min_samples", 500),
             use_calibrated_confidence=getattr(config.risk, "use_calibrated_confidence", False),
+            consensus_mode=getattr(config.risk, "consensus_mode_enabled", False),
+            consensus_min_agents=getattr(config.risk, "consensus_min_agents", 5),
+            consensus_min_fraction=getattr(config.risk, "consensus_min_fraction", 0.6),
         )
         self.risk_engine = RiskEngine(config.symbol, config.risk)
         self.execution_engine = ExecutionEngine(config.risk)

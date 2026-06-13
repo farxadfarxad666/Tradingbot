@@ -105,6 +105,9 @@ class LiveSignalEvaluator:
         horizon: TradingHorizon,
         weights: AgentWeights | None = None,
         dynamic_weighting: bool = False,
+        consensus_mode: bool = False,
+        consensus_min_agents: int = 5,
+        consensus_min_fraction: float = 0.6,
     ) -> None:
         self.symbol = symbol
         self.horizon = horizon
@@ -121,7 +124,11 @@ class LiveSignalEvaluator:
             MeanReversionAgent(),
         ]
         self._aggregator = SignalAggregator(
-            weights or AgentWeights(), dynamic_weighting=dynamic_weighting
+            weights or AgentWeights(),
+            dynamic_weighting=dynamic_weighting,
+            consensus_mode=consensus_mode,
+            consensus_min_agents=consensus_min_agents,
+            consensus_min_fraction=consensus_min_fraction,
         )
         # Pre-resample H1 once; index its bucket-start times for O(log n) lookup.
         self._h1 = resample_h1(m15_candles)
