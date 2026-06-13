@@ -4,7 +4,7 @@ import csv
 import json
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -479,6 +479,139 @@ def run_walk_forward_combined(
         )
         reports[name] = report
     return reports
+
+
+def _shift_month(date_str: str, months: int) -> str:
+    """Add ``months`` to a YYYY-MM-DD date string (day clamped to 28)."""
+    year, month, day = (int(part) for part in date_str.split("-")[:3])
+    total = year * 12 + (month - 1) + months
+    new_year, new_month = divmod(total, 12)
+    return f"{new_year:04d}-{new_month + 1:02d}-{min(day, 28):02d}"
+
+
+def _window_profit_factor(trades: list[BacktestTrade]) -> float:
+    gross_win = sum(t.pnl for t in trades if t.pnl > 0)
+    gross_loss = -sum(t.pnl for t in trades if t.pnl < 0)
+    if gross_loss <= 0:
+        return float("inf") if gross_win > 0 else 0.0
+    return gross_win / gross_loss
+
+
+def run_rolling_walk_forward(
+    *,
+    price_path: str | Path,
+    fundamentals_path: str | Path | None = None,
+    political_path: str | Path | None = None,
+    calendar_path: str | Path | None = None,
+    horizon: TradingHorizon = TradingHorizon.SHORT,
+    anchor_test_start: str = "2023-04-01",
+    n_windows: int = 6,
+    test_months: int = 6,
+    step_months: int = 6,
+    signal_source: str = "live_aggregator",
+    dynamic_weighting: bool = False,
+    use_realistic_costs: bool = True,
+    min_pass_profit_factor: float = 1.1,
+) -> dict[str, object]:
+    """Honest rolling walk-forward.
+
+    Replaces the fixed 3-way split with N rolling out-of-sample test windows.
+    KEY POINT: the live aggregator is a *parameter-free* ensemble — its agents
+    are fixed and nothing is fit on a train slice. So there is no grid search
+    and no train/validation tail to leak: every test window is pure
+    out-of-sample by construction, and there is no parameter-stability /
+    overfit surface to worry about (unlike the legacy _strict_signal grid in
+    rolling_walkforward_spec.md). We simply run the real live signal across
+    consecutive 6-month windows and report per-window stability + the spec's
+    green-light verdict.
+    """
+    windows: list[dict[str, object]] = []
+    for i in range(n_windows):
+        test_start = _shift_month(anchor_test_start, i * step_months)
+        test_end = _shift_month(test_start, test_months)
+        cfg = replace(
+            BacktestConfig.for_horizon(horizon),
+            signal_source=signal_source,
+            dynamic_weighting=dynamic_weighting,
+            use_realistic_costs=use_realistic_costs,
+        )
+        report, trades = run_backtest(
+            price_path=price_path,
+            fundamentals_path=fundamentals_path,
+            political_path=political_path,
+            calendar_path=calendar_path,
+            config=cfg,
+            from_date=test_start,
+            to_date=test_end,
+        )
+        pf = _window_profit_factor(trades)
+        if report.net_pnl > 0 and pf >= min_pass_profit_factor:
+            verdict = "pass"
+        elif report.net_pnl > 0:
+            verdict = "marginal"
+        else:
+            verdict = "fail"
+        windows.append(
+            {
+                "window_id": i + 1,
+                "test": [test_start, test_end],
+                "test_metrics": {
+                    "trades": report.trade_count,
+                    "return_pct": round(report.return_pct, 3),
+                    "net_pnl": round(report.net_pnl, 2),
+                    "expectancy_r": round(report.expectancy_r, 4),
+                    "max_dd_pct": round(report.max_drawdown_pct, 3),
+                    "profit_factor": round(pf, 3) if pf != float("inf") else "inf",
+                    "winrate_pct": round(report.winrate_pct, 2),
+                },
+                "verdict": verdict,
+            }
+        )
+
+    positive = sum(1 for w in windows if float(w["test_metrics"]["net_pnl"]) > 0)  # type: ignore[index]
+    total = len(windows)
+    if positive >= total and total > 0:
+        green_light = "all_positive_ftmo_simulation"
+    elif positive >= 5:
+        green_light = "controlled_live_micro_pilot"
+    elif positive >= 3:
+        green_light = "green_light_paper_trading"
+    else:
+        green_light = "close_experiment_seek_new_approach"
+    expectancies = sorted(float(w["test_metrics"]["expectancy_r"]) for w in windows)  # type: ignore[index]
+    median_exp = expectancies[len(expectancies) // 2] if expectancies else 0.0
+    worst_dd = max((float(w["test_metrics"]["max_dd_pct"]) for w in windows), default=0.0)  # type: ignore[index]
+    return {
+        "status": "rolling-walk-forward-ready",
+        "contract_version": "rolling-walk-forward.v1",
+        "horizon": horizon.value,
+        "signal_source": signal_source,
+        "parameter_free": signal_source == "live_aggregator",
+        "windows": windows,
+        "aggregate": {
+            "positive_windows": positive,
+            "total_windows": total,
+            "mean_expectancy_r": round(sum(expectancies) / total, 4) if total else 0.0,
+            "median_expectancy_r": round(median_exp, 4),
+            "worst_dd_pct": round(worst_dd, 3),
+            "param_stability_score": None,
+            "param_stability_note": (
+                "parameter-free live ensemble: no per-window fitting, no overfit surface"
+                if signal_source == "live_aggregator"
+                else "n/a"
+            ),
+            "green_light": green_light,
+        },
+    }
+
+
+def save_rolling_walk_forward_report(
+    summary: dict[str, object],
+    path: str | Path = "artifacts/walkforward_summary.json",
+) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def save_walk_forward_report(
