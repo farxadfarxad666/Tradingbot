@@ -32,6 +32,7 @@ from xauusd_system.mt5_connector import MT5Connector
 from xauusd_system.outcome_tracker import OutcomeTracker
 from xauusd_system.position_manager import PositionManager
 from xauusd_system.runtime_alerts import append_runtime_alert
+from xauusd_system.data.market_hours import is_forex_open
 
 
 PROMOTION_AUDIT_VERSION = "runtime-promotion-audit.v1"
@@ -91,6 +92,14 @@ class TraderLoopConfig:
     # we have at least min_samples observations, fire a runtime_alert.
     ai_failure_rate_alert_pct: float = 30.0
     ai_failure_rate_min_samples: int = 10
+    # "Alive but not trading" detection (Claude audit 1.1). The supervisor
+    # watchdog only catches a STALE heartbeat — a process that keeps writing
+    # status but raises every iteration (e.g. MT5 'Authorization failed')
+    # stays PID-alive and heartbeat-fresh while never recording a decision.
+    # After this many consecutive failed run_once iterations *while the forex
+    # market is open*, fire a critical runtime alert. Weekend / market-closed
+    # failures are expected and never alert. 0 disables the check.
+    not_trading_alert_threshold: int = 3
 
 
 class AutonomousTraderLoop:
@@ -134,13 +143,68 @@ class AutonomousTraderLoop:
         # was_stale). Used by _check_per_job_staleness to fire one alert
         # per transition + hourly re-alert while a job stays stale.
         self._monitor_job_state: dict[str, tuple[datetime | None, bool]] = {}
+        # "Alive but not trading" tracking (audit 1.1). Counts consecutive
+        # run_once iterations that raised before recording a decision; reset
+        # on the first success. Latch makes the alert fire once per transition
+        # plus hourly while the failure persists.
+        self._consecutive_failed_runs: int = 0
+        self._last_not_trading_alert_at: datetime | None = None
 
     def run_once(self) -> ExecutionResult:
         try:
-            return self._run_once_impl()
+            result = self._run_once_impl()
         except Exception as exc:
+            self._consecutive_failed_runs += 1
             self._write_heartbeat(last_error=f"{type(exc).__name__}: {exc}")
+            self._alert_if_not_trading(last_error=f"{type(exc).__name__}: {exc}")
             raise
+        # A clean iteration recorded a decision — clear the not-trading latch.
+        self._consecutive_failed_runs = 0
+        self._last_not_trading_alert_at = None
+        return result
+
+    def _alert_if_not_trading(self, *, last_error: str) -> None:
+        """Fire a critical alert when the loop is alive but never trades.
+
+        Distinct from the supervisor's stale-heartbeat watchdog: this catches
+        a process that keeps writing fresh heartbeats yet raises every
+        iteration (the MT5 'Authorization failed' case) so it records no
+        decisions. Suppressed when the forex market is closed — weekend
+        failures are expected, not an incident. Edge-triggered with hourly
+        re-alert to avoid spamming runtime_alerts every interval.
+        """
+        threshold = int(getattr(self.loop_config, "not_trading_alert_threshold", 0) or 0)
+        if threshold <= 0 or self._consecutive_failed_runs < threshold:
+            return
+        now = datetime.now(timezone.utc)
+        if not is_forex_open(now):
+            return
+        transitioned = self._last_not_trading_alert_at is None
+        hourly_due = (
+            self._last_not_trading_alert_at is not None
+            and (now - self._last_not_trading_alert_at).total_seconds() >= 3600
+        )
+        if not (transitioned or hourly_due):
+            return
+        append_runtime_alert(
+            "trader_not_trading",
+            (
+                f"trader_loop alive but not trading: {self._consecutive_failed_runs} "
+                f"consecutive failed iterations while market open "
+                f"(horizon={self.loop_config.horizon.value})"
+            ),
+            severity="critical",
+            consecutive_failed_runs=self._consecutive_failed_runs,
+            horizon=self.loop_config.horizon.value,
+            symbol=self.loop_config.symbol,
+            last_error=last_error,
+        )
+        print(
+            f"trader_loop=not_trading consecutive={self._consecutive_failed_runs} "
+            f"horizon={self.loop_config.horizon.value} last_error={last_error}",
+            flush=True,
+        )
+        self._last_not_trading_alert_at = now
 
     def _run_once_impl(self) -> ExecutionResult:
         self.app_config = load_runtime_app_config(self.app_config)
