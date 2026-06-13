@@ -100,12 +100,18 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     p.add_argument("--risk-pct", type=float, default=0.01, help="risk per trade (0.01 = 1%)")
     p.add_argument("--balance", type=float, default=50_000.0)
     p.add_argument("--ftmo-safe", action="store_true", help="Daily+H4 only (drawdown <10%)")
+    p.add_argument("--unified", action="store_true", help="swing edge + agent risk gates (sensitive bricks)")
     p.add_argument("--interval-seconds", type=int, default=0, help="0 = run once and exit")
     args = p.parse_args(argv)
 
     if args.execution == "mt5":
         print("WARNING: execution=mt5 will place REAL orders. Run paper first for a forward shadow.", flush=True)
-    trader = build_trader(ftmo_safe=args.ftmo_safe, risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path)
+    if args.unified:
+        from xauusd_system.research.unified_swing_trader import build_unified_trader
+
+        trader = build_unified_trader(risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path)
+    else:
+        trader = build_trader(ftmo_safe=args.ftmo_safe, risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path)
 
     def _cycle() -> None:
         st = run_swing_once(trader, price_path=args.price_path, status_path=args.status_path, execution=args.execution)

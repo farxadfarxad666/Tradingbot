@@ -79,7 +79,12 @@ class SwingPaperTrader:
         balance: float = 50_000.0,
         cost_config: CostModelConfig | None = None,
         state_path: str | Path = "data/runtime/swing_trader_state.json",
+        entry_filter=None,
     ) -> None:
+        # entry_filter(brick_name, signal, state) -> (allow: bool, reason: str,
+        # lot_override: float | None). Lets a risk layer veto/size an entry
+        # before it opens (unites the swing edge with the agent risk gates).
+        self.entry_filter = entry_filter
         self.bricks = {b.name: b for b in (bricks if bricks is not None else LIBRARY)}
         self.lot_size = lot_size
         self.risk_pct = risk_pct
@@ -127,12 +132,18 @@ class SwingPaperTrader:
             if name not in self.state.open_positions:  # may have just closed
                 sig = latest_entry_signal(tf, brick.config)
                 if sig is not None:
-                    self._open(name, brick, sig, events)
+                    lot_override = None
+                    if self.entry_filter is not None:
+                        allow, reason, lot_override = self.entry_filter(name, sig, self.state)
+                        if not allow:
+                            events.append(f"VETO {name} {sig['direction']}: {reason}")
+                            continue
+                    self._open(name, brick, sig, events, lot_override=lot_override)
         self._save_state()
         return self.status(events)
 
-    def _open(self, name: str, brick: Brick, sig: dict, events: list[str]) -> None:
-        lot = self._lot_for(sig["entry_price"], sig["stop_loss"])
+    def _open(self, name: str, brick: Brick, sig: dict, events: list[str], lot_override: float | None = None) -> None:
+        lot = lot_override if lot_override is not None else self._lot_for(sig["entry_price"], sig["stop_loss"])
         pos = OpenPosition(
             brick=name, direction=sig["direction"], entry_time=sig["bar_time"],
             entry_price=sig["entry_price"], atr=sig["atr"], stop_loss=sig["stop_loss"],
