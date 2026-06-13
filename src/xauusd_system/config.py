@@ -202,6 +202,12 @@ class RiskConfig:
     # restore the legacy static-weight behaviour without a code change.
     dynamic_agent_weighting_enabled: bool = True
     dynamic_weight_min_samples: int = 500
+    # Use isotonic-calibrated confidence for the threshold/action decision
+    # (audit 3.3). Requires artifacts/calibration_mapping.json (generated from
+    # the journal by research.score_calibration.write_calibration_mapping).
+    # Default False — calibration stays observability-only until a walk-forward
+    # confirms the mapping generalises out-of-sample.
+    use_calibrated_confidence: bool = False
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -263,6 +269,7 @@ class RiskConfig:
             require_d1_candles_for_mtf_filter=self.require_d1_candles_for_mtf_filter,
             dynamic_agent_weighting_enabled=self.dynamic_agent_weighting_enabled,
             dynamic_weight_min_samples=self.dynamic_weight_min_samples,
+            use_calibrated_confidence=self.use_calibrated_confidence,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
