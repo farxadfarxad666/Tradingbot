@@ -101,6 +101,7 @@ class TradingEngine:
             config.weights,
             dynamic_weighting=getattr(config.risk, "dynamic_agent_weighting_enabled", True),
             dynamic_weight_min_samples=getattr(config.risk, "dynamic_weight_min_samples", 500),
+            use_calibrated_confidence=getattr(config.risk, "use_calibrated_confidence", False),
         )
         self.risk_engine = RiskEngine(config.symbol, config.risk)
         self.execution_engine = ExecutionEngine(config.risk)

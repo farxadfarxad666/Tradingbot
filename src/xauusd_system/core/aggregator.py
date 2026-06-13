@@ -173,6 +173,7 @@ class SignalAggregator:
         dynamic_weighting: bool = False,
         dynamic_weight_min_samples: int = DEFAULT_DYNAMIC_WEIGHT_MIN_SAMPLES,
         artifacts_dir: Path | str = DEFAULT_ARTIFACTS_DIR,
+        use_calibrated_confidence: bool = False,
     ) -> None:
         # Calibration is OBSERVABILITY-ONLY in this commit. The aggregator
         # records both raw and calibrated confidence in math_breakdown but
@@ -190,6 +191,11 @@ class SignalAggregator:
         self._dynamic_weighting = bool(dynamic_weighting)
         self._dynamic_weight_min_samples = int(dynamic_weight_min_samples)
         self._artifacts_dir = Path(artifacts_dir)
+        # Calibration was observability-only; when this flag is on AND a
+        # mapping artifact is present, the aggregator uses the calibrated
+        # confidence for the threshold/action decision (audit 3.3). Default
+        # off — flip only after walk-forward confirms the mapping generalises.
+        self._use_calibrated_confidence = bool(use_calibrated_confidence)
         self._weights = {
             "technical": weights.technical,
             "gold_regime": weights.gold_regime,
@@ -478,20 +484,31 @@ class SignalAggregator:
         # at SignalAggregator construction; if the artifact is absent we
         # surface that explicitly so post-mortem analysis can distinguish
         # "no mapping loaded" from "mapping says raw == calibrated".
+        calibrated: float | None
         if self._calibration_points is not None:
             calibrated = _apply_calibration(confidence, self._calibration_points)
             math["calibrated_confidence"] = calibrated
             math["calibration_gap"] = round(calibrated - confidence, 2)
             math["calibration_source"] = "isotonic_mapping_artifact"
         else:
+            calibrated = None
             math["calibrated_confidence"] = None
             math["calibration_source"] = "absent"
-        score = confidence * forecast_direction
+        # Decision confidence drives threshold + action. It is the raw
+        # confidence unless calibration is enabled AND a mapping is present.
+        if self._use_calibrated_confidence and calibrated is not None:
+            decision_confidence = calibrated
+            math["decision_confidence_source"] = "calibrated"
+        else:
+            decision_confidence = confidence
+            math["decision_confidence_source"] = "raw"
+        math["decision_confidence"] = round(decision_confidence, 2)
+        score = decision_confidence * forecast_direction
         math["final_score"] = round(score, 2)
         math["direction"] = "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL"
         math["threshold"] = threshold
-        math["passes_threshold"] = confidence >= threshold and forecast_direction != 0
-        if confidence < threshold or forecast_direction == 0:
+        math["passes_threshold"] = decision_confidence >= threshold and forecast_direction != 0
+        if decision_confidence < threshold or forecast_direction == 0:
             action = TradeAction.NO_TRADE
         elif forecast_direction > 0:
             action = TradeAction.BUY
