@@ -27,10 +27,10 @@ def _uptrend_m15(days: int, *, start_dt: datetime, start: float = 1800.0) -> lis
     return out
 
 
-def test_library_has_two_validated_bricks() -> None:
+def test_library_has_validated_bricks() -> None:
     names = {b.name for b in LIBRARY}
-    assert names == {"daily_swing", "h4_swing"}
-    assert {b.timeframe_hours for b in LIBRARY} == {24, 4}
+    assert names == {"daily_swing", "h4_swing", "h2_swing"}
+    assert {b.timeframe_hours for b in LIBRARY} == {24, 4, 2}
 
 
 def test_run_ensemble_combines_and_sorts() -> None:
@@ -38,7 +38,7 @@ def test_run_ensemble_combines_and_sorts() -> None:
     pairs = run_ensemble(m15)
     assert pairs, "a sustained uptrend should trigger bricks"
     names = {name for name, _ in pairs}
-    assert names <= {"daily_swing", "h4_swing"}
+    assert names <= {"daily_swing", "h4_swing", "h2_swing"}
     times = [t.entry_time for _, t in pairs]
     assert times == sorted(times)
 
@@ -49,7 +49,7 @@ def test_current_signals_returns_brick_views() -> None:
     # In a clean uptrend at least one timeframe should read a fresh entry; each
     # entry is well-formed.
     for s in sigs:
-        assert s["brick"] in {"daily_swing", "h4_swing"}
+        assert s["brick"] in {"daily_swing", "h4_swing", "h2_swing"}
         assert s["direction"] in {"BUY", "SELL"}
         assert "stop_loss" in s
 

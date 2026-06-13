@@ -40,6 +40,11 @@ class DailySwingConfig:
     stop_atr_mult: float = 2.0
     trail_atr_mult: float = 3.0
     both_directions: bool = True  # also short downtrend breakdowns
+    # Entry archetype: "breakout" = close breaks the N-bar extreme in the
+    # trend direction (few, strong entries); "pullback" = in an established
+    # trend, enter when price retraces to EMA-fast and resumes (more entries,
+    # same trend-following edge).
+    entry_mode: str = "breakout"
     lot_size: float = 0.01
     initial_balance: float = 10_000.0
 
@@ -131,11 +136,19 @@ def run_daily_swing(
         prior_high = max((c.high for c in window), default=bar.high)
         prior_low = min((c.low for c in window), default=bar.low)
         uptrend = ema_fast[i] > ema_slow[i]
+        ef = ema_fast[i]
+        prev = daily[i - 1]
         direction = 0
-        if uptrend and bar.close > prior_high:
-            direction = 1
-        elif cfg.both_directions and (not uptrend) and bar.close < prior_low:
-            direction = -1
+        if cfg.entry_mode == "pullback":
+            if uptrend and prev.low <= ef and bar.close > ef and bar.close > prev.close:
+                direction = 1
+            elif cfg.both_directions and (not uptrend) and prev.high >= ef and bar.close < ef and bar.close < prev.close:
+                direction = -1
+        else:  # breakout
+            if uptrend and bar.close > prior_high:
+                direction = 1
+            elif cfg.both_directions and (not uptrend) and bar.close < prior_low:
+                direction = -1
         if direction == 0:
             i += 1
             continue
@@ -209,15 +222,22 @@ def latest_entry_signal(candles: list[Candle], config: DailySwingConfig | None =
     if adx_v < cfg.adx_min or atr_v <= 0:
         return None
     bar = candles[-1]
+    prev = candles[-2]
     window = candles[-1 - cfg.breakout_lookback : -1]
     prior_high = max((c.high for c in window), default=bar.high)
     prior_low = min((c.low for c in window), default=bar.low)
     uptrend = ema_fast > ema_slow
     direction = 0
-    if uptrend and bar.close > prior_high:
-        direction = 1
-    elif cfg.both_directions and (not uptrend) and bar.close < prior_low:
-        direction = -1
+    if cfg.entry_mode == "pullback":
+        if uptrend and prev.low <= ema_fast and bar.close > ema_fast and bar.close > prev.close:
+            direction = 1
+        elif cfg.both_directions and (not uptrend) and prev.high >= ema_fast and bar.close < ema_fast and bar.close < prev.close:
+            direction = -1
+    else:  # breakout
+        if uptrend and bar.close > prior_high:
+            direction = 1
+        elif cfg.both_directions and (not uptrend) and bar.close < prior_low:
+            direction = -1
     if direction == 0:
         return None
     return {
