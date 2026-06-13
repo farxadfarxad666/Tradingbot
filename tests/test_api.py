@@ -440,7 +440,16 @@ def test_runtime_risk_config_does_not_override_live_trading_flag(tmp_path) -> No
     assert loaded.risk.live_trading_enabled is True
 
 
-def test_risk_check_uses_request_account_risk_state() -> None:
+def test_risk_check_uses_request_account_risk_state(monkeypatch) -> None:
+    # Exercises the portfolio risk-budget gate, which needs a tradeable signal.
+    # Disable dynamic agent weighting so the mock signal does not collapse to
+    # NO_TRADE off the current agent_performance artifact (sub-50% agents).
+    from dataclasses import replace
+
+    base = AppConfig()
+    config = replace(base, risk=replace(base.risk, dynamic_agent_weighting_enabled=False))
+    monkeypatch.setattr(server, "_config", config)
+
     response = client.post(
         "/risk-check",
         json={
