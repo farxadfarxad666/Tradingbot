@@ -62,6 +62,9 @@ class BacktestConfig:
     consensus_mode: bool = False
     consensus_min_agents: int = 5
     consensus_min_fraction: float = 0.6
+    # Restrict the live aggregator to a subset of agents (research: isolate
+    # which agents carry positive impact). None = all agents.
+    agent_names: tuple[str, ...] | None = None
 
     @staticmethod
     def for_horizon(horizon: TradingHorizon) -> "BacktestConfig":
@@ -207,6 +210,7 @@ def run_backtest(
             consensus_mode=cfg.consensus_mode,
             consensus_min_agents=cfg.consensus_min_agents,
             consensus_min_fraction=cfg.consensus_min_fraction,
+            agent_names=list(cfg.agent_names) if cfg.agent_names else None,
         )
 
     balance = cfg.initial_balance

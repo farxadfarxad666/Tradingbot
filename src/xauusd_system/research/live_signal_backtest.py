@@ -108,21 +108,26 @@ class LiveSignalEvaluator:
         consensus_mode: bool = False,
         consensus_min_agents: int = 5,
         consensus_min_fraction: float = 0.6,
+        agent_names: list[str] | None = None,
     ) -> None:
         self.symbol = symbol
         self.horizon = horizon
-        self._agents = [
-            TechnicalAgent(),
-            GoldRegimeAgent(),
-            ModelRankedIndicatorAgent(),
-            StructureFibonacciAgent(),
-            RectangleBreakoutAgent(),
-            FundamentalAgent(),
-            PoliticalAgent(),
-            CorrelationVetoAgent(),
-            VolatilityRegimeAgent(),
-            MeanReversionAgent(),
+        all_agents = [
+            ("technical", TechnicalAgent()),
+            ("gold_regime", GoldRegimeAgent()),
+            ("model_ranked_indicator", ModelRankedIndicatorAgent()),
+            ("structure_fibonacci", StructureFibonacciAgent()),
+            ("rectangle_breakout", RectangleBreakoutAgent()),
+            ("fundamental", FundamentalAgent()),
+            ("political", PoliticalAgent()),
+            ("correlation_veto", CorrelationVetoAgent()),
+            ("volatility_regime", VolatilityRegimeAgent()),
+            ("mean_reversion", MeanReversionAgent()),
         ]
+        if agent_names is not None:
+            keep = set(agent_names)
+            all_agents = [(n, a) for n, a in all_agents if n in keep]
+        self._agents = [agent for _, agent in all_agents]
         self._aggregator = SignalAggregator(
             weights or AgentWeights(),
             dynamic_weighting=dynamic_weighting,
