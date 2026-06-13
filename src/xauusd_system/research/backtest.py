@@ -48,6 +48,14 @@ class BacktestConfig:
     news_before_minutes: int = 60
     news_after_minutes: int = 30
     cooldown_bars: int = 16
+    # Signal source. "strict" = legacy hardcoded
+    # _strict_signal rule (shares no code with production). "live_aggregator"
+    # = reconstruct a MarketSnapshot per bar and run the REAL agents +
+    # SignalAggregator the live engine uses, so the backtest tests the live
+    # signal. dynamic_weighting stays False for live_aggregator to avoid
+    # lookahead (it reads the current agent_performance artifact).
+    signal_source: str = "strict"
+    dynamic_weighting: bool = False
 
     @staticmethod
     def for_horizon(horizon: TradingHorizon) -> "BacktestConfig":
@@ -178,6 +186,20 @@ def run_backtest(
     cache = build_feature_cache(candles)
     politics_times = [row.time for row in politics]
 
+    live_evaluator = None
+    if cfg.signal_source == "live_aggregator":
+        from xauusd_system.research.live_signal_backtest import LiveSignalEvaluator
+
+        live_evaluator = LiveSignalEvaluator(
+            symbol="GOLD",
+            m15_candles=candles,
+            fundamentals=fundamentals,
+            politics=politics,
+            news_times=news_times,
+            horizon=cfg.horizon,
+            dynamic_weighting=cfg.dynamic_weighting,
+        )
+
     balance = cfg.initial_balance
     peak_balance = balance
     max_drawdown_pct = 0.0
@@ -227,8 +249,11 @@ def run_backtest(
             blocked["political_veto"] += 1
             continue
 
-        features = build_feature_row(candles, index, fundamentals, politics, cache)
-        action, reason = _strict_signal(features, cfg)
+        if live_evaluator is not None:
+            action, reason = live_evaluator.evaluate(candles, index)
+        else:
+            features = build_feature_row(candles, index, fundamentals, politics, cache)
+            action, reason = _strict_signal(features, cfg)
         if action == "NO_TRADE":
             blocked[reason] += 1
             continue
