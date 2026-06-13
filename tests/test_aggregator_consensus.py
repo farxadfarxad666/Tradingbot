@@ -43,6 +43,25 @@ def test_strong_majority_fires_trade() -> None:
     m = signal.forecast["math_breakdown"]
     assert m["consensus_agreement_count"] == 7
     assert m["passes_consensus"] is True
+    # Confirmed consensus -> directional score on the +70..+100 scale.
+    assert signal.score >= 70.0
+    assert m["score_floor"] == 70.0
+
+
+def test_confirmed_sell_scores_at_or_below_minus_70() -> None:
+    now = datetime.now(timezone.utc)
+    decisions = [_d(f"s{i}", Bias.SELL, 80, now) for i in range(7)]
+    signal = _agg(min_agents=5, min_fraction=0.6).combine("GOLD", decisions, now, TradingHorizon.SHORT)
+    assert signal.action == TradeAction.SELL
+    assert signal.score <= -70.0
+
+
+def test_unanimous_consensus_scores_100() -> None:
+    now = datetime.now(timezone.utc)
+    decisions = [_d(f"a{i}", Bias.BUY, 90, now) for i in range(8)]  # unanimous -> strength 1.0
+    signal = _agg(min_agents=5, min_fraction=0.6).combine("GOLD", decisions, now, TradingHorizon.SHORT)
+    assert signal.action == TradeAction.BUY
+    assert signal.score == 100.0
 
 
 def test_split_vote_stands_down() -> None:
