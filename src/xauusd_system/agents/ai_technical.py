@@ -2,24 +2,56 @@ from __future__ import annotations
 
 from xauusd_system.agents.ai_base import AIJsonAgent
 from xauusd_system.indicators import adx, atr, ema, recent_high, recent_low, rsi
-from xauusd_system.models import MarketSnapshot
+from xauusd_system.models import AgentDecision, MarketSnapshot
 
 
 class AITechnicalAgent(AIJsonAgent):
     name = "ai_technical"
 
+    # Deterministic abstention thresholds. The agent's job is reframed from
+    # "guess direction" (where it scored ~44% across all conditions) to
+    # "confirm a CLEAN, trending setup, else stay out". Below this H1 ADX the
+    # market is chop and direction calls are noise; an H1-vs-D1 trend conflict
+    # is also a no-trade by construction.
+    min_adx_for_ai: float = 20.0
+    min_h1_candles: int = 200
+
+    def _precheck(self, snapshot: MarketSnapshot) -> AgentDecision | None:
+        h1 = snapshot.candles_h1
+        if len(h1) < self.min_h1_candles:
+            return self._abstain(snapshot, "insufficient_h1_history")
+        closes = [c.close for c in h1]
+        ema50 = ema(closes, 50)[-1]
+        ema200 = ema(closes, 200)[-1]
+        adx_h1 = adx(h1, 14)
+        if adx_h1 < self.min_adx_for_ai:
+            return self._abstain(snapshot, f"no_trend_adx={adx_h1:.1f}")
+        d1 = getattr(snapshot, "candles_d1", []) or []
+        if len(d1) >= 200:
+            d1_closes = [c.close for c in d1]
+            h1_bull = ema50 > ema200
+            d1_bull = ema(d1_closes, 50)[-1] > ema(d1_closes, 200)[-1]
+            if h1_bull != d1_bull:
+                return self._abstain(snapshot, "mtf_conflict_h1_vs_d1")
+        return None
+
     def instructions(self) -> str:
         return (
-            "You are a cautious XAUUSD technical analysis agent for the multi-agent gold trading system. "
-            "Analyze chart structure, multi-timeframe trend (D1/H4/H1/M15), momentum, volatility, support/resistance, "
-            "breakout/breakdown context, tick-volume confirmation, and execution quality. "
-            "Gold has a known structural BUY bias on M15-H1 breakouts (5-year history: 52.54% WR on BUY breakout, 0% edge on SELL breakdown). "
-            "Be more skeptical of SELL signals — require strong multi-timeframe confluence and bear regime (price below H1 EMA50 AND D1 EMA200). "
-            "Be more confident on BUY signals when D1/H4 trend aligns. "
+            "You are a selective XAUUSD technical CONFIRMATION agent in a multi-agent system. "
+            "You are NOT asked to predict direction in all conditions — a deterministic gate has "
+            "already confirmed the market is trending (H1 ADX >= 20) and higher timeframes do not "
+            "conflict. Your job: judge whether THIS setup is a clean, high-quality continuation in "
+            "the established trend direction, and abstain (NEUTRAL) the moment the picture is messy. "
+            "Gold has a structural BUY edge on M15-H1 breakouts (5y: 52.54% WR on BUY breakout, ~0 edge "
+            "on SELL breakdown), so demand stronger confluence for SELL than BUY. "
+            "Commit a directional bias ONLY when: trend alignment (D1/H4/H1) agrees, the entry is a clean "
+            "breakout/pullback (not mid-range chop), and tick-volume confirms (>1.2x avg). Otherwise NEUTRAL. "
+            "Calibrate confidence honestly: 75-90 only on full multi-timeframe alignment + volume confirmation; "
+            "55-70 on partial confluence; below 55 or any conflict -> NEUTRAL. Overconfidence is penalised. "
             "Return only JSON with keys: bias, confidence, risk_level, reason. "
-            "bias must be BUY, SELL, or NEUTRAL. confidence must be an integer from 0 to 100. "
-            "risk_level must be LOW, MEDIUM, HIGH, or EXTREME. "
-            "Do not recommend opening orders directly. Prefer NEUTRAL when the setup is unclear or multi-timeframe trends conflict."
+            "bias must be BUY, SELL, or NEUTRAL; confidence 0-100; risk_level LOW/MEDIUM/HIGH/EXTREME. "
+            "The reason must name the multi-timeframe picture and the single thing that would invalidate the setup. "
+            "Do not recommend orders. When unsure, NEUTRAL is the correct, rewarded answer."
         )
 
     def build_input(self, snapshot: MarketSnapshot, context: str) -> str:
