@@ -100,6 +100,14 @@ class TraderLoopConfig:
     # market is open*, fire a critical runtime alert. Weekend / market-closed
     # failures are expected and never alert. 0 disables the check.
     not_trading_alert_threshold: int = 3
+    # Directional lock. trader_long and trader_short are
+    # separate processes; in the same tick both can pass their gates and fire
+    # opposite-direction orders, leaving the account simultaneously long AND
+    # short — a hedge consuming 2x the risk budget the risk engine sized for
+    # one side. Holding the serialized order-send lock, the loop re-reads live
+    # bot positions and refuses to open a side opposite to one already open.
+    # Set False to allow hedging.
+    enable_directional_lock: bool = True
 
 
 class AutonomousTraderLoop:
@@ -1166,6 +1174,13 @@ class AutonomousTraderLoop:
             message = "live order lock active: another trader loop is sending an order"
             append_runtime_alert("order_lock_active", message, severity="warning", symbol=self.loop_config.symbol)
             return ExecutionResult(False, None, message)
+        # Directional lock: re-read live positions while holding the send lock
+        # (mutual exclusion) so a same-tick opposite order from the sibling
+        # trader is already visible and we refuse to stack a hedge.
+        veto = self._directional_lock_veto(trade_request.action)
+        if veto is not None:
+            lock.release()
+            return veto
         connector = MT5Connector(self.app_config.symbol.symbol_candidates)
         try:
             connector.connect()
@@ -1183,6 +1198,47 @@ class AutonomousTraderLoop:
         finally:
             connector.shutdown()
             lock.release()
+
+    def _open_bot_position_directions(self) -> set[str]:
+        """Live set of currently-open bot position directions. Returns an
+        empty set on any read failure so a transient MT5 hiccup never produces
+        a false veto — the order-send lock and risk gates still apply."""
+        try:
+            with MT5AccountReader(
+                self.loop_config.symbol, contract_size=self.app_config.symbol.contract_size
+            ) as reader:
+                return reader.open_bot_position_directions()
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"trader_loop=directional_lock_read_error error={type(exc).__name__}: {exc}", flush=True)
+            return set()
+
+    def _directional_lock_veto(self, action: Any) -> ExecutionResult | None:
+        """Veto an order that would open a position opposite to one already
+        held by the bot (no-hedge rule). Returns an ExecutionResult to abort,
+        or None to allow."""
+        if not getattr(self.loop_config, "enable_directional_lock", True):
+            return None
+        intended = getattr(action, "value", str(action)).upper()
+        if intended not in {"BUY", "SELL"}:
+            return None
+        opposite = "SELL" if intended == "BUY" else "BUY"
+        if opposite in self._open_bot_position_directions():
+            message = (
+                f"directional lock: a {opposite} bot position is already open; "
+                f"refusing to open opposite {intended} (no-hedge)"
+            )
+            append_runtime_alert(
+                "directional_lock",
+                message,
+                severity="warning",
+                symbol=self.loop_config.symbol,
+                intended=intended,
+                opposite=opposite,
+                horizon=self.loop_config.horizon.value,
+            )
+            print(f"trader_loop=directional_lock_veto intended={intended} opposite_open={opposite}", flush=True)
+            return ExecutionResult(False, None, message)
+        return None
 
 
 def _replace_execution(result, execution: ExecutionResult):
