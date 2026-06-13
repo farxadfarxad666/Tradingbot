@@ -605,6 +605,91 @@ def run_rolling_walk_forward(
     }
 
 
+def run_monte_carlo_slippage(
+    *,
+    price_path: str | Path,
+    fundamentals_path: str | Path | None = None,
+    political_path: str | Path | None = None,
+    calendar_path: str | Path | None = None,
+    config: BacktestConfig | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    n_iterations: int = 500,
+    seed: int = 42,
+) -> dict[str, object]:
+    """Monte Carlo the slippage component of realized costs (audit 3.4).
+
+    The signal is deterministic and slippage only perturbs per-trade cost, so
+    we run the backtest ONCE to fix the trade list, then resample each trade's
+    slippage from the cost model (|N(0, spread * sigma_fraction)| per side)
+    over ``n_iterations`` draws. Each draw shifts a trade's net P&L by
+    (realized_slippage - resampled_slippage), so the distribution shows how
+    fragile the result is to slippage luck without re-running signals N times.
+
+    Returns percentiles of net P&L and return %, plus P(net < 0).
+    """
+    cfg = config or BacktestConfig()
+    report, trades = run_backtest(
+        price_path=price_path,
+        fundamentals_path=fundamentals_path,
+        political_path=political_path,
+        calendar_path=calendar_path,
+        config=cfg,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    if not cfg.use_realistic_costs:
+        return {
+            "status": "monte-carlo-slippage-skipped",
+            "reason": "use_realistic_costs is False; no slippage to resample",
+            "base_net_pnl": round(report.net_pnl, 2),
+        }
+    cm = cfg.cost_model
+    usd_per_point_per_lot = cm.point_size * cm.contract_size
+    sigma_fraction = cm.slippage_sigma_fraction
+    import random as _random
+
+    rng = _random.Random(seed)
+    initial = cfg.initial_balance
+    net_samples: list[float] = []
+    for _ in range(max(1, int(n_iterations))):
+        total = 0.0
+        for trade in trades:
+            entry_sigma = max(0.0, trade.entry_spread_points * sigma_fraction)
+            exit_sigma = max(0.0, trade.exit_spread_points * sigma_fraction)
+            new_entry_slip = abs(rng.gauss(0.0, entry_sigma)) if entry_sigma else 0.0
+            new_exit_slip = abs(rng.gauss(0.0, exit_sigma)) if exit_sigma else 0.0
+            new_slip_cost = (new_entry_slip + new_exit_slip) * usd_per_point_per_lot * trade.lot_size
+            # net = realized pnl, with realized slippage removed and the new draw applied.
+            total += trade.pnl + trade.slippage_cost_usd - new_slip_cost
+        net_samples.append(total)
+    net_samples.sort()
+
+    def _pct(p: float) -> float:
+        if not net_samples:
+            return 0.0
+        idx = max(0, min(len(net_samples) - 1, int(round(p / 100.0 * (len(net_samples) - 1)))))
+        return net_samples[idx]
+
+    mean_net = sum(net_samples) / len(net_samples)
+    prob_negative = sum(1 for v in net_samples if v < 0) / len(net_samples)
+    percentiles = {f"p{int(p)}": round(_pct(p), 2) for p in (5, 25, 50, 75, 95)}
+    return {
+        "status": "monte-carlo-slippage-ready",
+        "contract_version": "monte-carlo-slippage.v1",
+        "iterations": len(net_samples),
+        "trades": report.trade_count,
+        "base_net_pnl": round(report.net_pnl, 2),
+        "initial_balance": initial,
+        "net_pnl": {
+            "mean": round(mean_net, 2),
+            "mean_return_pct": round(100.0 * mean_net / initial, 3) if initial else 0.0,
+            **percentiles,
+            "prob_negative": round(prob_negative, 4),
+        },
+    }
+
+
 def save_rolling_walk_forward_report(
     summary: dict[str, object],
     path: str | Path = "artifacts/walkforward_summary.json",
