@@ -97,7 +97,11 @@ class TradingEngine:
             "fundamental": AIFundamentalAgent(provider=provider),
             "macro_political": AIMacroPoliticalAgent(provider=provider),
         }
-        self.aggregator = SignalAggregator(config.weights)
+        self.aggregator = SignalAggregator(
+            config.weights,
+            dynamic_weighting=getattr(config.risk, "dynamic_agent_weighting_enabled", True),
+            dynamic_weight_min_samples=getattr(config.risk, "dynamic_weight_min_samples", 500),
+        )
         self.risk_engine = RiskEngine(config.symbol, config.risk)
         self.execution_engine = ExecutionEngine(config.risk)
         self.knowledge_base = TradingKnowledgeBase(config.symbol)
@@ -142,6 +146,13 @@ class TradingEngine:
             ),
         }
         disable_ai_runtime = bool(getattr(self.config.risk, "disable_ai_agents", False))
+        # Per-agent AI kill list (audit 0.2). Named agents are forced off so no
+        # OpenAI call is made (cost) and they contribute zero weight. Keyed by
+        # full agent name ("ai_technical"); ai_agents dict keys are the short
+        # form ("technical"), so we compare against "ai_{name}".
+        disabled_ai_names = {
+            str(n) for n in getattr(self.config.risk, "disabled_ai_agents", ()) or ()
+        }
         # Skip OpenAI calls when forex market is closed (weekend). XAUUSD ticks
         # freeze Friday 21:00 UTC → Sunday 22:00 UTC, so running AI on stale
         # data is wasted spend. Returns NEUTRAL via the mock fallback path.
@@ -155,6 +166,8 @@ class TradingEngine:
         for name, agent in self.ai_agents.items():
             enabled, context = ai_settings[name]
             if disable_ai_runtime or not market_is_open:
+                enabled = False
+            if f"ai_{name}" in disabled_ai_names:
                 enabled = False
             agent.enabled = enabled
             ai_jobs.append((name, agent, context, enabled))

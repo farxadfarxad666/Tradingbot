@@ -460,7 +460,15 @@ def test_risk_check_uses_request_account_risk_state() -> None:
 
 
 def test_risk_check_uses_request_protection_and_account_type_is_not_a_gate(monkeypatch) -> None:
-    monkeypatch.setattr(server, "_config", AppConfig())
+    # This test exercises the SL/TP protection gate, not signal weighting.
+    # Disable dynamic agent weighting so the assertion does not depend on
+    # whatever agent_performance artifact happens to be on disk (with it on,
+    # the mock signal collapses to NO_TRADE and the risk reason changes).
+    from dataclasses import replace
+
+    base = AppConfig()
+    config = replace(base, risk=replace(base.risk, dynamic_agent_weighting_enabled=False))
+    monkeypatch.setattr(server, "_config", config)
 
     unprotected = client.post(
         "/risk-check",

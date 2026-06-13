@@ -122,6 +122,14 @@ class RiskConfig:
     # journal behavior with and without LLM input without changing keys or
     # restarting. Default False = legacy behavior (provider-tag gated).
     disable_ai_agents: bool = False
+    # Per-agent AI kill list (Claude audit 0.2). These named AI agents are
+    # never invoked — the engine sets agent.enabled=False so no OpenAI call is
+    # made (cost saved) and they return NEUTRAL/provider="disabled" (zero
+    # weight). Default disables ai_technical and ai_macro_political: over 30
+    # days / 11k+ and 3k+ matured outcomes both scored ~44% directional hit
+    # rate with NEGATIVE net move — anti-signal we were paying gpt-5.4 for.
+    # ai_fundamental (~52.9%) is kept. Set to () to re-enable all.
+    disabled_ai_agents: tuple[str, ...] = ("ai_technical", "ai_macro_political")
     # Hard news blackout window in minutes around high-impact USD releases
     # (CPI / NFP / FOMC / PCE / PPI / GDP). 0 = disabled. When > 0,
     # trader_loop rejects entries within ±N minutes of any matching event
@@ -184,6 +192,16 @@ class RiskConfig:
     # surfaces the data gap. Operators can set False to opt into the legacy
     # silent-skip if they explicitly want best-effort filtering.
     require_d1_candles_for_mtf_filter: bool = True
+    # Dynamic agent weighting (Claude audit 0.1). When True, the aggregator
+    # multiplies each agent's static weight by a factor derived from that
+    # agent's historical hit rate at the trade horizon
+    # (artifacts/agent_performance_{h}.json): hit-rate <50% scales toward 0,
+    # >~53% toward a 1.5x cap. Agents with fewer than
+    # `dynamic_weight_min_samples` matured outcomes are left at their static
+    # weight (neutral 1.0x) — insufficient evidence to adjust. Set False to
+    # restore the legacy static-weight behaviour without a code change.
+    dynamic_agent_weighting_enabled: bool = True
+    dynamic_weight_min_samples: int = 500
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -227,6 +245,7 @@ class RiskConfig:
             technical_sell_threshold=self.technical_sell_threshold,
             tp_multiplier_mixed_regime_factor=self.tp_multiplier_mixed_regime_factor,
             disable_ai_agents=self.disable_ai_agents,
+            disabled_ai_agents=self.disabled_ai_agents,
             news_blackout_minutes=self.news_blackout_minutes,
             preferred_session_hours_utc=self.preferred_session_hours_utc,
             outside_preferred_score_penalty=self.outside_preferred_score_penalty,
@@ -242,6 +261,8 @@ class RiskConfig:
             enable_mtf_d1_trend_filter=self.enable_mtf_d1_trend_filter,
             mtf_d1_ema_period=self.mtf_d1_ema_period,
             require_d1_candles_for_mtf_filter=self.require_d1_candles_for_mtf_filter,
+            dynamic_agent_weighting_enabled=self.dynamic_agent_weighting_enabled,
+            dynamic_weight_min_samples=self.dynamic_weight_min_samples,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
