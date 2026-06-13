@@ -38,10 +38,14 @@ class Brick:
     config: DailySwingConfig
 
 
-# Validated library (each brick passed its own 5/6 walk-forward with costs).
+# Validated library — each brick passed its own walk-forward with costs.
+# daily/h4: 5/6 positive; h2: 4/6 (added for intensity — the lowest timeframe
+# that still survives; M15 and the pullback archetype were mined and FAILED,
+# so the library stays breakout-trend-follow only).
 LIBRARY: list[Brick] = [
     Brick("daily_swing", 24, DailySwingConfig(breakout_lookback=20, trail_atr_mult=3.0, adx_min=20, both_directions=True)),
     Brick("h4_swing", 4, DailySwingConfig(breakout_lookback=20, trail_atr_mult=3.0, adx_min=22, both_directions=True)),
+    Brick("h2_swing", 2, DailySwingConfig(breakout_lookback=20, trail_atr_mult=3.0, adx_min=25, both_directions=True)),
 ]
 
 
