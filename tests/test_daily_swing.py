@@ -9,7 +9,9 @@ from xauusd_system.research.daily_swing import (
     DailySwingConfig,
     SwingTrade,
     daily_swing_report,
+    latest_entry_signal,
     resample_daily,
+    resample_timeframe,
     run_daily_swing,
     walk_forward_daily_swing,
 )
@@ -87,6 +89,33 @@ def test_trailing_stop_locks_a_reversal() -> None:
     first = trades[0]
     assert first.direction == "BUY"
     assert first.exit_reason in {"trailing_stop", "series_end"}
+
+
+def test_resample_timeframe_h4() -> None:
+    t0 = datetime(2024, 3, 1, 0, 0, tzinfo=timezone.utc)
+    m15 = [
+        Candle(time=t0 + timedelta(minutes=15 * k), open=100 + k, high=110 + k, low=90 + k, close=105 + k, tick_volume=10)
+        for k in range(16)  # 4 hours of M15 = one H4 bar
+    ]
+    h4 = resample_timeframe(m15, 4)
+    assert len(h4) == 1
+    assert h4[0].time == t0
+    assert h4[0].open == m15[0].open
+    assert h4[0].close == m15[-1].close
+    assert h4[0].high == max(c.high for c in m15)
+
+
+def test_latest_entry_signal_fires_in_uptrend() -> None:
+    daily = _uptrend_daily(90)
+    sig = latest_entry_signal(daily, DailySwingConfig())
+    assert sig is not None
+    assert sig["direction"] == "BUY"
+    assert sig["stop_loss"] < sig["entry_price"]
+
+
+def test_latest_entry_signal_none_in_chop() -> None:
+    daily = _chop_daily(120)
+    assert latest_entry_signal(daily, DailySwingConfig()) is None
 
 
 def test_report_fields() -> None:

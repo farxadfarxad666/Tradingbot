@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import random
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from xauusd_system.indicators import adx, atr, ema
@@ -59,31 +59,36 @@ class SwingTrade:
     bars_held: int
 
 
-def resample_daily(m15_candles: list[Candle]) -> list[Candle]:
-    """Aggregate an M15 series into UTC-day OHLCV candles."""
-    by_day: dict = {}
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def resample_timeframe(m15_candles: list[Candle], hours: int) -> list[Candle]:
+    """Aggregate an M15 series into ``hours``-hour OHLCV candles, floored to a
+    UTC-midnight grid (24 -> daily, 4 -> H4, 1 -> H1)."""
+    step = hours * 3600
+    by_bucket: dict = {}
     order: list = []
     for c in m15_candles:
-        key = c.time.date()
-        if key not in by_day:
-            by_day[key] = [c.open, c.high, c.low, c.close, int(c.tick_volume or 0)]
-            order.append(key)
+        secs = int((c.time - _EPOCH).total_seconds())
+        bucket = _EPOCH + timedelta(seconds=(secs // step) * step)
+        if bucket not in by_bucket:
+            by_bucket[bucket] = [c.open, c.high, c.low, c.close, int(c.tick_volume or 0)]
+            order.append(bucket)
         else:
-            d = by_day[key]
+            d = by_bucket[bucket]
             d[1] = max(d[1], c.high)
             d[2] = min(d[2], c.low)
             d[3] = c.close
             d[4] += int(c.tick_volume or 0)
-    out: list[Candle] = []
-    for key in order:
-        o, h, l, c, v = by_day[key]
-        out.append(
-            Candle(
-                time=datetime(key.year, key.month, key.day, tzinfo=timezone.utc),
-                open=o, high=h, low=l, close=c, tick_volume=v,
-            )
-        )
-    return out
+    return [
+        Candle(time=b, open=v[0], high=v[1], low=v[2], close=v[3], tick_volume=v[4])
+        for b, v in ((b, by_bucket[b]) for b in order)
+    ]
+
+
+def resample_daily(m15_candles: list[Candle]) -> list[Candle]:
+    """Aggregate an M15 series into UTC-day OHLCV candles."""
+    return resample_timeframe(m15_candles, 24)
 
 
 def run_daily_swing(
@@ -181,6 +186,48 @@ def run_daily_swing(
         )
         i = exit_i + 1
     return trades
+
+
+def latest_entry_signal(candles: list[Candle], config: DailySwingConfig | None = None) -> dict | None:
+    """Evaluate the entry rule on the most recent CLOSED bar (live use).
+
+    Returns {direction, entry_price, stop_loss, adx, atr} if the latest bar is
+    a fresh breakout-in-trend entry, else None. Position state is the caller's
+    concern — this only answers 'is now an entry trigger for this brick'.
+    """
+    cfg = config or DailySwingConfig()
+    warmup = max(cfg.ema_slow, cfg.breakout_lookback, cfg.adx_period + 1)
+    if len(candles) <= warmup:
+        return None
+    closes = [c.close for c in candles]
+    ema_fast = ema(closes, cfg.ema_fast)[-1]
+    ema_slow = ema(closes, cfg.ema_slow)[-1]
+    if ema_slow <= 0:
+        return None
+    adx_v = adx(candles[-(2 * cfg.adx_period + 1) :], cfg.adx_period)
+    atr_v = atr(candles[-(2 * cfg.atr_period + 1) :], cfg.atr_period)
+    if adx_v < cfg.adx_min or atr_v <= 0:
+        return None
+    bar = candles[-1]
+    window = candles[-1 - cfg.breakout_lookback : -1]
+    prior_high = max((c.high for c in window), default=bar.high)
+    prior_low = min((c.low for c in window), default=bar.low)
+    uptrend = ema_fast > ema_slow
+    direction = 0
+    if uptrend and bar.close > prior_high:
+        direction = 1
+    elif cfg.both_directions and (not uptrend) and bar.close < prior_low:
+        direction = -1
+    if direction == 0:
+        return None
+    return {
+        "direction": "BUY" if direction == 1 else "SELL",
+        "entry_price": round(bar.close, 2),
+        "stop_loss": round(bar.close - direction * atr_v * cfg.stop_atr_mult, 2),
+        "adx": round(adx_v, 1),
+        "atr": round(atr_v, 2),
+        "bar_time": bar.time.isoformat(),
+    }
 
 
 def daily_swing_report(trades: list[SwingTrade], initial_balance: float = 10_000.0) -> dict:
