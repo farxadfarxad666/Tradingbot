@@ -32,6 +32,7 @@ from xauusd_system.mt5_connector import MT5Connector
 from xauusd_system.outcome_tracker import OutcomeTracker
 from xauusd_system.position_manager import PositionManager
 from xauusd_system.runtime_alerts import append_runtime_alert
+from xauusd_system.data.market_hours import is_forex_open
 
 
 PROMOTION_AUDIT_VERSION = "runtime-promotion-audit.v1"
@@ -91,6 +92,22 @@ class TraderLoopConfig:
     # we have at least min_samples observations, fire a runtime_alert.
     ai_failure_rate_alert_pct: float = 30.0
     ai_failure_rate_min_samples: int = 10
+    # "Alive but not trading" detection (Claude audit 1.1). The supervisor
+    # watchdog only catches a STALE heartbeat — a process that keeps writing
+    # status but raises every iteration (e.g. MT5 'Authorization failed')
+    # stays PID-alive and heartbeat-fresh while never recording a decision.
+    # After this many consecutive failed run_once iterations *while the forex
+    # market is open*, fire a critical runtime alert. Weekend / market-closed
+    # failures are expected and never alert. 0 disables the check.
+    not_trading_alert_threshold: int = 3
+    # Directional lock (Claude audit 1.2). trader_long and trader_short are
+    # separate processes; in the same tick both can pass their gates and fire
+    # opposite-direction orders, leaving the account simultaneously long AND
+    # short — a hedge consuming 2x the risk budget the risk engine sized for
+    # one side. Holding the serialized order-send lock, the loop re-reads live
+    # bot positions and refuses to open a side opposite to one already open.
+    # Set False to allow hedging.
+    enable_directional_lock: bool = True
 
 
 class AutonomousTraderLoop:
@@ -134,13 +151,68 @@ class AutonomousTraderLoop:
         # was_stale). Used by _check_per_job_staleness to fire one alert
         # per transition + hourly re-alert while a job stays stale.
         self._monitor_job_state: dict[str, tuple[datetime | None, bool]] = {}
+        # "Alive but not trading" tracking (audit 1.1). Counts consecutive
+        # run_once iterations that raised before recording a decision; reset
+        # on the first success. Latch makes the alert fire once per transition
+        # plus hourly while the failure persists.
+        self._consecutive_failed_runs: int = 0
+        self._last_not_trading_alert_at: datetime | None = None
 
     def run_once(self) -> ExecutionResult:
         try:
-            return self._run_once_impl()
+            result = self._run_once_impl()
         except Exception as exc:
+            self._consecutive_failed_runs += 1
             self._write_heartbeat(last_error=f"{type(exc).__name__}: {exc}")
+            self._alert_if_not_trading(last_error=f"{type(exc).__name__}: {exc}")
             raise
+        # A clean iteration recorded a decision — clear the not-trading latch.
+        self._consecutive_failed_runs = 0
+        self._last_not_trading_alert_at = None
+        return result
+
+    def _alert_if_not_trading(self, *, last_error: str) -> None:
+        """Fire a critical alert when the loop is alive but never trades.
+
+        Distinct from the supervisor's stale-heartbeat watchdog: this catches
+        a process that keeps writing fresh heartbeats yet raises every
+        iteration (the MT5 'Authorization failed' case) so it records no
+        decisions. Suppressed when the forex market is closed — weekend
+        failures are expected, not an incident. Edge-triggered with hourly
+        re-alert to avoid spamming runtime_alerts every interval.
+        """
+        threshold = int(getattr(self.loop_config, "not_trading_alert_threshold", 0) or 0)
+        if threshold <= 0 or self._consecutive_failed_runs < threshold:
+            return
+        now = datetime.now(timezone.utc)
+        if not is_forex_open(now):
+            return
+        transitioned = self._last_not_trading_alert_at is None
+        hourly_due = (
+            self._last_not_trading_alert_at is not None
+            and (now - self._last_not_trading_alert_at).total_seconds() >= 3600
+        )
+        if not (transitioned or hourly_due):
+            return
+        append_runtime_alert(
+            "trader_not_trading",
+            (
+                f"trader_loop alive but not trading: {self._consecutive_failed_runs} "
+                f"consecutive failed iterations while market open "
+                f"(horizon={self.loop_config.horizon.value})"
+            ),
+            severity="critical",
+            consecutive_failed_runs=self._consecutive_failed_runs,
+            horizon=self.loop_config.horizon.value,
+            symbol=self.loop_config.symbol,
+            last_error=last_error,
+        )
+        print(
+            f"trader_loop=not_trading consecutive={self._consecutive_failed_runs} "
+            f"horizon={self.loop_config.horizon.value} last_error={last_error}",
+            flush=True,
+        )
+        self._last_not_trading_alert_at = now
 
     def _run_once_impl(self) -> ExecutionResult:
         self.app_config = load_runtime_app_config(self.app_config)
@@ -1102,6 +1174,13 @@ class AutonomousTraderLoop:
             message = "live order lock active: another trader loop is sending an order"
             append_runtime_alert("order_lock_active", message, severity="warning", symbol=self.loop_config.symbol)
             return ExecutionResult(False, None, message)
+        # Directional lock: re-read live positions while holding the send lock
+        # (mutual exclusion) so a same-tick opposite order from the sibling
+        # trader is already visible and we refuse to stack a hedge.
+        veto = self._directional_lock_veto(trade_request.action)
+        if veto is not None:
+            lock.release()
+            return veto
         connector = MT5Connector(self.app_config.symbol.symbol_candidates)
         try:
             connector.connect()
@@ -1119,6 +1198,47 @@ class AutonomousTraderLoop:
         finally:
             connector.shutdown()
             lock.release()
+
+    def _open_bot_position_directions(self) -> set[str]:
+        """Live set of currently-open bot position directions. Returns an
+        empty set on any read failure so a transient MT5 hiccup never produces
+        a false veto — the order-send lock and risk gates still apply."""
+        try:
+            with MT5AccountReader(
+                self.loop_config.symbol, contract_size=self.app_config.symbol.contract_size
+            ) as reader:
+                return reader.open_bot_position_directions()
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"trader_loop=directional_lock_read_error error={type(exc).__name__}: {exc}", flush=True)
+            return set()
+
+    def _directional_lock_veto(self, action: Any) -> ExecutionResult | None:
+        """Veto an order that would open a position opposite to one already
+        held by the bot (no-hedge rule). Returns an ExecutionResult to abort,
+        or None to allow."""
+        if not getattr(self.loop_config, "enable_directional_lock", True):
+            return None
+        intended = getattr(action, "value", str(action)).upper()
+        if intended not in {"BUY", "SELL"}:
+            return None
+        opposite = "SELL" if intended == "BUY" else "BUY"
+        if opposite in self._open_bot_position_directions():
+            message = (
+                f"directional lock: a {opposite} bot position is already open; "
+                f"refusing to open opposite {intended} (no-hedge)"
+            )
+            append_runtime_alert(
+                "directional_lock",
+                message,
+                severity="warning",
+                symbol=self.loop_config.symbol,
+                intended=intended,
+                opposite=opposite,
+                horizon=self.loop_config.horizon.value,
+            )
+            print(f"trader_loop=directional_lock_veto intended={intended} opposite_open={opposite}", flush=True)
+            return ExecutionResult(False, None, message)
+        return None
 
 
 def _replace_execution(result, execution: ExecutionResult):

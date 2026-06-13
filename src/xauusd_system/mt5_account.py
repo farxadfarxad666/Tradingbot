@@ -99,6 +99,26 @@ class MT5AccountReader:
             bot_positions_unprotected=bot_unprotected,
         )
 
+    def open_bot_position_directions(self) -> set[str]:
+        """Return {"BUY"} / {"SELL"} / both for currently open bot positions.
+
+        Used by the trader_loop directional lock (audit 1.2) to refuse opening
+        an opposite-direction position and stacking a hedge that consumes 2x
+        the risk budget. Counts any bot-identified position (magic + comment),
+        including ones whose SL was later stripped — a hedge is a hedge.
+        """
+        mt5 = self._require_mt5()
+        directions: set[str] = set()
+        for position in mt5.positions_get(symbol=self.symbol) or []:
+            if not _has_bot_identity(position):
+                continue
+            position_type = int(getattr(position, "type", -1))
+            if position_type == 0:
+                directions.add("BUY")
+            elif position_type == 1:
+                directions.add("SELL")
+        return directions
+
     def _resolve_symbol(self) -> str:
         mt5 = self._require_mt5()
         candidates = [self._requested_symbol] + [c for c in _DEFAULT_SYMBOL_CANDIDATES if c != self._requested_symbol]

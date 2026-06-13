@@ -4,7 +4,7 @@ import csv
 import json
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -48,6 +48,23 @@ class BacktestConfig:
     news_before_minutes: int = 60
     news_after_minutes: int = 30
     cooldown_bars: int = 16
+    # Signal source (Claude audit 2.1). "strict" = legacy hardcoded
+    # _strict_signal rule (shares no code with production). "live_aggregator"
+    # = reconstruct a MarketSnapshot per bar and run the REAL agents +
+    # SignalAggregator the live engine uses, so the backtest tests the live
+    # signal. dynamic_weighting stays False for live_aggregator to avoid
+    # lookahead (it reads the current agent_performance artifact).
+    signal_source: str = "strict"
+    dynamic_weighting: bool = False
+    # Consensus aggregation (operator request): all agents vote weighted by
+    # confidence, trade on strong majority. Only used when
+    # signal_source="live_aggregator".
+    consensus_mode: bool = False
+    consensus_min_agents: int = 5
+    consensus_min_fraction: float = 0.6
+    # Restrict the live aggregator to a subset of agents (research: isolate
+    # which agents carry positive impact). None = all agents.
+    agent_names: tuple[str, ...] | None = None
 
     @staticmethod
     def for_horizon(horizon: TradingHorizon) -> "BacktestConfig":
@@ -178,6 +195,24 @@ def run_backtest(
     cache = build_feature_cache(candles)
     politics_times = [row.time for row in politics]
 
+    live_evaluator = None
+    if cfg.signal_source == "live_aggregator":
+        from xauusd_system.research.live_signal_backtest import LiveSignalEvaluator
+
+        live_evaluator = LiveSignalEvaluator(
+            symbol="GOLD",
+            m15_candles=candles,
+            fundamentals=fundamentals,
+            politics=politics,
+            news_times=news_times,
+            horizon=cfg.horizon,
+            dynamic_weighting=cfg.dynamic_weighting,
+            consensus_mode=cfg.consensus_mode,
+            consensus_min_agents=cfg.consensus_min_agents,
+            consensus_min_fraction=cfg.consensus_min_fraction,
+            agent_names=list(cfg.agent_names) if cfg.agent_names else None,
+        )
+
     balance = cfg.initial_balance
     peak_balance = balance
     max_drawdown_pct = 0.0
@@ -227,8 +262,11 @@ def run_backtest(
             blocked["political_veto"] += 1
             continue
 
-        features = build_feature_row(candles, index, fundamentals, politics, cache)
-        action, reason = _strict_signal(features, cfg)
+        if live_evaluator is not None:
+            action, reason = live_evaluator.evaluate(candles, index)
+        else:
+            features = build_feature_row(candles, index, fundamentals, politics, cache)
+            action, reason = _strict_signal(features, cfg)
         if action == "NO_TRADE":
             blocked[reason] += 1
             continue
@@ -454,6 +492,224 @@ def run_walk_forward_combined(
         )
         reports[name] = report
     return reports
+
+
+def _shift_month(date_str: str, months: int) -> str:
+    """Add ``months`` to a YYYY-MM-DD date string (day clamped to 28)."""
+    year, month, day = (int(part) for part in date_str.split("-")[:3])
+    total = year * 12 + (month - 1) + months
+    new_year, new_month = divmod(total, 12)
+    return f"{new_year:04d}-{new_month + 1:02d}-{min(day, 28):02d}"
+
+
+def _window_profit_factor(trades: list[BacktestTrade]) -> float:
+    gross_win = sum(t.pnl for t in trades if t.pnl > 0)
+    gross_loss = -sum(t.pnl for t in trades if t.pnl < 0)
+    if gross_loss <= 0:
+        return float("inf") if gross_win > 0 else 0.0
+    return gross_win / gross_loss
+
+
+def run_rolling_walk_forward(
+    *,
+    price_path: str | Path,
+    fundamentals_path: str | Path | None = None,
+    political_path: str | Path | None = None,
+    calendar_path: str | Path | None = None,
+    horizon: TradingHorizon = TradingHorizon.SHORT,
+    anchor_test_start: str = "2023-04-01",
+    n_windows: int = 6,
+    test_months: int = 6,
+    step_months: int = 6,
+    signal_source: str = "live_aggregator",
+    dynamic_weighting: bool = False,
+    use_realistic_costs: bool = True,
+    min_pass_profit_factor: float = 1.1,
+) -> dict[str, object]:
+    """Honest rolling walk-forward (Claude audit 3.1).
+
+    Replaces the fixed 3-way split with N rolling out-of-sample test windows.
+    KEY POINT: the live aggregator is a *parameter-free* ensemble — its agents
+    are fixed and nothing is fit on a train slice. So there is no grid search
+    and no train/validation tail to leak: every test window is pure
+    out-of-sample by construction, and there is no parameter-stability /
+    overfit surface to worry about (unlike the legacy _strict_signal grid in
+    rolling_walkforward_spec.md). We simply run the real live signal across
+    consecutive 6-month windows and report per-window stability + the spec's
+    green-light verdict.
+    """
+    windows: list[dict[str, object]] = []
+    for i in range(n_windows):
+        test_start = _shift_month(anchor_test_start, i * step_months)
+        test_end = _shift_month(test_start, test_months)
+        cfg = replace(
+            BacktestConfig.for_horizon(horizon),
+            signal_source=signal_source,
+            dynamic_weighting=dynamic_weighting,
+            use_realistic_costs=use_realistic_costs,
+        )
+        report, trades = run_backtest(
+            price_path=price_path,
+            fundamentals_path=fundamentals_path,
+            political_path=political_path,
+            calendar_path=calendar_path,
+            config=cfg,
+            from_date=test_start,
+            to_date=test_end,
+        )
+        pf = _window_profit_factor(trades)
+        if report.net_pnl > 0 and pf >= min_pass_profit_factor:
+            verdict = "pass"
+        elif report.net_pnl > 0:
+            verdict = "marginal"
+        else:
+            verdict = "fail"
+        windows.append(
+            {
+                "window_id": i + 1,
+                "test": [test_start, test_end],
+                "test_metrics": {
+                    "trades": report.trade_count,
+                    "return_pct": round(report.return_pct, 3),
+                    "net_pnl": round(report.net_pnl, 2),
+                    "expectancy_r": round(report.expectancy_r, 4),
+                    "max_dd_pct": round(report.max_drawdown_pct, 3),
+                    "profit_factor": round(pf, 3) if pf != float("inf") else "inf",
+                    "winrate_pct": round(report.winrate_pct, 2),
+                },
+                "verdict": verdict,
+            }
+        )
+
+    positive = sum(1 for w in windows if float(w["test_metrics"]["net_pnl"]) > 0)  # type: ignore[index]
+    total = len(windows)
+    if positive >= total and total > 0:
+        green_light = "all_positive_ftmo_simulation"
+    elif positive >= 5:
+        green_light = "controlled_live_micro_pilot"
+    elif positive >= 3:
+        green_light = "green_light_paper_trading"
+    else:
+        green_light = "close_experiment_seek_new_approach"
+    expectancies = sorted(float(w["test_metrics"]["expectancy_r"]) for w in windows)  # type: ignore[index]
+    median_exp = expectancies[len(expectancies) // 2] if expectancies else 0.0
+    worst_dd = max((float(w["test_metrics"]["max_dd_pct"]) for w in windows), default=0.0)  # type: ignore[index]
+    return {
+        "status": "rolling-walk-forward-ready",
+        "contract_version": "rolling-walk-forward.v1",
+        "horizon": horizon.value,
+        "signal_source": signal_source,
+        "parameter_free": signal_source == "live_aggregator",
+        "windows": windows,
+        "aggregate": {
+            "positive_windows": positive,
+            "total_windows": total,
+            "mean_expectancy_r": round(sum(expectancies) / total, 4) if total else 0.0,
+            "median_expectancy_r": round(median_exp, 4),
+            "worst_dd_pct": round(worst_dd, 3),
+            "param_stability_score": None,
+            "param_stability_note": (
+                "parameter-free live ensemble: no per-window fitting, no overfit surface"
+                if signal_source == "live_aggregator"
+                else "n/a"
+            ),
+            "green_light": green_light,
+        },
+    }
+
+
+def run_monte_carlo_slippage(
+    *,
+    price_path: str | Path,
+    fundamentals_path: str | Path | None = None,
+    political_path: str | Path | None = None,
+    calendar_path: str | Path | None = None,
+    config: BacktestConfig | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    n_iterations: int = 500,
+    seed: int = 42,
+) -> dict[str, object]:
+    """Monte Carlo the slippage component of realized costs (audit 3.4).
+
+    The signal is deterministic and slippage only perturbs per-trade cost, so
+    we run the backtest ONCE to fix the trade list, then resample each trade's
+    slippage from the cost model (|N(0, spread * sigma_fraction)| per side)
+    over ``n_iterations`` draws. Each draw shifts a trade's net P&L by
+    (realized_slippage - resampled_slippage), so the distribution shows how
+    fragile the result is to slippage luck without re-running signals N times.
+
+    Returns percentiles of net P&L and return %, plus P(net < 0).
+    """
+    cfg = config or BacktestConfig()
+    report, trades = run_backtest(
+        price_path=price_path,
+        fundamentals_path=fundamentals_path,
+        political_path=political_path,
+        calendar_path=calendar_path,
+        config=cfg,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    if not cfg.use_realistic_costs:
+        return {
+            "status": "monte-carlo-slippage-skipped",
+            "reason": "use_realistic_costs is False; no slippage to resample",
+            "base_net_pnl": round(report.net_pnl, 2),
+        }
+    cm = cfg.cost_model
+    usd_per_point_per_lot = cm.point_size * cm.contract_size
+    sigma_fraction = cm.slippage_sigma_fraction
+    import random as _random
+
+    rng = _random.Random(seed)
+    initial = cfg.initial_balance
+    net_samples: list[float] = []
+    for _ in range(max(1, int(n_iterations))):
+        total = 0.0
+        for trade in trades:
+            entry_sigma = max(0.0, trade.entry_spread_points * sigma_fraction)
+            exit_sigma = max(0.0, trade.exit_spread_points * sigma_fraction)
+            new_entry_slip = abs(rng.gauss(0.0, entry_sigma)) if entry_sigma else 0.0
+            new_exit_slip = abs(rng.gauss(0.0, exit_sigma)) if exit_sigma else 0.0
+            new_slip_cost = (new_entry_slip + new_exit_slip) * usd_per_point_per_lot * trade.lot_size
+            # net = realized pnl, with realized slippage removed and the new draw applied.
+            total += trade.pnl + trade.slippage_cost_usd - new_slip_cost
+        net_samples.append(total)
+    net_samples.sort()
+
+    def _pct(p: float) -> float:
+        if not net_samples:
+            return 0.0
+        idx = max(0, min(len(net_samples) - 1, int(round(p / 100.0 * (len(net_samples) - 1)))))
+        return net_samples[idx]
+
+    mean_net = sum(net_samples) / len(net_samples)
+    prob_negative = sum(1 for v in net_samples if v < 0) / len(net_samples)
+    percentiles = {f"p{int(p)}": round(_pct(p), 2) for p in (5, 25, 50, 75, 95)}
+    return {
+        "status": "monte-carlo-slippage-ready",
+        "contract_version": "monte-carlo-slippage.v1",
+        "iterations": len(net_samples),
+        "trades": report.trade_count,
+        "base_net_pnl": round(report.net_pnl, 2),
+        "initial_balance": initial,
+        "net_pnl": {
+            "mean": round(mean_net, 2),
+            "mean_return_pct": round(100.0 * mean_net / initial, 3) if initial else 0.0,
+            **percentiles,
+            "prob_negative": round(prob_negative, 4),
+        },
+    }
+
+
+def save_rolling_walk_forward_report(
+    summary: dict[str, object],
+    path: str | Path = "artifacts/walkforward_summary.json",
+) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def save_walk_forward_report(
