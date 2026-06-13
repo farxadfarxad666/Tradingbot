@@ -174,6 +174,9 @@ class SignalAggregator:
         dynamic_weight_min_samples: int = DEFAULT_DYNAMIC_WEIGHT_MIN_SAMPLES,
         artifacts_dir: Path | str = DEFAULT_ARTIFACTS_DIR,
         use_calibrated_confidence: bool = False,
+        consensus_mode: bool = False,
+        consensus_min_agents: int = 5,
+        consensus_min_fraction: float = 0.6,
     ) -> None:
         # Calibration is OBSERVABILITY-ONLY in this commit. The aggregator
         # records both raw and calibrated confidence in math_breakdown but
@@ -196,6 +199,11 @@ class SignalAggregator:
         # confidence for the threshold/action decision (audit 3.3). Default
         # off — flip only after walk-forward confirms the mapping generalises.
         self._use_calibrated_confidence = bool(use_calibrated_confidence)
+        # Consensus mode (operator request): democratic all-agent vote instead
+        # of the technical-led forecast. See _consensus_forecast.
+        self._consensus_mode = bool(consensus_mode)
+        self._consensus_min_agents = int(consensus_min_agents)
+        self._consensus_min_fraction = float(consensus_min_fraction)
         self._weights = {
             "technical": weights.technical,
             "gold_regime": weights.gold_regime,
@@ -270,9 +278,12 @@ class SignalAggregator:
             "hit_rate_source": "artifact" if hit_rates else "unavailable",
             "agents": weight_audit,
         }
-        forecast = self._forecast(
-            valid_decisions, round(score, 2), horizon, dynamic_breakdown, multipliers
-        )
+        if self._consensus_mode:
+            forecast = self._consensus_forecast(valid_decisions, horizon)
+        else:
+            forecast = self._forecast(
+                valid_decisions, round(score, 2), horizon, dynamic_breakdown, multipliers
+            )
         action = TradeAction(str(forecast["action"]))
         forecast_score = float(forecast["score"])
         forecast["setup_identity"] = build_setup_identity(
@@ -525,6 +536,91 @@ class SignalAggregator:
             "action": action.value,
             "weighted_score": weighted_score,
             "components": components,
+            "math_breakdown": math,
+        }
+
+    def _consensus_forecast(
+        self,
+        decisions: list[AgentDecision],
+        horizon: TradingHorizon | None,
+    ) -> dict[str, object]:
+        """Democratic consensus across ALL agents (operator request).
+
+        Every non-neutral agent votes in its own direction weighted by its
+        confidence (no hit-rate gating, no inversion). A trade fires only when
+        the majority side clears two gates: at least ``consensus_min_agents``
+        agents agree AND the net agreement fraction (|buy_w - sell_w| /
+        total_w) >= ``consensus_min_fraction``. Selectivity — not removing
+        agents — is what makes it effective.
+        """
+        horizon = horizon or TradingHorizon.LONG
+        buy_w = 0.0
+        sell_w = 0.0
+        buy_n = 0
+        sell_n = 0
+        contributions: list[dict[str, Any]] = []
+        for decision in decisions:
+            direction = self._direction(decision.bias)
+            if direction == 0:
+                continue
+            weight = float(decision.confidence) / 100.0
+            if direction > 0:
+                buy_w += weight
+                buy_n += 1
+            else:
+                sell_w += weight
+                sell_n += 1
+            contributions.append(
+                {"agent": decision.agent, "bias": decision.bias.value, "weight": round(weight, 4)}
+            )
+        total_w = buy_w + sell_w
+        net = buy_w - sell_w
+        forecast_direction = 1 if net > 0 else -1 if net < 0 else 0
+        strength = abs(net) / total_w if total_w > 0 else 0.0
+        agreement_count = buy_n if forecast_direction > 0 else sell_n if forecast_direction < 0 else 0
+        confidence = round(strength * 100.0, 2)
+        passes = (
+            forecast_direction != 0
+            and agreement_count >= self._consensus_min_agents
+            and strength >= self._consensus_min_fraction
+        )
+        if not passes:
+            action = TradeAction.NO_TRADE
+        elif forecast_direction > 0:
+            action = TradeAction.BUY
+        else:
+            action = TradeAction.SELL
+        score = confidence * forecast_direction if passes else 0.0
+        direction_label = "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL"
+        math: dict[str, Any] = {
+            "raw_confidence_source": "consensus",
+            "consensus_buy_weight": round(buy_w, 4),
+            "consensus_sell_weight": round(sell_w, 4),
+            "consensus_buy_agents": buy_n,
+            "consensus_sell_agents": sell_n,
+            "consensus_agreement_count": agreement_count,
+            "consensus_strength": round(strength, 4),
+            "consensus_min_agents": self._consensus_min_agents,
+            "consensus_min_fraction": self._consensus_min_fraction,
+            "passes_consensus": passes,
+            "final_confidence": confidence,
+            "final_score": round(score, 2),
+            "direction": direction_label,
+            "contributions": contributions,
+        }
+        return {
+            "contract_version": SIGNAL_CONTRACT_VERSION,
+            "basis": "consensus-vote",
+            "horizon": horizon.value,
+            "direction": direction_label,
+            "confidence": confidence,
+            "threshold": round(self._consensus_min_fraction * 100.0, 2),
+            "score": round(score, 2),
+            "action": action.value,
+            "weighted_score": round(net, 2),
+            "components": [
+                f"consensus {agreement_count} agents, strength={strength:.2f}, dir={direction_label}"
+            ],
             "math_breakdown": math,
         }
 

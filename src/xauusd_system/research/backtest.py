@@ -56,6 +56,12 @@ class BacktestConfig:
     # lookahead (it reads the current agent_performance artifact).
     signal_source: str = "strict"
     dynamic_weighting: bool = False
+    # Consensus aggregation (operator request): all agents vote weighted by
+    # confidence, trade on strong majority. Only used when
+    # signal_source="live_aggregator".
+    consensus_mode: bool = False
+    consensus_min_agents: int = 5
+    consensus_min_fraction: float = 0.6
 
     @staticmethod
     def for_horizon(horizon: TradingHorizon) -> "BacktestConfig":
@@ -198,6 +204,9 @@ def run_backtest(
             news_times=news_times,
             horizon=cfg.horizon,
             dynamic_weighting=cfg.dynamic_weighting,
+            consensus_mode=cfg.consensus_mode,
+            consensus_min_agents=cfg.consensus_min_agents,
+            consensus_min_fraction=cfg.consensus_min_fraction,
         )
 
     balance = cfg.initial_balance
