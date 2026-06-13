@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,94 @@ from xauusd_system.models import AgentDecision, Bias, CompositeSignal, RiskLevel
 
 SIGNAL_CONTRACT_VERSION = "signal-contract.v1"
 CALIBRATION_MAPPING_PATH = Path("artifacts/calibration_mapping.json")
+
+# --- Dynamic agent weighting -----------------------------
+# The aggregator multiplies each agent's static weight by a factor derived
+# from that agent's historical hit rate at the trade horizon. The multiplier
+# is clamp((hit_rate - 0.5) * SLOPE, 0.0, CAP):
+#   50.0%   -> 0.00  (a coin flip should not move the composite score)
+#   52.5%   -> 1.00  (neutral: agent keeps its full static weight)
+#   >=53.75%-> 1.50  (capped upside for a proven agent)
+# Agents below 50% are zeroed on purpose — an agent that is directionally
+# wrong more than half the time is anti-signal and must not pull the vote.
+# Source data is the CLI-generated artifacts/agent_performance_{h}.json.
+DEFAULT_ARTIFACTS_DIR = Path("artifacts")
+HIT_RATE_WEIGHT_SLOPE = 40.0
+DYNAMIC_WEIGHT_MULTIPLIER_CAP = 1.5
+DEFAULT_DYNAMIC_WEIGHT_MIN_SAMPLES = 500
+# Consensus scoring: a CONFIRMED consensus maps to a directional score with
+# magnitude >= this floor (operator request: >= +70 for BUY, <= -70 for SELL),
+# scaling up to 100 at unanimous agreement.
+CONSENSUS_SCORE_FLOOR = 70.0
+_DYNAMIC_WEIGHT_TTL_SECONDS = 600.0
+_HORIZON_TO_PERF_MINUTES = {
+    TradingHorizon.SHORT: 60,
+    TradingHorizon.DAY: 240,
+    TradingHorizon.LONG: 1440,
+}
+# Process-level cache keyed by (artifacts_dir, horizon_minutes) ->
+# (loaded_ts, source_mtime, {agent: {"hit_rate": float, "samples": int}}).
+# Refreshes when the artifact mtime changes or the TTL lapses, so a
+# long-running trader process picks up a freshly regenerated artifact
+# without paying the JSON parse on every 180s evaluation.
+_DYNAMIC_WEIGHT_CACHE: dict[tuple[str, int], tuple[float, float, dict[str, dict[str, float]]]] = {}
+
+
+def _hit_rate_weight_multiplier(hit_rate: float) -> float:
+    """Map a 0..1 hit rate to a static-weight multiplier in [0, CAP]."""
+    raw = (hit_rate - 0.5) * HIT_RATE_WEIGHT_SLOPE
+    return max(0.0, min(raw, DYNAMIC_WEIGHT_MULTIPLIER_CAP))
+
+
+def _load_agent_hit_rates(artifacts_dir: Path, horizon_minutes: int) -> dict[str, dict[str, float]]:
+    """Read ``{agent: {"hit_rate": 0..1, "samples": int}}`` from the
+    per-horizon agent-performance artifact.
+
+    Looks for ``agent_performance_{h}.json`` first, falling back to the
+    default ``agent_performance.json`` for the 60-minute horizon. Returns an
+    empty dict if no artifact is present or it is malformed — the caller then
+    leaves every weight at its static value. Cached per-process with a TTL +
+    mtime guard so the hot path stays O(milliseconds).
+    """
+    candidates = [artifacts_dir / f"agent_performance_{int(horizon_minutes)}.json"]
+    if int(horizon_minutes) == 60:
+        candidates.append(artifacts_dir / "agent_performance.json")
+    path = next((c for c in candidates if c.exists()), None)
+    if path is None:
+        return {}
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return {}
+    key = (str(artifacts_dir), int(horizon_minutes))
+    now_ts = datetime.now(timezone.utc).timestamp()
+    cached = _DYNAMIC_WEIGHT_CACHE.get(key)
+    if cached is not None and cached[1] == mtime and now_ts - cached[0] < _DYNAMIC_WEIGHT_TTL_SECONDS:
+        return cached[2]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("status") != "agent-performance-ready":
+        return {}
+    agents = payload.get("agents") or {}
+    result: dict[str, dict[str, float]] = {}
+    for name, row in agents.items():
+        if not isinstance(row, dict):
+            continue
+        samples = row.get("samples")
+        hit_rate_pct = row.get("hit_rate_pct")
+        if samples is None or hit_rate_pct is None:
+            continue
+        try:
+            result[str(name)] = {
+                "hit_rate": float(hit_rate_pct) / 100.0,
+                "samples": int(samples),
+            }
+        except (TypeError, ValueError):
+            continue
+    _DYNAMIC_WEIGHT_CACHE[key] = (now_ts, mtime, result)
+    return result
 
 
 def _load_calibration_mapping(path: Path = CALIBRATION_MAPPING_PATH) -> list[tuple[float, float]] | None:
@@ -81,13 +169,45 @@ def _apply_calibration(raw_pct: float, points: list[tuple[float, float]]) -> flo
 
 
 class SignalAggregator:
-    def __init__(self, weights: AgentWeights, calibration_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        weights: AgentWeights,
+        calibration_path: Path | str | None = None,
+        *,
+        dynamic_weighting: bool = False,
+        dynamic_weight_min_samples: int = DEFAULT_DYNAMIC_WEIGHT_MIN_SAMPLES,
+        artifacts_dir: Path | str = DEFAULT_ARTIFACTS_DIR,
+        use_calibrated_confidence: bool = False,
+        consensus_mode: bool = False,
+        consensus_min_agents: int = 5,
+        consensus_min_fraction: float = 0.6,
+    ) -> None:
         # Calibration is OBSERVABILITY-ONLY in this commit. The aggregator
         # records both raw and calibrated confidence in math_breakdown but
         # still uses raw confidence to decide action / threshold. Live use
         # requires walk-forward validation that the calibration generalises.
         path = Path(calibration_path) if calibration_path is not None else CALIBRATION_MAPPING_PATH
         self._calibration_points = _load_calibration_mapping(path)
+        # Dynamic agent weighting (audit 0.1). Unlike calibration this DOES
+        # change live behaviour: it scales each agent's static weight by the
+        # agent's historical hit rate, so a sub-50% agent stops pulling the
+        # composite score. The constructor default is OFF so unit tests and
+        # any direct caller never silently pick up whatever agent_performance
+        # artifact happens to be on disk; production opts in through the
+        # engine via RiskConfig.dynamic_agent_weighting_enabled (default True).
+        self._dynamic_weighting = bool(dynamic_weighting)
+        self._dynamic_weight_min_samples = int(dynamic_weight_min_samples)
+        self._artifacts_dir = Path(artifacts_dir)
+        # Calibration was observability-only; when this flag is on AND a
+        # mapping artifact is present, the aggregator uses the calibrated
+        # confidence for the threshold/action decision (audit 3.3). Default
+        # off — flip only after walk-forward confirms the mapping generalises.
+        self._use_calibrated_confidence = bool(use_calibrated_confidence)
+        # Consensus mode (operator request): democratic all-agent vote instead
+        # of the technical-led forecast. See _consensus_forecast.
+        self._consensus_mode = bool(consensus_mode)
+        self._consensus_min_agents = int(consensus_min_agents)
+        self._consensus_min_fraction = float(consensus_min_fraction)
         self._weights = {
             "technical": weights.technical,
             "gold_regime": weights.gold_regime,
@@ -116,6 +236,18 @@ class SignalAggregator:
         risk = RiskLevel.LOW
         valid_decisions: list[AgentDecision] = []
 
+        horizon_for_weights = horizon or TradingHorizon.LONG
+        perf_minutes = _HORIZON_TO_PERF_MINUTES.get(horizon_for_weights, 1440)
+        hit_rates: dict[str, dict[str, float]] = {}
+        if self._dynamic_weighting:
+            hit_rates = _load_agent_hit_rates(self._artifacts_dir, perf_minutes)
+        weight_audit: dict[str, dict[str, Any]] = {}
+        # Per-agent hit-rate multiplier in [0, CAP], default 1.0. Reused for
+        # both the weighted vote below and the peer agreement/conflict bonuses
+        # in `_forecast` — so a coin-flip peer neither pulls the vote nor adds
+        # spurious agreement/conflict to the technical-led SHORT/LONG forecast.
+        multipliers: dict[str, float] = {}
+
         for decision in decisions:
             if decision.valid_until < now:
                 reasons.append(f"{decision.agent}: expired")
@@ -123,13 +255,39 @@ class SignalAggregator:
             valid_decisions.append(decision)
 
             base_weight = self._weights.get(decision.agent, 0.0)
-            effective_weight = self._effective_weight(decision, base_weight)
+            provider_weight = self._effective_weight(decision, base_weight)
+            multiplier = 1.0
+            if self._dynamic_weighting:
+                stats = hit_rates.get(decision.agent)
+                if stats is not None and stats["samples"] >= self._dynamic_weight_min_samples:
+                    multiplier = _hit_rate_weight_multiplier(stats["hit_rate"])
+                    weight_audit[decision.agent] = {
+                        "hit_rate_pct": round(stats["hit_rate"] * 100.0, 2),
+                        "samples": int(stats["samples"]),
+                        "multiplier": round(multiplier, 4),
+                        "static_weight": round(provider_weight, 4),
+                        "effective_weight": round(provider_weight * multiplier, 4),
+                    }
+            multipliers[decision.agent] = multiplier
+            effective_weight = provider_weight * multiplier
             direction = self._direction(decision.bias)
             score += direction * effective_weight * (decision.confidence / 100.0)
             reasons.append(f"{decision.agent}: {decision.bias.value} {decision.confidence}% - {decision.reason}")
             risk = self._max_risk(risk, decision.risk_level)
 
-        forecast = self._forecast(valid_decisions, round(score, 2), horizon)
+        dynamic_breakdown = {
+            "enabled": self._dynamic_weighting,
+            "min_samples": self._dynamic_weight_min_samples,
+            "horizon_minutes": perf_minutes if self._dynamic_weighting else None,
+            "hit_rate_source": "artifact" if hit_rates else "unavailable",
+            "agents": weight_audit,
+        }
+        if self._consensus_mode:
+            forecast = self._consensus_forecast(valid_decisions, horizon)
+        else:
+            forecast = self._forecast(
+                valid_decisions, round(score, 2), horizon, dynamic_breakdown, multipliers
+            )
         action = TradeAction(str(forecast["action"]))
         forecast_score = float(forecast["score"])
         forecast["setup_identity"] = build_setup_identity(
@@ -188,7 +346,10 @@ class SignalAggregator:
         decisions: list[AgentDecision],
         weighted_score: float,
         horizon: TradingHorizon | None,
+        dynamic_breakdown: dict[str, Any] | None = None,
+        multipliers: dict[str, float] | None = None,
     ) -> dict[str, object]:
+        multipliers = multipliers or {}
         horizon = horizon or TradingHorizon.LONG
         technical = _find(decisions, "technical")
         gold_regime = _find(decisions, "gold_regime")
@@ -221,13 +382,22 @@ class SignalAggregator:
             "long_fundamental_penalty": 0.0,
             "weighted_score": weighted_score,
         }
+        if dynamic_breakdown is not None:
+            math["dynamic_weighting"] = dynamic_breakdown
 
         if horizon == TradingHorizon.SHORT and technical and technical.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(technical.bias)
-            confidence = float(technical.confidence)
+            # Audit 0.1: scale the lead agent's own conviction by its hit-rate
+            # multiplier. A coin-flip lead (mult -> 0) collapses to ~0
+            # confidence and falls below the action threshold instead of
+            # opening trades on a sub-50% signal. Neutral (1.0) when dynamic
+            # weighting is off or the agent lacks enough samples.
+            lead_multiplier = multipliers.get("technical", 1.0)
+            confidence = float(technical.confidence) * lead_multiplier
             basis = "short-technical-forecast"
             math["raw_confidence_source"] = "technical"
-            math["raw_confidence"] = round(confidence, 2)
+            math["raw_confidence"] = round(float(technical.confidence), 2)
+            math["lead_multiplier"] = round(lead_multiplier, 4)
             adx = _metadata_float(technical, "adx_h1")
             rsi = _metadata_float(technical, "rsi_m15")
             if adx >= 25:
@@ -246,6 +416,7 @@ class SignalAggregator:
                 technical,
                 [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, correlation_veto, political],
                 components,
+                multipliers,
             )
             confidence += agreement - conflict
             math["agreement_bonus_total"] += round(agreement, 2)
@@ -255,10 +426,14 @@ class SignalAggregator:
             math["rectangle_bonus"] = round(rect_bonus, 2)
         elif horizon == TradingHorizon.LONG and technical and technical.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(technical.bias)
-            confidence = float(technical.confidence)
+            # Audit 0.1: scale the lead agent's conviction by its hit-rate
+            # multiplier (see SHORT branch).
+            lead_multiplier = multipliers.get("technical", 1.0)
+            confidence = float(technical.confidence) * lead_multiplier
             basis = "long-alignment-forecast"
             math["raw_confidence_source"] = "technical"
-            math["raw_confidence"] = round(confidence, 2)
+            math["raw_confidence"] = round(float(technical.confidence), 2)
+            math["lead_multiplier"] = round(lead_multiplier, 4)
             adx = _metadata_float(technical, "adx_h1")
             if adx >= 30:
                 confidence += 5.0
@@ -268,6 +443,7 @@ class SignalAggregator:
                 technical,
                 [gold_regime, model_ranked_indicator, structure_fibonacci, fundamental, correlation_veto, political],
                 components,
+                multipliers,
             )
             confidence += agreement - conflict
             math["agreement_bonus_total"] += round(agreement, 2)
@@ -295,15 +471,20 @@ class SignalAggregator:
                 math["long_fundamental_penalty"] = round(-penalty, 2)
         elif technical and technical.bias == Bias.NEUTRAL and gold_regime and gold_regime.bias != Bias.NEUTRAL:
             forecast_direction = self._direction(gold_regime.bias)
-            confidence = float(gold_regime.confidence)
+            # Audit 0.1: scale the lead agent's conviction by its hit-rate
+            # multiplier (see SHORT branch).
+            lead_multiplier = multipliers.get("gold_regime", 1.0)
+            confidence = float(gold_regime.confidence) * lead_multiplier
             basis = "gold-regime-forecast"
             math["raw_confidence_source"] = "gold_regime"
-            math["raw_confidence"] = round(confidence, 2)
+            math["raw_confidence"] = round(float(gold_regime.confidence), 2)
+            math["lead_multiplier"] = round(lead_multiplier, 4)
             components.append(f"gold_regime={gold_regime.metadata.get('regime', 'unknown')}")
             agreement, conflict = self._agreement_bonus(
                 gold_regime,
                 [model_ranked_indicator, structure_fibonacci, fundamental, correlation_veto, political],
                 components,
+                multipliers,
             )
             confidence += agreement - conflict
             math["agreement_bonus_total"] += round(agreement, 2)
@@ -318,20 +499,31 @@ class SignalAggregator:
         # at SignalAggregator construction; if the artifact is absent we
         # surface that explicitly so post-mortem analysis can distinguish
         # "no mapping loaded" from "mapping says raw == calibrated".
+        calibrated: float | None
         if self._calibration_points is not None:
             calibrated = _apply_calibration(confidence, self._calibration_points)
             math["calibrated_confidence"] = calibrated
             math["calibration_gap"] = round(calibrated - confidence, 2)
             math["calibration_source"] = "isotonic_mapping_artifact"
         else:
+            calibrated = None
             math["calibrated_confidence"] = None
             math["calibration_source"] = "absent"
-        score = confidence * forecast_direction
+        # Decision confidence drives threshold + action. It is the raw
+        # confidence unless calibration is enabled AND a mapping is present.
+        if self._use_calibrated_confidence and calibrated is not None:
+            decision_confidence = calibrated
+            math["decision_confidence_source"] = "calibrated"
+        else:
+            decision_confidence = confidence
+            math["decision_confidence_source"] = "raw"
+        math["decision_confidence"] = round(decision_confidence, 2)
+        score = decision_confidence * forecast_direction
         math["final_score"] = round(score, 2)
         math["direction"] = "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL"
         math["threshold"] = threshold
-        math["passes_threshold"] = confidence >= threshold and forecast_direction != 0
-        if confidence < threshold or forecast_direction == 0:
+        math["passes_threshold"] = decision_confidence >= threshold and forecast_direction != 0
+        if decision_confidence < threshold or forecast_direction == 0:
             action = TradeAction.NO_TRADE
         elif forecast_direction > 0:
             action = TradeAction.BUY
@@ -351,22 +543,131 @@ class SignalAggregator:
             "math_breakdown": math,
         }
 
+    def _consensus_forecast(
+        self,
+        decisions: list[AgentDecision],
+        horizon: TradingHorizon | None,
+    ) -> dict[str, object]:
+        """Democratic consensus across ALL agents (operator request).
+
+        Every non-neutral agent votes in its own direction weighted by its
+        confidence (no hit-rate gating, no inversion). A trade fires only when
+        the majority side clears two gates: at least ``consensus_min_agents``
+        agents agree AND the net agreement fraction (|buy_w - sell_w| /
+        total_w) >= ``consensus_min_fraction``. Selectivity — not removing
+        agents — is what makes it effective.
+        """
+        horizon = horizon or TradingHorizon.LONG
+        buy_w = 0.0
+        sell_w = 0.0
+        buy_n = 0
+        sell_n = 0
+        contributions: list[dict[str, Any]] = []
+        for decision in decisions:
+            direction = self._direction(decision.bias)
+            if direction == 0:
+                continue
+            weight = float(decision.confidence) / 100.0
+            if direction > 0:
+                buy_w += weight
+                buy_n += 1
+            else:
+                sell_w += weight
+                sell_n += 1
+            contributions.append(
+                {"agent": decision.agent, "bias": decision.bias.value, "weight": round(weight, 4)}
+            )
+        total_w = buy_w + sell_w
+        net = buy_w - sell_w
+        forecast_direction = 1 if net > 0 else -1 if net < 0 else 0
+        strength = abs(net) / total_w if total_w > 0 else 0.0
+        agreement_count = buy_n if forecast_direction > 0 else sell_n if forecast_direction < 0 else 0
+        confidence = round(strength * 100.0, 2)
+        passes = (
+            forecast_direction != 0
+            and agreement_count >= self._consensus_min_agents
+            and strength >= self._consensus_min_fraction
+        )
+        if not passes:
+            action = TradeAction.NO_TRADE
+        elif forecast_direction > 0:
+            action = TradeAction.BUY
+        else:
+            action = TradeAction.SELL
+        # Directional score on the operator's scale (request): a CONFIRMED
+        # consensus maps to >= +70 (BUY) / <= -70 (SELL), scaling to +/-100 at
+        # unanimous agreement. Below the gate the score stays under the floor
+        # and the action is NO_TRADE.
+        if passes:
+            denom = max(1e-9, 1.0 - self._consensus_min_fraction)
+            norm = max(0.0, min(1.0, (strength - self._consensus_min_fraction) / denom))
+            score_magnitude = CONSENSUS_SCORE_FLOOR + (100.0 - CONSENSUS_SCORE_FLOOR) * norm
+        else:
+            score_magnitude = confidence  # below the floor; observability only
+        score = round(score_magnitude * forecast_direction, 2)
+        direction_label = "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL"
+        math: dict[str, Any] = {
+            "raw_confidence_source": "consensus",
+            "consensus_buy_weight": round(buy_w, 4),
+            "consensus_sell_weight": round(sell_w, 4),
+            "consensus_buy_agents": buy_n,
+            "consensus_sell_agents": sell_n,
+            "consensus_agreement_count": agreement_count,
+            "consensus_strength": round(strength, 4),
+            "consensus_min_agents": self._consensus_min_agents,
+            "consensus_min_fraction": self._consensus_min_fraction,
+            "passes_consensus": passes,
+            "final_confidence": confidence,
+            "score_magnitude": round(score_magnitude, 2),
+            "final_score": round(score, 2),
+            "score_floor": CONSENSUS_SCORE_FLOOR,
+            "direction": direction_label,
+            "contributions": contributions,
+        }
+        return {
+            "contract_version": SIGNAL_CONTRACT_VERSION,
+            "basis": "consensus-vote",
+            "horizon": horizon.value,
+            "direction": direction_label,
+            "confidence": confidence,
+            "threshold": CONSENSUS_SCORE_FLOOR,
+            "score": round(score, 2),
+            "action": action.value,
+            "weighted_score": round(net, 2),
+            "components": [
+                f"consensus {agreement_count} agents, strength={strength:.2f}, dir={direction_label}"
+            ],
+            "math_breakdown": math,
+        }
+
     def _agreement_bonus(
         self,
         primary: AgentDecision,
         peers: list[AgentDecision | None],
         components: list[str],
+        multipliers: dict[str, float] | None = None,
     ) -> tuple[float, float]:
         """Returns (agreement_bonus_total, conflict_penalty_total) — both positive.
 
         Caller subtracts conflict_penalty from confidence: `confidence += agreement - conflict`.
         Separate totals enable post-mortem `math_breakdown` in journal.
+
+        ``multipliers`` is the per-agent dynamic hit-rate multiplier (audit
+        0.1). Each peer's agreement/conflict contribution is scaled by its own
+        multiplier, so a sub-50% peer adds neither agreement nor conflict — it
+        stops being able to inflate (or veto) the technical-led forecast on the
+        strength of a coin-flip opinion. Defaults to no-op (1.0) when absent.
         """
+        multipliers = multipliers or {}
         agreement_by_cluster: dict[str, tuple[str, float]] = {}
         conflict_by_cluster: dict[str, tuple[str, float]] = {}
         primary_cluster = cluster_for(primary.agent)
         for peer in peers:
             if peer is None or peer.bias == Bias.NEUTRAL:
+                continue
+            peer_mult = multipliers.get(peer.agent, 1.0)
+            if peer_mult <= 0.0:
+                components.append(f"{peer.agent}_bonus_suppressed=low_hit_rate")
                 continue
             peer_cluster = cluster_for(peer.agent)
             if peer.bias == primary.bias:
@@ -376,11 +677,12 @@ class SignalAggregator:
                 value = min(peer.confidence * 0.15, 8.0)
                 if peer_cluster == primary_cluster:
                     value = min(value, 3.0)
+                value *= peer_mult
                 current = agreement_by_cluster.get(peer_cluster)
                 if current is None or value > current[1]:
                     agreement_by_cluster[peer_cluster] = (peer.agent, value)
             else:
-                value = min(peer.confidence * 0.20, 12.0)
+                value = min(peer.confidence * 0.20, 12.0) * peer_mult
                 current = conflict_by_cluster.get(peer_cluster)
                 if current is None or value > current[1]:
                     conflict_by_cluster[peer_cluster] = (peer.agent, value)

@@ -32,6 +32,14 @@ class AIJsonAgent(Agent):
                 metadata={"provider": "disabled"},
             )
 
+        # Deterministic pre-check (subclass hook). Lets an agent abstain BEFORE
+        # spending an LLM call on a setup where it is structurally unreliable
+        # (e.g. choppy / multi-timeframe-conflicted). Returning a decision here
+        # short-circuits the LLM; returning None proceeds to the model.
+        precheck = self._precheck(snapshot)
+        if precheck is not None:
+            return precheck
+
         try:
             result = self.provider.complete_json(
                 instructions=self.instructions(),
@@ -69,6 +77,27 @@ class AIJsonAgent(Agent):
             reason=str(payload.get("reason") or "AI analysis returned no reason"),
             valid_until=valid_until,
             metadata=metadata,
+        )
+
+    def _precheck(self, snapshot: MarketSnapshot) -> AgentDecision | None:
+        """Deterministic abstention hook. Override to return a NEUTRAL decision
+        (via ``_abstain``) when the domain has no exploitable signal, so no LLM
+        call is spent. Default: always consult the model."""
+        return None
+
+    def _abstain(self, snapshot: MarketSnapshot, reason: str) -> AgentDecision:
+        """NEUTRAL decision that skips the LLM. provider='deterministic_abstain'
+        so it contributes zero weight (same as any non-openai provider) and is
+        auditable in the journal."""
+        return AgentDecision(
+            agent=self.name,
+            symbol=snapshot.symbol,
+            bias=Bias.NEUTRAL,
+            confidence=0,
+            risk_level=RiskLevel.LOW,
+            reason=f"abstain: {reason}",
+            valid_until=snapshot.tick.time + timedelta(minutes=30),
+            metadata={"provider": "deterministic_abstain", "abstain_reason": reason},
         )
 
     def instructions(self) -> str:

@@ -122,6 +122,14 @@ class RiskConfig:
     # journal behavior with and without LLM input without changing keys or
     # restarting. Default False = legacy behavior (provider-tag gated).
     disable_ai_agents: bool = False
+    # Per-agent AI kill list. These named AI agents are
+    # never invoked — the engine sets agent.enabled=False so no OpenAI call is
+    # made (cost saved) and they return NEUTRAL/provider="disabled" (zero
+    # weight). Default disables ai_technical and ai_macro_political: over 30
+    # days / 11k+ and 3k+ matured outcomes both scored ~44% directional hit
+    # rate with NEGATIVE net move — anti-signal we were paying gpt-5.4 for.
+    # ai_fundamental (~52.9%) is kept. Set to () to re-enable all.
+    disabled_ai_agents: tuple[str, ...] = ("ai_technical", "ai_macro_political")
     # Hard news blackout window in minutes around high-impact USD releases
     # (CPI / NFP / FOMC / PCE / PPI / GDP). 0 = disabled. When > 0,
     # trader_loop rejects entries within ±N minutes of any matching event
@@ -184,6 +192,32 @@ class RiskConfig:
     # surfaces the data gap. Operators can set False to opt into the legacy
     # silent-skip if they explicitly want best-effort filtering.
     require_d1_candles_for_mtf_filter: bool = True
+    # Dynamic agent weighting. When True, the aggregator
+    # multiplies each agent's static weight by a factor derived from that
+    # agent's historical hit rate at the trade horizon
+    # (artifacts/agent_performance_{h}.json): hit-rate <50% scales toward 0,
+    # >~53% toward a 1.5x cap. Agents with fewer than
+    # `dynamic_weight_min_samples` matured outcomes are left at their static
+    # weight (neutral 1.0x) — insufficient evidence to adjust. Set False to
+    # restore the legacy static-weight behaviour without a code change.
+    dynamic_agent_weighting_enabled: bool = True
+    dynamic_weight_min_samples: int = 500
+    # Use isotonic-calibrated confidence for the threshold/action decision
+    # (audit 3.3). Requires artifacts/calibration_mapping.json (generated from
+    # the journal by research.score_calibration.write_calibration_mapping).
+    # Default False — calibration stays observability-only until a walk-forward
+    # confirms the mapping generalises out-of-sample.
+    use_calibrated_confidence: bool = False
+    # Consensus aggregation mode (post-audit, operator request). Instead of the
+    # technical-led forecast, every non-neutral agent votes in its OWN
+    # direction weighted by its confidence; a trade fires only when the
+    # majority side clears both gates: at least `consensus_min_agents` agents
+    # agree AND the net agreement fraction >= `consensus_min_fraction`. No
+    # hit-rate gating, no inversion — all agents play forward, selectivity (not
+    # agent removal) is what makes it effective. Default off.
+    consensus_mode_enabled: bool = False
+    consensus_min_agents: int = 5
+    consensus_min_fraction: float = 0.6
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
@@ -227,6 +261,7 @@ class RiskConfig:
             technical_sell_threshold=self.technical_sell_threshold,
             tp_multiplier_mixed_regime_factor=self.tp_multiplier_mixed_regime_factor,
             disable_ai_agents=self.disable_ai_agents,
+            disabled_ai_agents=self.disabled_ai_agents,
             news_blackout_minutes=self.news_blackout_minutes,
             preferred_session_hours_utc=self.preferred_session_hours_utc,
             outside_preferred_score_penalty=self.outside_preferred_score_penalty,
@@ -242,6 +277,12 @@ class RiskConfig:
             enable_mtf_d1_trend_filter=self.enable_mtf_d1_trend_filter,
             mtf_d1_ema_period=self.mtf_d1_ema_period,
             require_d1_candles_for_mtf_filter=self.require_d1_candles_for_mtf_filter,
+            dynamic_agent_weighting_enabled=self.dynamic_agent_weighting_enabled,
+            dynamic_weight_min_samples=self.dynamic_weight_min_samples,
+            use_calibrated_confidence=self.use_calibrated_confidence,
+            consensus_mode_enabled=self.consensus_mode_enabled,
+            consensus_min_agents=self.consensus_min_agents,
+            consensus_min_fraction=self.consensus_min_fraction,
         )
         symbol_config = SymbolConfig(
             symbol_candidates=symbol.symbol_candidates,
