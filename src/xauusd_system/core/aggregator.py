@@ -28,6 +28,10 @@ DEFAULT_ARTIFACTS_DIR = Path("artifacts")
 HIT_RATE_WEIGHT_SLOPE = 40.0
 DYNAMIC_WEIGHT_MULTIPLIER_CAP = 1.5
 DEFAULT_DYNAMIC_WEIGHT_MIN_SAMPLES = 500
+# Consensus scoring: a CONFIRMED consensus maps to a directional score with
+# magnitude >= this floor (operator request: >= +70 for BUY, <= -70 for SELL),
+# scaling up to 100 at unanimous agreement.
+CONSENSUS_SCORE_FLOOR = 70.0
 _DYNAMIC_WEIGHT_TTL_SECONDS = 600.0
 _HORIZON_TO_PERF_MINUTES = {
     TradingHorizon.SHORT: 60,
@@ -590,7 +594,17 @@ class SignalAggregator:
             action = TradeAction.BUY
         else:
             action = TradeAction.SELL
-        score = confidence * forecast_direction if passes else 0.0
+        # Directional score on the operator's scale (request): a CONFIRMED
+        # consensus maps to >= +70 (BUY) / <= -70 (SELL), scaling to +/-100 at
+        # unanimous agreement. Below the gate the score stays under the floor
+        # and the action is NO_TRADE.
+        if passes:
+            denom = max(1e-9, 1.0 - self._consensus_min_fraction)
+            norm = max(0.0, min(1.0, (strength - self._consensus_min_fraction) / denom))
+            score_magnitude = CONSENSUS_SCORE_FLOOR + (100.0 - CONSENSUS_SCORE_FLOOR) * norm
+        else:
+            score_magnitude = confidence  # below the floor; observability only
+        score = round(score_magnitude * forecast_direction, 2)
         direction_label = "BUY" if forecast_direction > 0 else "SELL" if forecast_direction < 0 else "NEUTRAL"
         math: dict[str, Any] = {
             "raw_confidence_source": "consensus",
@@ -604,7 +618,9 @@ class SignalAggregator:
             "consensus_min_fraction": self._consensus_min_fraction,
             "passes_consensus": passes,
             "final_confidence": confidence,
+            "score_magnitude": round(score_magnitude, 2),
             "final_score": round(score, 2),
+            "score_floor": CONSENSUS_SCORE_FLOOR,
             "direction": direction_label,
             "contributions": contributions,
         }
@@ -614,7 +630,7 @@ class SignalAggregator:
             "horizon": horizon.value,
             "direction": direction_label,
             "confidence": confidence,
-            "threshold": round(self._consensus_min_fraction * 100.0, 2),
+            "threshold": CONSENSUS_SCORE_FLOOR,
             "score": round(score, 2),
             "action": action.value,
             "weighted_score": round(net, 2),
