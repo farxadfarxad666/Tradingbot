@@ -81,6 +81,7 @@ class SwingPaperTrader:
         state_path: str | Path = "data/runtime/swing_trader_state.json",
         entry_filter=None,
         regime_fn=None,
+        council_fn=None,
     ) -> None:
         # entry_filter(brick_name, signal, state) -> (allow: bool, reason: str,
         # lot_override: float | None). Lets a risk layer veto/size an entry
@@ -90,6 +91,11 @@ class SwingPaperTrader:
         # set, each entry signal is tagged with the current daily regime so the
         # entry_filter can block counter-trend trades (EMA50/200 gold gate).
         self.regime_fn = regime_fn
+        # council_fn(m15_candles, bar_time, direction) -> (confirmed: bool,
+        # lean: float). Lets ALL agents vote on a fresh entry; tagged onto the
+        # signal so the entry_filter can veto when the council doesn't agree.
+        # Invoked only when a fresh signal exists (the ensemble call is costly).
+        self.council_fn = council_fn
         self.bricks = {b.name: b for b in (bricks if bricks is not None else LIBRARY)}
         self.lot_size = lot_size
         self.risk_pct = risk_pct
@@ -142,6 +148,12 @@ class SwingPaperTrader:
                 if sig is not None:
                     if regime is not None:
                         sig["regime"] = regime
+                    if self.council_fn is not None:
+                        confirmed, lean = self.council_fn(
+                            m15_candles, datetime.fromisoformat(sig["bar_time"]), sig["direction"]
+                        )
+                        sig["council_confirmed"] = confirmed
+                        sig["council_lean"] = lean
                     lot_override = None
                     if self.entry_filter is not None:
                         allow, reason, lot_override = self.entry_filter(name, sig, self.state)
