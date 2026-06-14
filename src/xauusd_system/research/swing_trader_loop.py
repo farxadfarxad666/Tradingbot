@@ -39,6 +39,7 @@ def run_swing_once(
     status_path: str | Path = DEFAULT_STATUS_PATH,
     execution: str = "paper",
     mt5_symbols: tuple[str, ...] = ("GOLD", "XAUUSD", "XAUUSD.", "GOLD#"),
+    h1_trader=None,
 ) -> dict:
     """One evaluation cycle: read live M15, manage/open virtual positions, write
     status, and (execution='mt5') place broker orders for fresh entries."""
@@ -48,6 +49,16 @@ def run_swing_once(
     new_opens = set(trader.state.open_positions) - opens_before
     status["execution"] = execution
     status["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    # Second strategy: H1 confluence (active when the swing edge is idle).
+    if h1_trader is not None:
+        h1_status = h1_trader.evaluate(m15)
+        status["h1_confluence"] = {
+            "open": h1_status["open"], "closed_count": h1_status["closed_count"],
+            "balance": h1_status["balance"], "events": h1_status["events"],
+        }
+        for ev in h1_status["events"]:
+            print(f"  [H1] {ev}", flush=True)
 
     # Bull/bear regime + flip alert (so the operator sees when shorts switch on).
     from xauusd_system.research.regime_alert import check_regime_transition
@@ -111,8 +122,24 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     p.add_argument("--ftmo-safe", action="store_true", help="Daily+H4 only (drawdown <10%)")
     p.add_argument("--unified", action="store_true", help="swing edge + agent risk gates (sensitive bricks)")
     p.add_argument("--no-council", action="store_true", help="max-profit: disable the agent council (it filters winners on sensitive)")
+    p.add_argument("--with-h1", action="store_true", help="also run the H1-confluence strategy (active when the edge is idle)")
+    p.add_argument("--h1-risk", type=float, default=0.005, help="risk per H1-confluence trade (default 0.5%)")
     p.add_argument("--interval-seconds", type=int, default=0, help="0 = run once and exit")
     args = p.parse_args(argv)
+
+    h1_trader = None
+    if args.with_h1:
+        from pathlib import Path as _P
+
+        from xauusd_system.research.cost_model import load_news_events
+        from xauusd_system.research.h1_confluence import H1ConfluenceTrader
+
+        cal = _P("data/raw/economic_calendar.csv")
+        news = [e.time_utc for e in load_news_events(cal)] if cal.exists() else []
+        h1_trader = H1ConfluenceTrader(
+            risk_pct=args.h1_risk, balance=args.balance,
+            state_path="data/runtime/h1_confluence_state.json", news_times=news,
+        )
 
     if args.execution == "mt5":
         print("WARNING: execution=mt5 will place REAL orders. Run paper first for a forward shadow.", flush=True)
@@ -127,10 +154,13 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
         trader = build_trader(ftmo_safe=args.ftmo_safe, risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path)
 
     def _cycle() -> None:
-        st = run_swing_once(trader, price_path=args.price_path, status_path=args.status_path, execution=args.execution)
+        st = run_swing_once(trader, price_path=args.price_path, status_path=args.status_path,
+                            execution=args.execution, h1_trader=h1_trader)
+        h1 = st.get("h1_confluence")
+        h1_str = f" | H1 balance=${h1['balance']:,.0f} closed={h1['closed_count']}" if h1 else ""
         print(
             f"swing_trader open={st['open_count']} closed={st['closed_count']} "
-            f"wr={st['winrate_pct']}% balance=${st['balance']:,.0f} events={st['events']}",
+            f"wr={st['winrate_pct']}% balance=${st['balance']:,.0f} events={st['events']}{h1_str}",
             flush=True,
         )
 
