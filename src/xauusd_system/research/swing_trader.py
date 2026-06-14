@@ -80,11 +80,16 @@ class SwingPaperTrader:
         cost_config: CostModelConfig | None = None,
         state_path: str | Path = "data/runtime/swing_trader_state.json",
         entry_filter=None,
+        regime_fn=None,
     ) -> None:
         # entry_filter(brick_name, signal, state) -> (allow: bool, reason: str,
         # lot_override: float | None). Lets a risk layer veto/size an entry
         # before it opens (unites the swing edge with the agent risk gates).
         self.entry_filter = entry_filter
+        # regime_fn(m15_candles) -> int (+1 bull / -1 bear / 0 unknown). When
+        # set, each entry signal is tagged with the current daily regime so the
+        # entry_filter can block counter-trend trades (EMA50/200 gold gate).
+        self.regime_fn = regime_fn
         self.bricks = {b.name: b for b in (bricks if bricks is not None else LIBRARY)}
         self.lot_size = lot_size
         self.risk_pct = risk_pct
@@ -123,6 +128,9 @@ class SwingPaperTrader:
         """Process the latest data: manage open positions, open new ones on
         fresh entries. Returns a status snapshot."""
         events: list[str] = []
+        # Current daily regime (EMA50/200) computed once per cycle and tagged
+        # onto every fresh signal so the entry_filter can block counter-trend.
+        regime = self.regime_fn(m15_candles) if self.regime_fn is not None else None
         for name, brick in self.bricks.items():
             tf = resample_timeframe(m15_candles, brick.timeframe_hours)
             if not tf:
@@ -132,6 +140,8 @@ class SwingPaperTrader:
             if name not in self.state.open_positions:  # may have just closed
                 sig = latest_entry_signal(tf, brick.config)
                 if sig is not None:
+                    if regime is not None:
+                        sig["regime"] = regime
                     lot_override = None
                     if self.entry_filter is not None:
                         allow, reason, lot_override = self.entry_filter(name, sig, self.state)

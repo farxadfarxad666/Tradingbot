@@ -210,6 +210,8 @@ class SignalAggregator:
         self._consensus_min_fraction = float(consensus_min_fraction)
         self._weights = {
             "technical": weights.technical,
+            "trend_context": getattr(weights, "trend_context", 0.0),
+            "candlestick": getattr(weights, "candlestick", 0.0),
             "gold_regime": weights.gold_regime,
             "model_ranked_indicator": weights.model_ranked_indicator,
             "structure_fibonacci": weights.structure_fibonacci,
