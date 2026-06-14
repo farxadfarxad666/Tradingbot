@@ -28,6 +28,7 @@ from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 
 from xauusd_system.agents import (
+    CandlestickAgent,
     CorrelationVetoAgent,
     FundamentalAgent,
     GoldRegimeAgent,
@@ -37,8 +38,10 @@ from xauusd_system.agents import (
     RectangleBreakoutAgent,
     StructureFibonacciAgent,
     TechnicalAgent,
+    TrendContextAgent,
     VolatilityRegimeAgent,
 )
+from xauusd_system.research.daily_swing import resample_timeframe
 from xauusd_system.config import AgentWeights
 from xauusd_system.core.aggregator import SignalAggregator
 from xauusd_system.models import (
@@ -57,6 +60,9 @@ from xauusd_system.research.dataset import FundamentalRow, PoliticalRow
 # agent call O(window) instead of O(history).
 _M15_WINDOW = 250
 _H1_WINDOW = 300
+# Closed H4/D1 buckets handed to the higher-timeframe trend agent (D1 EMA50
+# warmup ~50 needs comfortably more than 55).
+_HTF_WINDOW = 130
 # Minimum closed H1 candles before any agent can produce a trend opinion.
 _MIN_H1 = 210
 _MIN_M15 = 80
@@ -114,6 +120,8 @@ class LiveSignalEvaluator:
         self.horizon = horizon
         all_agents = [
             ("technical", TechnicalAgent()),
+            ("trend_context", TrendContextAgent()),
+            ("candlestick", CandlestickAgent()),
             ("gold_regime", GoldRegimeAgent()),
             ("model_ranked_indicator", ModelRankedIndicatorAgent()),
             ("structure_fibonacci", StructureFibonacciAgent()),
@@ -138,6 +146,13 @@ class LiveSignalEvaluator:
         # Pre-resample H1 once; index its bucket-start times for O(log n) lookup.
         self._h1 = resample_h1(m15_candles)
         self._h1_starts = [candle.time for candle in self._h1]
+        # H4 + D1 for the higher-timeframe trend authority (TrendContextAgent).
+        # Epoch-floored buckets (same as the swing edge's resample) so the
+        # agent's trend view matches the timeframe the edge actually trades.
+        self._h4 = resample_timeframe(m15_candles, 4)
+        self._h4_starts = [candle.time for candle in self._h4]
+        self._d1 = resample_timeframe(m15_candles, 24)
+        self._d1_starts = [candle.time for candle in self._d1]
         self._fundamentals = fundamentals
         self._fund_times = [row.time for row in fundamentals]
         self._politics = politics
@@ -171,6 +186,13 @@ class LiveSignalEvaluator:
         h1_window = self._h1[max(0, h1_count - _H1_WINDOW) : h1_count]
         if len(h1_window) < _MIN_H1:
             return None
+        # Only fully-closed H4 / D1 buckets (start + period <= now) — the
+        # bucket that contains `now` is still in progress, so exclude it: no
+        # intrabar future leaks into the higher-timeframe trend view.
+        h4_count = bisect_right(self._h4_starts, now - timedelta(hours=4))
+        h4_window = self._h4[max(0, h4_count - _HTF_WINDOW) : h4_count]
+        d1_count = bisect_right(self._d1_starts, now - timedelta(hours=24))
+        d1_window = self._d1[max(0, d1_count - _HTF_WINDOW) : d1_count]
         tick = Tick(time=now, bid=current.close, ask=current.close)
         return MarketSnapshot(
             symbol=self.symbol,
@@ -178,8 +200,8 @@ class LiveSignalEvaluator:
             candles_m5=[],
             candles_m15=list(m15_window),
             candles_h1=list(h1_window),
-            candles_h4=[],
-            candles_d1=[],
+            candles_h4=list(h4_window),
+            candles_d1=list(d1_window),
             macro=self._macro_at(now),
             political=self._political_at(now),
         )

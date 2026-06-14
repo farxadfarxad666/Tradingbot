@@ -297,6 +297,15 @@ class RiskConfig:
 @dataclass(frozen=True)
 class AgentWeights:
     technical: float = 50.0
+    # Higher-timeframe (D1+H4) trend authority — analyses the SAME timeframe
+    # the swing edge trades, so the council confirms big trend trades the
+    # H1-based agents miss. High weight: it is the trend voice on the edge's
+    # own horizon. Observation→live gated by walk-forward like any agent.
+    trend_context: float = 40.0
+    # Candlestick price-action patterns (engulfing/pin/doji) on D1+H4 — an
+    # independent read of raw candle anatomy, no indicators. Supplementary
+    # weight; observation→live gated by walk-forward like any agent.
+    candlestick: float = 20.0
     gold_regime: float = 25.0
     # Demoted to observation-only after meta-filter walk-forward 2026: 41 BUY
     # breakout votes, WR=0%, avg=-100 pts. Historical 5-year discovery showed

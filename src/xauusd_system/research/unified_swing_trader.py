@@ -25,6 +25,7 @@ from pathlib import Path
 from xauusd_system.config import AppConfig, RiskConfig
 from xauusd_system.research.cost_model import is_in_news_window, load_news_events
 from xauusd_system.research.daily_swing import CONTRACT_SIZE, DailySwingConfig
+from xauusd_system.research.regime_filter import daily_regime, regime_allows
 from xauusd_system.research.swing_ensemble import Brick
 from xauusd_system.research.swing_trader import SwingPaperTrader
 
@@ -58,6 +59,14 @@ def make_risk_gate(
     def gate(brick_name: str, sig: dict, state) -> tuple[bool, str, float | None]:
         direction = sig["direction"]
         open_positions = state.open_positions
+        # Regime gate (EMA50/200 gold trend): block counter-trend entries —
+        # no shorts in a bull regime, no longs in a bear regime. The regime is
+        # tagged onto the signal by SwingPaperTrader.evaluate when regime_fn is
+        # wired. Missing tag (regime is None) → no regime opinion, allow.
+        regime = sig.get("regime")
+        if regime is not None and not regime_allows(regime, direction):
+            label = "bull" if regime > 0 else "bear"
+            return False, f"regime_filter: {direction} blocked in {label} trend", None
         # Anti-hedge: never hold opposite directions at once.
         for pos in open_positions.values():
             if pos["direction"] != direction:
@@ -115,4 +124,5 @@ def build_unified_trader(
         balance=balance,
         state_path=state_path,
         entry_filter=gate,
+        regime_fn=daily_regime,
     )
