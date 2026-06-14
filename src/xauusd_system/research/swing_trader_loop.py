@@ -49,6 +49,15 @@ def run_swing_once(
     status["execution"] = execution
     status["updated_at"] = datetime.now(timezone.utc).isoformat()
 
+    # Bull/bear regime + flip alert (so the operator sees when shorts switch on).
+    from xauusd_system.research.regime_alert import check_regime_transition
+
+    regime_info = check_regime_transition(m15)
+    status["regime"] = regime_info["label"]
+    if regime_info["flipped"]:
+        status.setdefault("events", []).append(f"REGIME FLIP: {regime_info['alert']}")
+        print(f"*** {regime_info['alert']} ({regime_info['transition']}) ***", flush=True)
+
     if execution == "mt5" and new_opens:
         sent = _mirror_entries_to_mt5(trader, new_opens, mt5_symbols)
         status["mt5_orders"] = sent
