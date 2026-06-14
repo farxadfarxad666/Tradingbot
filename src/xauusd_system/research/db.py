@@ -1,0 +1,69 @@
+"""Postgres access for the `market` schema (instruments / ohlc / backtests / trades).
+
+Reads DATABASE_URL from the environment or .env. Used by the multi-instrument
+portfolio so price history and results live in one normalized place rather than
+scattered CSVs.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from xauusd_system.models import Candle
+
+
+def database_url() -> str | None:
+    url = os.getenv("DATABASE_URL")
+    if url:
+        return url
+    env = Path(".env")
+    if env.exists():
+        for line in env.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("DATABASE_URL="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return None
+
+
+def connect():
+    import psycopg  # lazy: only needed when a DB is actually used
+
+    url = database_url()
+    if not url:
+        raise RuntimeError("DATABASE_URL is not configured (env or .env)")
+    return psycopg.connect(url, connect_timeout=8)
+
+
+def load_ohlc(symbol: str, timeframe: str = "M15") -> list[Candle]:
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT ts, open, high, low, close, coalesce(volume, 0)
+               FROM market.ohlc o JOIN market.instruments i ON i.instrument_id = o.instrument_id
+               WHERE i.symbol = %s AND o.timeframe = %s ORDER BY ts""",
+            (symbol, timeframe),
+        ).fetchall()
+    return [Candle(time=r[0], open=r[1], high=r[2], low=r[3], close=r[4], tick_volume=int(r[5])) for r in rows]
+
+
+def instruments() -> list[dict]:
+    with connect() as conn:
+        return [
+            {"symbol": r[0], "asset_class": r[1], "point_size": r[2], "contract_size": r[3]}
+            for r in conn.execute(
+                "SELECT symbol, asset_class, point_size, contract_size FROM market.instruments ORDER BY symbol"
+            ).fetchall()
+        ]
+
+
+def save_backtest(strategy: str, symbol: str, *, net_profit: float, max_drawdown: float,
+                  num_trades: int, win_rate: float, risk_pct: float) -> None:
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO market.backtests(strategy, instrument_id, net_profit, max_drawdown,
+               num_trades, win_rate, risk_pct, period_start, period_end)
+               SELECT %s, instrument_id, %s, %s, %s, %s, %s,
+                      (SELECT min(ts)::date FROM market.ohlc oo WHERE oo.instrument_id=i.instrument_id),
+                      (SELECT max(ts)::date FROM market.ohlc oo WHERE oo.instrument_id=i.instrument_id)
+               FROM market.instruments i WHERE i.symbol=%s""",
+            (strategy, net_profit, max_drawdown, num_trades, win_rate, risk_pct, symbol),
+        )
+        conn.commit()
