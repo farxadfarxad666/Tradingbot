@@ -67,6 +67,12 @@ def make_risk_gate(
         if regime is not None and not regime_allows(regime, direction):
             label = "bull" if regime > 0 else "bear"
             return False, f"regime_filter: {direction} blocked in {label} trend", None
+        # Agent council: ALL agents vote; block when they don't lean with the
+        # entry. Tag is set by SwingPaperTrader.evaluate when council_fn is
+        # wired. Missing tag → no council opinion, allow.
+        if sig.get("council_confirmed") is False:
+            lean = sig.get("council_lean", 0.0)
+            return False, f"council: agents do not confirm {direction} (lean {lean:+.0f})", None
         # Anti-hedge: never hold opposite directions at once.
         for pos in open_positions.values():
             if pos["direction"] != direction:
@@ -112,12 +118,26 @@ def build_unified_trader(
     config: RiskConfig | None = None,
     calendar_path: str | Path | None = "data/raw/economic_calendar.csv",
     state_path: str | Path = "data/runtime/unified_swing_state.json",
+    enable_council: bool = True,
+    fundamentals_path: str | Path | None = "data/raw/fundamentals.csv",
+    political_path: str | Path | None = "data/raw/political.csv",
 ) -> SwingPaperTrader:
-    """Swing trader wired with the agent risk gate as its entry filter."""
+    """Swing trader wired with regime filter + agent risk gate, and (default)
+    the full agent council voting on every entry."""
     news_events = None
     if calendar_path and Path(calendar_path).exists():
         news_events = load_news_events(Path(calendar_path))
     gate = make_risk_gate(risk_pct=risk_pct, config=config, news_events=news_events)
+    council_fn = None
+    if enable_council:
+        from xauusd_system.research.council_filter import CouncilFilter
+        from xauusd_system.research.cost_model import load_news_events as _load_news
+        from xauusd_system.research.dataset import load_fundamental_csv, load_political_csv
+
+        funds = load_fundamental_csv(fundamentals_path) if fundamentals_path and Path(fundamentals_path).exists() else []
+        pols = load_political_csv(political_path) if political_path and Path(political_path).exists() else []
+        news_times = [e.time_utc for e in _load_news(Path(calendar_path))] if (calendar_path and Path(calendar_path).exists()) else []
+        council_fn = CouncilFilter(fundamentals=funds, politics=pols, news_times=news_times).confirms
     return SwingPaperTrader(
         bricks if bricks is not None else SENSITIVE_LIBRARY,
         risk_pct=risk_pct,
@@ -125,4 +145,5 @@ def build_unified_trader(
         state_path=state_path,
         entry_filter=gate,
         regime_fn=daily_regime,
+        council_fn=council_fn,
     )
