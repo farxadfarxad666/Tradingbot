@@ -1394,6 +1394,26 @@ def entry_conditions(response: Response, symbol: str = "GOLD") -> dict[str, Any]
     return _to_json(build_dashboard(symbol).get("entry_conditions", {}))
 
 
+@app.get("/ui/portfolio", response_class=HTMLResponse)
+def portfolio_dashboard_ui(refresh: bool = False) -> str:
+    """Main view: the multi-instrument trend portfolio (current system).
+
+    Serves the cached dashboard (fast); ?refresh=1 re-runs the backtest. The
+    legacy gold-agent panels live at /ui."""
+    from pathlib import Path as _Path
+
+    from xauusd_system.research import portfolio_dashboard as _pd
+
+    cache = _Path("data/runtime/portfolio_dashboard.html")
+    try:
+        if refresh or not cache.exists():
+            _pd.generate(cache)
+        return cache.read_text(encoding="utf-8")
+    except Exception as exc:  # pragma: no cover - DB/runtime dependent
+        return (f"<h1>Portfolio dashboard</h1><p>generation failed: {exc}</p>"
+                f"<p><a href='/ui'>→ Gold Agents (legacy)</a></p>")
+
+
 @app.get("/ui", response_class=HTMLResponse)
 def dashboard_ui() -> str:
     return """
@@ -1454,8 +1474,8 @@ def dashboard_ui() -> str:
 </head>
 <body>
   <header>
-    <div><h1>Панель торговли GOLD</h1><div id="last-refresh" class="muted">загрузка...</div></div>
-    <nav><a href="/ui/entry-conditions">Entry Conditions</a><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/research/strategy-miner">Strategy Miner</a><a href="/ui/research/profit-lab">Profit Lab</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
+    <div><h1>Панель торговли GOLD <span style="font-size:12px;opacity:.7">(legacy — агентский совет)</span></h1><div id="last-refresh" class="muted">загрузка...</div></div>
+    <nav><a href="/ui/portfolio" style="background:#0f766e;padding:6px 12px;border-radius:6px;font-weight:600">📈 Портфель (текущая)</a><a href="/ui/entry-conditions">Entry Conditions</a><a href="/ui/agents">Агенты</a><a href="/ui/agents/dev-prompts">Промпты</a><a href="/ui/agents/backlog">Backlog</a><a href="/ui/research/gold-strategy-lab">Gold Lab</a><a href="/ui/research/indicator-discovery">Indicators</a><a href="/ui/research/strategy-miner">Strategy Miner</a><a href="/ui/research/profit-lab">Profit Lab</a><a href="/ui/validation">Validation</a><a href="/ui/journal-analytics">Журнал</a><a href="/ui/execution">Исполнение</a><button onclick="load()">Обновить</button></nav>
   </header>
   <main>
     <section class="span-3"><h2>Цена</h2><div id="price" class="value">...</div><div id="spread" class="muted"></div></section>

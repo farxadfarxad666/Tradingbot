@@ -89,7 +89,11 @@ table{{width:100%;border-collapse:collapse;font-size:13px}} td{{padding:6px 8px;
 .badge{{display:inline-block;padding:5px 12px;border-radius:20px;font-size:13px;font-weight:600;color:#fff}}
 .chip{{display:inline-block;background:#334155;border-radius:6px;padding:3px 9px;margin:2px;font-size:12px}}
 .green{{color:#16a34a}} .red{{color:#dc2626}}
+nav{{display:flex;gap:8px;margin-bottom:18px}}
+nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
+nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
+<nav><a class="active" href="/ui/portfolio">📈 Портфель (текущая)</a><a href="/ui">🔧 Gold Agents (legacy)</a></nav>
 <h1>📈 Trend Portfolio — текущая система</h1>
 <div class="sub">{len(c['instruments'])} инструмента · D1/H4/H2/H1 (иерархия) · риск {c['risk_pct']:.2f}%/сделку · баланс ${c['balance']:,.0f}</div>
 
