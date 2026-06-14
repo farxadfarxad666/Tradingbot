@@ -38,6 +38,7 @@ class PortfolioState:
     closed: list = field(default_factory=list)
     day: str = ""
     day_pnl: float = 0.0
+    day_start_balance: float = 50_000.0
 
 
 def _regime(m15) -> int:
@@ -51,9 +52,15 @@ def _regime(m15) -> int:
 class PortfolioLiveTrader:
     def __init__(self, *, symbols=None, risk_pct: float = DEFAULT_RISK_PCT, balance: float = 50_000.0,
                  daily_stop_pct: float = 0.05, total_stop_pct: float = 0.10,
-                 bricks: list[Brick] | None = None, state_path: str | Path = DEFAULT_STATE) -> None:
+                 bricks: list[Brick] | None = None, state_path: str | Path = DEFAULT_STATE,
+                 executor=None, total_risk_budget: float = 0.005, max_concurrent: int = 10) -> None:
         self.symbols = symbols or DEFAULT_SYMBOLS
-        self.risk_pct = risk_pct
+        # paper mode keeps risk_pct; live mode divides a 0.5% TOTAL budget across
+        # up to max_concurrent positions so aggregate open risk never exceeds it.
+        self.executor = executor
+        self.total_risk_budget = total_risk_budget
+        self.max_concurrent = max_concurrent
+        self.risk_pct = (total_risk_budget / max_concurrent) if executor is not None else risk_pct
         self.daily_stop_pct = daily_stop_pct
         self.total_stop_pct = total_stop_pct
         self.bricks = {b.name: b for b in (bricks or PORTFOLIO_LIBRARY)}
@@ -81,10 +88,20 @@ class PortfolioLiveTrader:
 
     def evaluate(self, *, now: datetime | None = None) -> dict:
         events: list[str] = []
+        # live: real account balance is the source of truth for sizing + kill-switch
+        if self.executor is not None:
+            bal = self.executor.account_balance()
+            if bal:
+                self.state.balance = bal
+                self.state.peak = max(self.state.peak, bal)
+            self._reconcile(events)
         today = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
         if today != self.state.day:
             self.state.day = today
             self.state.day_pnl = 0.0
+            self.state.day_start_balance = self.state.balance
+        if self.executor is not None:
+            self.state.day_pnl = self.state.balance - self.state.day_start_balance
         for sym in self.symbols:
             try:
                 m15 = db.load_ohlc(sym, "M15")
@@ -108,9 +125,14 @@ class PortfolioLiveTrader:
         self._save()
         return self.status(events)
 
+    def _open_count(self) -> int:
+        return sum(len(v) for v in self.state.positions.values())
+
     def _allow(self, sym: str, name: str, sig: dict, regime: int) -> bool:
         if self._halted() or self._day_blocked():
             return False
+        if self.executor is not None and self._open_count() >= self.max_concurrent:
+            return False  # cap concurrent positions so total risk stays within budget
         if regime != 0 and (regime == 1) != (sig["direction"] == "BUY"):
             return False  # regime filter
         if name == "h1_swing":  # hierarchy: H1 confirms an open senior same-direction
@@ -120,17 +142,42 @@ class PortfolioLiveTrader:
         return True
 
     def _open(self, sym: str, name: str, brick: Brick, sig: dict, events: list[str]) -> None:
-        self.state.positions[sym][name] = {
-            "direction": sig["direction"], "entry_price": sig["entry_price"], "stop0": sig["stop_loss"],
-            "stop_loss": sig["stop_loss"], "atr": sig["atr"], "trail": brick.config.trail_atr_mult,
-            "peak": sig["entry_price"], "last_bar_time": sig["bar_time"],
+        entry, stop0 = sig["entry_price"], sig["stop_loss"]
+        pos = {
+            "direction": sig["direction"], "entry_price": entry, "stop0": stop0,
+            "stop_loss": stop0, "atr": sig["atr"], "trail": brick.config.trail_atr_mult,
+            "peak": entry, "last_bar_time": sig["bar_time"], "ticket": None, "lot": None,
         }
-        events.append(f"OPEN {sym}/{name} {sig['direction']} @ {sig['entry_price']:.2f}")
+        if self.executor is not None:  # live: place a real order with broker-side stop
+            risk_money = self.state.balance * self.risk_pct
+            lot = self.executor.lot_for(sym, entry, stop0, risk_money)
+            if not lot:
+                events.append(f"SKIP {sym}/{name}: lot sizing failed")
+                return
+            # HARD CAP: total open risk must never exceed total_risk_budget (0.5%)
+            actual_risk = self.executor.risk_for(sym, entry, stop0, lot)
+            open_risk = sum(p.get("risk", 0.0) for b in self.state.positions.values() for p in b.values())
+            if open_risk + actual_risk > self.total_risk_budget * self.state.balance:
+                events.append(f"SKIP {sym}/{name}: would breach 0.5% total "
+                              f"(${open_risk:.0f}+${actual_risk:.0f}>${self.total_risk_budget*self.state.balance:.0f})")
+                return
+            res = self.executor.open(sym, sig["direction"], lot, stop0)
+            if res is None:
+                events.append(f"SKIP {sym}/{name}: order rejected")
+                return
+            pos["ticket"], pos["lot"], pos["entry_price"], pos["risk"] = (
+                res["ticket"], res["lot"], res["price"], actual_risk)
+            events.append(f"OPEN {sym}/{name} {sig['direction']} {res['lot']}lot @ {res['price']:.2f} "
+                          f"risk ${actual_risk:.0f}" + (" [DRYRUN]" if res.get("dry_run") else ""))
+        else:
+            events.append(f"OPEN {sym}/{name} {sig['direction']} @ {entry:.2f}")
+        self.state.positions[sym][name] = pos
 
     def _manage(self, sym: str, name: str, brick: Brick, tf, events: list[str]) -> None:
         pos = self.state.positions[sym][name]
         d = 1 if pos["direction"] == "BUY" else -1
         last = datetime.fromisoformat(pos["last_bar_time"])
+        prev_stop = pos["stop_loss"]
         for bar in tf:
             if bar.time <= last:
                 continue
@@ -143,9 +190,12 @@ class PortfolioLiveTrader:
                 pos["stop_loss"] = min(pos["stop_loss"], pos["peak"] + pos["atr"] * pos["trail"])
                 hit = bar.high >= pos["stop_loss"]
             pos["last_bar_time"] = bar.time.isoformat()
-            if hit:
+            if hit and self.executor is None:  # paper: we own the exit
                 self._close(sym, name, pos["stop_loss"], bar.time, events)
                 return
+        # live: the broker-side stop owns the exit; just keep it trailed up
+        if self.executor is not None and pos.get("ticket") and pos["stop_loss"] != prev_stop:
+            self.executor.modify_stop(sym, pos["ticket"], pos["stop_loss"])
 
     def _close(self, sym: str, name: str, exit_price: float, exit_time: datetime, events: list[str]) -> None:
         pos = self.state.positions[sym].pop(name)
@@ -153,12 +203,25 @@ class PortfolioLiveTrader:
         sd = abs(pos["entry_price"] - pos["stop0"])
         r = (exit_price - pos["entry_price"]) * d / sd if sd else 0.0
         pnl = self.state.balance * self.risk_pct * r
-        self.state.balance += pnl
-        self.state.day_pnl += pnl
-        self.state.peak = max(self.state.peak, self.state.balance)
+        if self.executor is None:  # paper: our sim balance tracks P&L
+            self.state.balance += pnl
+            self.state.day_pnl += pnl
+            self.state.peak = max(self.state.peak, self.state.balance)
+        # live: real account balance (synced in evaluate) is authoritative — don't double-count
         self.state.closed.append({"symbol": sym, "brick": name, "direction": pos["direction"],
                                   "exit_time": exit_time.isoformat(), "r": round(r, 2), "pnl": round(pnl, 2)})
         events.append(f"CLOSE {sym}/{name} {pos['direction']} R={r:+.2f} ${pnl:+.0f}")
+
+    def _reconcile(self, events: list[str]) -> None:
+        """Live: book any position the broker already closed (stop hit between cycles)."""
+        live = self.executor.open_tickets()
+        for sym, bricks in list(self.state.positions.items()):
+            for name, pos in list(bricks.items()):
+                tk = pos.get("ticket")
+                if tk and tk not in live:
+                    # broker closed it at/near the trailed stop — record at that level
+                    self._close(sym, name, pos["stop_loss"], datetime.now(timezone.utc), events)
+                    events[-1] += " [broker-closed]"
 
     def status(self, events: list[str] | None = None) -> dict:
         opens = sum(len(v) for v in self.state.positions.values())
@@ -179,8 +242,22 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     p.add_argument("--status-path", default=DEFAULT_STATUS)
     p.add_argument("--state-path", default=DEFAULT_STATE)
     p.add_argument("--interval-seconds", type=int, default=0)
+    p.add_argument("--execution", choices=["paper", "mt5_dryrun", "mt5"], default="paper",
+                   help="paper=sim only; mt5_dryrun=compute real lots/orders but DON'T send; mt5=REAL orders")
+    p.add_argument("--total-risk-budget", type=float, default=0.005, help="live: max total open risk (0.005=0.5%)")
+    p.add_argument("--max-concurrent", type=int, default=10, help="live: cap on simultaneous positions")
     args = p.parse_args(argv)
-    trader = PortfolioLiveTrader(risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path)
+
+    executor = None
+    if args.execution != "paper":
+        from xauusd_system.research.portfolio_mt5_executor import MT5Executor
+        executor = MT5Executor(dry_run=(args.execution == "mt5_dryrun"))
+        mode = "DRY-RUN (no real orders)" if args.execution == "mt5_dryrun" else "*** REAL MT5 ORDERS ***"
+        print(f"[execution] {mode} | budget {args.total_risk_budget*100:.2f}% / {args.max_concurrent} = "
+              f"{args.total_risk_budget/args.max_concurrent*100:.3f}% per trade", flush=True)
+    trader = PortfolioLiveTrader(risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path,
+                                 executor=executor, total_risk_budget=args.total_risk_budget,
+                                 max_concurrent=args.max_concurrent)
 
     def _cycle() -> None:
         st = trader.evaluate()
