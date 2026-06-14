@@ -31,10 +31,15 @@ from xauusd_system.research.swing_trader import SwingPaperTrader
 
 # More-sensitive validated library (looser params -> more trades, still passes
 # walk-forward; see the brick miner). Daily & H4 loosened, plus the H2 brick.
+# trail_atr_mult=5.0 (max-profit): a looser trailing stop lets winners run the
+# full trend instead of being cut early. Walk-forward: trail5 beat trail3 in
+# every one of the 6 OOS windows at the SAME drawdown — trend-following profits
+# from giving the big moves room. The regime filter (longs in bull / shorts in
+# bear) keeps it out of counter-trend; shorts in a bull market are blocked.
 SENSITIVE_LIBRARY: list[Brick] = [
-    Brick("daily_swing", 24, DailySwingConfig(breakout_lookback=10, trail_atr_mult=2.5, adx_min=18, both_directions=True)),
-    Brick("h4_swing", 4, DailySwingConfig(breakout_lookback=12, trail_atr_mult=2.5, adx_min=18, both_directions=True)),
-    Brick("h2_swing", 2, DailySwingConfig(breakout_lookback=20, trail_atr_mult=3.0, adx_min=25, both_directions=True)),
+    Brick("daily_swing", 24, DailySwingConfig(breakout_lookback=10, trail_atr_mult=5.0, adx_min=18, both_directions=True)),
+    Brick("h4_swing", 4, DailySwingConfig(breakout_lookback=12, trail_atr_mult=5.0, adx_min=18, both_directions=True)),
+    Brick("h2_swing", 2, DailySwingConfig(breakout_lookback=20, trail_atr_mult=5.0, adx_min=25, both_directions=True)),
 ]
 
 

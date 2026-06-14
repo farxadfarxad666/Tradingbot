@@ -110,6 +110,7 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     p.add_argument("--balance", type=float, default=50_000.0)
     p.add_argument("--ftmo-safe", action="store_true", help="Daily+H4 only (drawdown <10%)")
     p.add_argument("--unified", action="store_true", help="swing edge + agent risk gates (sensitive bricks)")
+    p.add_argument("--no-council", action="store_true", help="max-profit: disable the agent council (it filters winners on sensitive)")
     p.add_argument("--interval-seconds", type=int, default=0, help="0 = run once and exit")
     args = p.parse_args(argv)
 
@@ -118,7 +119,10 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     if args.unified:
         from xauusd_system.research.unified_swing_trader import build_unified_trader
 
-        trader = build_unified_trader(risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path)
+        trader = build_unified_trader(
+            risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path,
+            enable_council=not args.no_council,
+        )
     else:
         trader = build_trader(ftmo_safe=args.ftmo_safe, risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path)
 
