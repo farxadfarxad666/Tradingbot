@@ -23,14 +23,23 @@ from datetime import datetime, timedelta
 from xauusd_system.indicators import ema
 from xauusd_system.models import Candle
 from xauusd_system.research import db
-from xauusd_system.research.daily_swing import resample_daily
-from xauusd_system.research.swing_ensemble import run_ensemble
+from xauusd_system.research.daily_swing import DailySwingConfig, resample_daily
+from xauusd_system.research.swing_ensemble import Brick, run_ensemble
 from xauusd_system.research.unified_swing_trader import SENSITIVE_LIBRARY
 
 # Validated trend markets (have a trend edge AND low correlation with gold).
 DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "SP500"]
 # Rough round-trip spread as a fraction of price, per instrument.
 DEFAULT_SPREAD_PCT = {"GOLD": 0.00015, "BTCUSD": 0.0005, "SP500": 0.0002, "SILVER": 0.0003}
+
+# Portfolio trades FOUR timeframes: the sensitive D1/H4/H2 set + an H1 breakout
+# brick. Adding H1 RAISES net profit (3-instrument backtest +$149k -> +$259k
+# @0.5%, DD 12.6% -> 16.5%, still <20%) — more uncorrelated source bars, NOT
+# signal filtering, is what grows a trend book. (Filtering by ADX strength cut
+# profit ~75%; weak-trend early entries carry the asymmetry.)
+PORTFOLIO_LIBRARY = list(SENSITIVE_LIBRARY) + [
+    Brick("h1_swing", 1, DailySwingConfig(breakout_lookback=24, trail_atr_mult=5.0, adx_min=25, both_directions=True)),
+]
 
 
 @dataclass
@@ -67,14 +76,15 @@ def _regime_ok_fn(m15: list[Candle]):
     return ok
 
 
-def instrument_trades(symbol: str, *, spread_pct: float | None = None, candles_provider=db.load_ohlc) -> list[PortfolioTrade]:
+def instrument_trades(symbol: str, *, spread_pct: float | None = None, candles_provider=db.load_ohlc,
+                      bricks=None) -> list[PortfolioTrade]:
     """Run the swing system on one instrument; return trades as R-multiples."""
     m15 = candles_provider(symbol, "M15")
     if len(m15) < 5000:
         return []
     spread = DEFAULT_SPREAD_PCT.get(symbol, 0.0003) if spread_pct is None else spread_pct
     regime_ok = _regime_ok_fn(m15)
-    pairs = run_ensemble(m15, SENSITIVE_LIBRARY, from_date=m15[0].time.date().isoformat(), to_date=m15[-1].time.date().isoformat())
+    pairs = run_ensemble(m15, bricks or PORTFOLIO_LIBRARY, from_date=m15[0].time.date().isoformat(), to_date=m15[-1].time.date().isoformat())
     out: list[PortfolioTrade] = []
     for _, t in pairs:
         if not regime_ok(t.entry_time, t.direction):
