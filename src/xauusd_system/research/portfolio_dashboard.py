@@ -18,7 +18,7 @@ from pathlib import Path
 from xauusd_system.research.portfolio_breakout_monitor import proximity_report
 
 # live config (matches the running trader launch flags)
-RISK_BUDGET_PCT = 2.0
+RISK_BUDGET_PCT = 1.0
 MAX_PER_SYMBOL = 2
 DAILY_LIMIT_PCT = 5.0
 TOTAL_LIMIT_PCT = 10.0
@@ -201,7 +201,7 @@ th{{color:#94a3b8;font-weight:600;font-size:11px;text-transform:uppercase}}
 {closed_rows()}</table></div>
 
 <div class="panel"><h2>⚙️ Конфигурация</h2>
-<div>{''.join(f'<span class="chip">{x}</span>' for x in ['GOLD','BTCUSD','SP500','NAS100','NATGAS','JP225'])}</div>
+<div>{''.join(f'<span class="chip">{x}</span>' for x in ['GOLD','BTCUSD','NATGAS','JP225'])}</div>
 <div style="margin-top:10px;color:#94a3b8;font-size:12px">Риск-бюджет {RISK_BUDGET_PCT:.0f}% total (делёный) · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% / всего −{TOTAL_LIMIT_PCT:.0f}% · стопы на брокере · трейлинг 5×ATR</div>
 </div>
 </body></html>"""
