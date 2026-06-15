@@ -28,6 +28,7 @@ from xauusd_system.research.swing_ensemble import Brick
 _SENIOR = {"daily_swing", "h4_swing", "h2_swing"}
 DEFAULT_STATUS = "data/runtime/portfolio_trader_status.json"
 DEFAULT_STATE = "data/runtime/portfolio_trader_state.json"
+DEFAULT_SYNC_STATUS = "data/runtime/portfolio_sync_status.json"
 
 
 @dataclass
@@ -40,14 +41,24 @@ class PortfolioState:
     day_pnl: float = 0.0
     day_start_balance: float = 50_000.0
     caught_up: bool = False  # one-shot: entered already-running trends on launch
+    last_entry: dict = field(default_factory=dict)  # "sym/brick" -> bar_time (no same-bar re-entry)
+    kill_latched: bool = False  # kill-switch tripped + flattened; blocks new entries
+    kill_reason: str = ""       # "daily" (resets next day) | "total" (permanent)
 
 
 def _regime(m15) -> int:
-    d = resample_daily(m15)
+    d = resample_daily(m15)[:-1]  # drop the still-forming current day (no repaint)
     if len(d) < 200:
         return 0
     c = [x.close for x in d]
     return 1 if ema(c, 50)[-1] > ema(c, 200)[-1] else -1
+
+
+def _closed(tf):
+    """Drop the still-forming last bucket so signals/stops use CLOSED bars only.
+    The M15 feed always includes the current (forming) bar, so the last resampled
+    bucket is always the in-progress period — evaluating it would repaint."""
+    return tf[:-1] if len(tf) > 1 else []
 
 
 class PortfolioLiveTrader:
@@ -55,9 +66,12 @@ class PortfolioLiveTrader:
                  daily_stop_pct: float = 0.05, total_stop_pct: float = 0.10,
                  bricks: list[Brick] | None = None, state_path: str | Path = DEFAULT_STATE,
                  executor=None, total_risk_budget: float = 0.005, max_concurrent: int = 10,
-                 catch_up: bool = False, max_per_symbol: int = 0) -> None:
+                 catch_up: bool = False, max_per_symbol: int = 0,
+                 sync_status_path: str = DEFAULT_SYNC_STATUS, stale_seconds: int = 900) -> None:
         self.symbols = symbols or DEFAULT_SYMBOLS
         self.catch_up = catch_up
+        self.sync_status_path = sync_status_path
+        self.stale_seconds = stale_seconds
         self.max_per_symbol = max_per_symbol  # 0 = unlimited; e.g. 2 = max 2 timeframes/instrument
         # paper mode keeps risk_pct; live mode divides a 0.5% TOTAL budget across
         # up to max_concurrent positions so aggregate open risk never exceeds it.
@@ -72,13 +86,13 @@ class PortfolioLiveTrader:
         self.state = self._load(balance)
 
     def _load(self, balance: float) -> PortfolioState:
-        if self.state_path.exists():
-            try:
-                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-                return PortfolioState(**raw)
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                pass
-        return PortfolioState(balance=balance, peak=balance)
+        if not self.state_path.exists():
+            return PortfolioState(balance=balance, peak=balance)  # cold start
+        # A corrupt state file must NOT silently reset (that would erase the day's
+        # drawdown and unblock the daily kill-switch). Refuse to trade instead.
+        raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        known = {f for f in PortfolioState.__dataclass_fields__}
+        return PortfolioState(**{k: v for k, v in raw.items() if k in known})
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +103,35 @@ class PortfolioLiveTrader:
 
     def _day_blocked(self) -> bool:
         return self.state.day_pnl <= -self.daily_stop_pct * self.state.balance
+
+    def _data_stale(self) -> bool:
+        """True if the MT5->Postgres sync has gone quiet — don't open on old prices."""
+        p = Path(self.sync_status_path)
+        if not p.exists():
+            return True
+        try:
+            ts = datetime.fromisoformat(json.loads(p.read_text(encoding="utf-8"))["updated_at"])
+        except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError):
+            return True
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - ts).total_seconds() > self.stale_seconds
+
+    def _enforce_kill_switch(self, events: list[str]) -> None:
+        """On a daily/total limit breach: market-close EVERYTHING and latch off.
+        Blocking new entries alone lets open positions bleed past the limit."""
+        if self.executor is None or self.state.kill_latched:
+            return
+        reason = "total" if self._halted() else ("daily" if self._day_blocked() else "")
+        if not reason:
+            return
+        n = self.executor.close_all()
+        for sym, bricks in list(self.state.positions.items()):
+            for name, pos in list(bricks.items()):
+                self._close(sym, name, pos["stop_loss"], datetime.now(timezone.utc), events)
+        self.state.kill_latched = True
+        self.state.kill_reason = reason
+        events.append(f"KILL-SWITCH ({reason}): flattened {n} positions, trading halted")
 
     def evaluate(self, *, now: datetime | None = None) -> dict:
         events: list[str] = []
@@ -104,9 +147,16 @@ class PortfolioLiveTrader:
             self.state.day = today
             self.state.day_pnl = 0.0
             self.state.day_start_balance = self.state.balance
+            if self.state.kill_reason == "daily":  # daily latch clears on a new day
+                self.state.kill_latched = False
+                self.state.kill_reason = ""
         if self.executor is not None:
             self.state.day_pnl = self.state.balance - self.state.day_start_balance
-        if self.catch_up and not self.state.caught_up:
+            self._enforce_kill_switch(events)
+        stale = self._data_stale() if self.executor is not None else False
+        if stale:
+            events.append("data stale — managing only, no new entries")
+        if self.catch_up and not self.state.caught_up and not stale:
             self._catch_up(events)
             self.state.caught_up = True
         for sym in self.symbols:
@@ -120,14 +170,16 @@ class PortfolioLiveTrader:
             regime = _regime(m15)
             self.state.positions.setdefault(sym, {})
             for name, brick in self.bricks.items():
-                tf = resample_timeframe(m15, brick.timeframe_hours)
+                tf = _closed(resample_timeframe(m15, brick.timeframe_hours))  # CLOSED bars only
                 if not tf:
                     continue
                 if name in self.state.positions[sym]:
                     self._manage(sym, name, brick, tf, events)
-                if name not in self.state.positions[sym]:
+                if name not in self.state.positions[sym] and not stale:
                     sig = latest_entry_signal(tf, brick.config)
-                    if sig and self._allow(sym, name, sig, regime):
+                    key = f"{sym}/{name}"
+                    if sig and self.state.last_entry.get(key) != sig["bar_time"] \
+                            and self._allow(sym, name, sig, regime):
                         self._open(sym, name, brick, sig, events)
         self._save()
         return self.status(events)
@@ -136,7 +188,7 @@ class PortfolioLiveTrader:
         return sum(len(v) for v in self.state.positions.values())
 
     def _allow(self, sym: str, name: str, sig: dict, regime: int) -> bool:
-        if self._halted() or self._day_blocked():
+        if self.state.kill_latched or self._halted() or self._day_blocked():
             return False
         if self.executor is not None and self._open_count() >= self.max_concurrent:
             return False  # cap concurrent positions so total risk stays within budget
@@ -179,33 +231,47 @@ class PortfolioLiveTrader:
                 res["ticket"], res["lot"], res["price"], actual_risk)
             events.append(f"OPEN {sym}/{name} {sig['direction']} {res['lot']}lot @ {res['price']:.2f} "
                           f"risk ${actual_risk:.0f}" + (" [DRYRUN]" if res.get("dry_run") else ""))
-        else:
-            events.append(f"OPEN {sym}/{name} {sig['direction']} @ {entry:.2f}")
+            self.state.positions[sym][name] = pos
+            self.state.last_entry[f"{sym}/{name}"] = sig["bar_time"]
+            self._save()  # persist the ticket immediately — a crash now must not orphan it
+            return
+        events.append(f"OPEN {sym}/{name} {sig['direction']} @ {entry:.2f}")
         self.state.positions[sym][name] = pos
+        self.state.last_entry[f"{sym}/{name}"] = sig["bar_time"]
 
     def _manage(self, sym: str, name: str, brick: Brick, tf, events: list[str]) -> None:
         pos = self.state.positions[sym][name]
         d = 1 if pos["direction"] == "BUY" else -1
         last = datetime.fromisoformat(pos["last_bar_time"])
-        prev_stop = pos["stop_loss"]
+        new_stop = pos["stop_loss"]  # candidate; only committed once confirmed
         for bar in tf:
             if bar.time <= last:
                 continue
             if d == 1:
                 pos["peak"] = max(pos["peak"], bar.high)
-                pos["stop_loss"] = max(pos["stop_loss"], pos["peak"] - pos["atr"] * pos["trail"])
-                hit = bar.low <= pos["stop_loss"]
+                new_stop = max(new_stop, pos["peak"] - pos["atr"] * pos["trail"])
+                hit = bar.low <= new_stop
             else:
                 pos["peak"] = min(pos["peak"], bar.low)
-                pos["stop_loss"] = min(pos["stop_loss"], pos["peak"] + pos["atr"] * pos["trail"])
-                hit = bar.high >= pos["stop_loss"]
+                new_stop = min(new_stop, pos["peak"] + pos["atr"] * pos["trail"])
+                hit = bar.high >= new_stop
             pos["last_bar_time"] = bar.time.isoformat()
-            if hit and self.executor is None:  # paper: we own the exit
-                self._close(sym, name, pos["stop_loss"], bar.time, events)
+            if hit:
+                if self.executor is None:  # paper: we own the exit
+                    pos["stop_loss"] = new_stop
+                    self._close(sym, name, new_stop, bar.time, events)
+                else:  # live: our trail is hit — close at market (broker stop may be lower)
+                    if self.executor.close(sym, pos["ticket"], pos["lot"], pos["direction"]):
+                        self._close(sym, name, new_stop, bar.time, events)
+                        self._save()
                 return
-        # live: the broker-side stop owns the exit; just keep it trailed up
-        if self.executor is not None and pos.get("ticket") and pos["stop_loss"] != prev_stop:
-            self.executor.modify_stop(sym, pos["ticket"], pos["stop_loss"])
+        # no exit: push the trailed stop to the broker; only commit locally if it took
+        # (else keep the old stop so the next cycle retries the modify)
+        if self.executor is None:
+            pos["stop_loss"] = new_stop
+        elif pos.get("ticket") and new_stop != pos["stop_loss"]:
+            if self.executor.modify_stop(sym, pos["ticket"], new_stop):
+                pos["stop_loss"] = new_stop
 
     def _close(self, sym: str, name: str, exit_price: float, exit_time: datetime, events: list[str]) -> None:
         pos = self.state.positions[sym].pop(name)
@@ -285,7 +351,8 @@ class PortfolioLiveTrader:
             "status": "portfolio-live-trader", "balance": round(self.state.balance, 2),
             "open_positions": opens, "closed_count": len(self.state.closed),
             "drawdown_pct": round(dd, 2), "day_pnl": round(self.state.day_pnl, 2),
-            "halted": self._halted(), "updated_at": datetime.now(timezone.utc).isoformat(),
+            "halted": self._halted(), "kill_latched": self.state.kill_latched,
+            "kill_reason": self.state.kill_reason, "updated_at": datetime.now(timezone.utc).isoformat(),
             "events": events or [],
         }
 
