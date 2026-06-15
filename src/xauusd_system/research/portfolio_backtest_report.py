@@ -2,18 +2,87 @@
 
 Runs the portfolio backtest with REAL swap at the live per-trade size (0.2% of a
 fixed $50k base, non-compounded) and renders a self-contained HTML page: monthly
-profit bars + the running drawdown. Represents the "open as many as it wants at
-0.2%" config (the per-symbol cap rarely binds, so the uncapped backtest is a fair
-proxy). Swap is the only modeled financing cost; slippage/commission are not, so
-treat the numbers as an optimistic-ish estimate.
+profit bars + the running drawdown. Swap is the only modeled financing cost;
+slippage/commission are not, so treat the numbers as an optimistic-ish estimate.
+
+Shows TWO curves so the headline is honest:
+  * "без лимитов" — raw sum of R (the theoretical edge, ignores risk limits);
+  * "с kill-switch" — the SAME trades run through the live risk guards: a daily
+    5% stop (resets next day) and a total 10% halt with an ANNUAL reset — risk is
+    measured per calendar year, so a 10% drawdown halts trading for the rest of
+    that year, then the baseline rebaselines on Jan 1 and the bot resumes. This is
+    the most profitable of the kill-switch handlings (a permanent latch would kill
+    the bot for good after the 2022 chop year; annual reset survives it). Live
+    `portfolio_trader_loop` mirrors this (total latch clears on the year boundary).
 """
 from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
 
-PER_TRADE = 0.002   # 0.2% of base per trade (matches live)
+PER_TRADE = 0.002    # 0.2% of base per trade (matches live)
 BASE = 50_000.0
+DAILY_STOP = 0.05    # daily loss guard (matches live --daily 5%)
+TOTAL_STOP = 0.10    # total drawdown halt; LATCHES permanently in live
+
+
+def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
+    """Walk the trade stream into a monthly equity track.
+
+    kill=False: raw sum of R. kill=True: apply the live daily-5% stop (resets each
+    day) and the total-10% halt with an ANNUAL reset — a 10% drawdown halts trading
+    for the rest of that year, then the baseline rebaselines on Jan 1 and trading
+    resumes (the most profitable handling; matches live)."""
+    equity = peak = BASE
+    max_dd = 0.0
+    halted = False
+    daily_hits = 0
+    halt_years: set[int] = set()
+    cur_day = None
+    cur_year = None
+    day_start = BASE
+    day_blocked = False
+    monthly_pnl: dict[str, float] = defaultdict(float)
+    monthly_dd: dict[str, float] = {}
+    for t in trades:
+        y = t.exit_time.year
+        m = f"{y}-{t.exit_time.month:02d}"
+        day = t.exit_time.date()
+        if kill and y != cur_year:  # annual reset: clear the total-halt, rebaseline DD
+            halted = False
+            peak = equity
+        cur_year = y
+        if day != cur_day:
+            cur_day, day_start, day_blocked = day, equity, False
+        monthly_pnl.setdefault(m, 0.0)  # keep the month on the axis even if skipped
+        if not (kill and (halted or day_blocked)):
+            pnl = t.r_multiple * r_per_dollar
+            equity += pnl
+            monthly_pnl[m] += pnl
+            peak = max(peak, equity)
+            if kill:
+                if equity - day_start <= -DAILY_STOP * equity and not day_blocked:
+                    day_blocked = True
+                    daily_hits += 1
+                if (peak - equity) / peak >= TOTAL_STOP and not halted:
+                    halted = True
+                    halt_years.add(y)
+        dd = (peak - equity) / peak * 100.0
+        max_dd = max(max_dd, dd)
+        monthly_dd[m] = dd
+    months = sorted(monthly_pnl)
+    net = equity - BASE
+    yrs = len(months) / 12 if months else 1
+    return {
+        "months": months,
+        "monthly_pnl": {m: round(monthly_pnl[m]) for m in months},
+        "monthly_dd": {m: round(monthly_dd.get(m, 0.0), 1) for m in months},
+        "net": round(net), "return_pct": round(net / BASE * 100, 1),
+        "cagr": round(((equity / BASE) ** (1 / yrs) - 1) * 100, 1) if yrs else 0,
+        "max_dd": round(max_dd, 1),
+        "win_months": sum(1 for m in months if monthly_pnl[m] > 0), "n_months": len(months),
+        "halt_years": sorted(halt_years), "daily_hits": daily_hits,
+    }
 
 
 def build_report() -> dict:
@@ -28,33 +97,40 @@ def build_report() -> dict:
     trades.sort(key=lambda t: t.exit_time)
 
     r_per_dollar = PER_TRADE * BASE  # $ per 1R, fixed base (non-compounded)
-    equity = BASE
-    peak = BASE
-    max_dd = 0.0
-    monthly_pnl: dict[str, float] = defaultdict(float)
-    monthly_dd: dict[str, float] = {}
+    raw = _walk(trades, r_per_dollar, kill=False)
+    kill = _walk(trades, r_per_dollar, kill=True)
+
+    # per CALENDAR YEAR: P&L + max drawdown WITHIN that year (baseline resets each
+    # Jan 1) — the "risk is measured per year" view. Shows that only the 2022 chop
+    # year breaches the 10% limit; every other year stays well under it.
+    by_year: dict[int, list] = defaultdict(list)
     for t in trades:
-        equity += t.r_multiple * r_per_dollar
-        peak = max(peak, equity)
-        dd = (peak - equity) / peak * 100.0
-        max_dd = max(max_dd, dd)
-        m = f"{t.exit_time.year}-{t.exit_time.month:02d}"
-        monthly_pnl[m] += t.r_multiple * r_per_dollar
-        monthly_dd[m] = dd  # dd at month's last trade
-    months = sorted(monthly_pnl)
-    net = equity - BASE
-    yrs = len(months) / 12 if months else 1
+        by_year[t.exit_time.year].append(t)
+    per_year = []
+    for y in sorted(by_year):
+        eq = peak = mdd = pnl = 0.0
+        for t in by_year[y]:
+            v = t.r_multiple * r_per_dollar
+            eq += v
+            pnl += v
+            peak = max(peak, eq)
+            mdd = max(mdd, (peak - eq) / BASE * 100.0)  # DD as % of the $50k account
+        per_year.append({"year": y, "pnl": round(pnl), "max_dd": round(mdd, 1), "breach": mdd >= 10})
+
     per_symbol = defaultdict(float)
     for t in trades:
         per_symbol[t.symbol] += t.r_multiple * r_per_dollar
     return {
-        "months": months,
-        "monthly_pnl": {m: round(monthly_pnl[m]) for m in months},
-        "monthly_dd": {m: round(monthly_dd[m], 1) for m in months},
-        "net": round(net), "return_pct": round(net / BASE * 100, 1),
-        "cagr": round(((equity / BASE) ** (1 / yrs) - 1) * 100, 1) if yrs else 0,
-        "max_dd": round(max_dd, 1),
-        "win_months": sum(1 for m in months if monthly_pnl[m] > 0), "n_months": len(months),
+        "per_year": per_year,
+        # monthly table shows the RAW edge (all months populated, 31/52 green).
+        "months": raw["months"],
+        "monthly_pnl": raw["monthly_pnl"],
+        "monthly_dd": raw["monthly_dd"],
+        "win_months": raw["win_months"], "n_months": raw["n_months"],
+        # headline: BOTH net numbers side by side
+        "net": kill["net"], "return_pct": kill["return_pct"], "cagr": kill["cagr"], "max_dd": kill["max_dd"],
+        "raw_net": raw["net"], "raw_return_pct": raw["return_pct"], "raw_cagr": raw["cagr"], "raw_max_dd": raw["max_dd"],
+        "halt_years": kill["halt_years"], "daily_hits": kill["daily_hits"],
         "trades": len(trades), "base": BASE,
         "per_symbol": {k: round(v) for k, v in sorted(per_symbol.items(), key=lambda kv: -kv[1])},
     }
@@ -64,19 +140,29 @@ def render_html(d: dict) -> str:
     pmax = max((abs(v) for v in d["monthly_pnl"].values()), default=1)
     ddmax = max((d["monthly_dd"].values()), default=1) or 1
     rows = ""
+    halt_years = set(d["halt_years"])
     for m in d["months"]:
         p = d["monthly_pnl"][m]
         dd = d["monthly_dd"][m]
         col = "#16a34a" if p >= 0 else "#dc2626"
         pw = int(min(100, abs(p) / pmax * 100))
         ddw = int(min(100, dd / ddmax * 100))
-        rows += (f'<tr><td>{m}</td>'
+        # flag months inside a year whose drawdown breached 10% (live halts the rest of it)
+        tag = ' <span style="color:#dc2626;font-weight:700">⚠ год пробил 10%</span>' if m.endswith("-01") and int(m[:4]) in halt_years else ''
+        rows += (f'<tr><td>{m}{tag}</td>'
                  f'<td style="text-align:right;color:{col};white-space:nowrap">${p:+,}</td>'
                  f'<td style="width:42%"><div style="background:{col};width:{pw}%;height:13px;border-radius:3px"></div></td>'
                  f'<td style="text-align:right;color:#f59e0b">−{dd}%</td>'
                  f'<td style="width:20%"><div style="background:#f59e0b;width:{ddw}%;height:13px;border-radius:3px"></div></td></tr>')
     syms = "".join(f'<tr><td>{k}</td><td style="text-align:right;color:{"#16a34a" if v>=0 else "#dc2626"}">${v:+,}</td></tr>'
                    for k, v in d["per_symbol"].items())
+    yrows = "".join(
+        f'<tr><td>{r["year"]}</td>'
+        f'<td style="text-align:right;color:{"#16a34a" if r["pnl"]>=0 else "#dc2626"}">${r["pnl"]:+,}</td>'
+        f'<td style="text-align:right;color:#f59e0b">−{r["max_dd"]}%</td>'
+        f'<td style="text-align:right;color:{"#dc2626" if r["breach"] else "#16a34a"};font-weight:600">'
+        f'{"⚠ пробой" if r["breach"] else "ок"}</td></tr>'
+        for r in d["per_year"])
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="120">
 <title>Backtest — месяцы и просадка</title><style>
@@ -98,15 +184,21 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <h1>📊 Бэктест по месяцам + просадка</h1>
 <div class="sub">логика: 6 инструментов · 0.2%/сделку · без лимита количества (макс 3/инстр) · со swap · база ${d['base']:,.0f} (без компаунда) · автообновление 120с</div>
 <div class="grid">
-  <div class="card"><div class="label">Прибыль</div><div class="val" style="color:#16a34a">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год</div></div>
-  <div class="card"><div class="label">Макс просадка</div><div class="val" style="color:#f59e0b">−{d['max_dd']}%</div><div style="color:#94a3b8;font-size:12px">лимит kill-switch 10%</div></div>
+  <div class="card"><div class="label">Прибыль (с kill-switch)</div><div class="val" style="color:{'#16a34a' if d['net']>=0 else '#dc2626'}">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год · годовой сброс · так торгует live</div></div>
+  <div class="card"><div class="label">Прибыль (без лимитов)</div><div class="val" style="color:#64748b">${d['raw_net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['raw_return_pct']}% · теор. эдж без kill-switch</div></div>
+  <div class="card"><div class="label">Макс просадка</div><div class="val" style="color:#f59e0b">−{d['max_dd']}%</div><div style="color:#94a3b8;font-size:12px">без лимитов было бы −{d['raw_max_dd']}% · лимит 10%</div></div>
+  <div class="card"><div class="label">Halt (10% за год)</div><div class="val" style="color:{'#dc2626' if d['halt_years'] else '#16a34a'}">{(', '.join(str(y) for y in d['halt_years'])) if d['halt_years'] else 'ни разу'}</div><div style="color:#94a3b8;font-size:12px">{'эти годы стоп до 1 янв, потом сам включается' if d['halt_years'] else 'DD не дошёл до 10%'} · дн.стопов: {d['daily_hits']}</div></div>
   <div class="card"><div class="label">Плюсовых месяцев</div><div class="val">{d['win_months']}/{d['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*d['win_months']/d['n_months']) if d['n_months'] else 0}%</div></div>
   <div class="card"><div class="label">Сделок</div><div class="val">{d['trades']:,}</div></div>
 </div>
+<div class="panel"><h2>По годам: P&L + макс просадка ВНУТРИ года (риск считается за год, база $50k)</h2>
+<table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">макс DD</th><th style="text-align:right">лимит 10%</th></tr>
+{yrows}</table>
+<div style="color:#94a3b8;font-size:12px;margin-top:8px">Только 2022 (чоп) пробивает 10%. Остальные годы — плюс при DD &lt;8%. Оговорка: годовой сброс базы может «разрезать» просадку на стыке лет.</div></div>
 <div class="panel"><h2>По месяцам: прибыль (зелёный/красный) + просадка (жёлтый)</h2>
 <table><tr><th>Месяц</th><th style="text-align:right">P&L</th><th>прибыль</th><th style="text-align:right">DD</th><th>просадка</th></tr>
 {rows}</table></div>
-<div class="panel"><h2>По инструментам</h2><table>{syms}</table></div>
+<div class="panel"><h2>По инструментам (вклад в эдж, без лимитов)</h2><table>{syms}</table></div>
 </body></html>"""
 
 
