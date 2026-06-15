@@ -76,39 +76,37 @@ class MT5Executor:
         return mt5.ORDER_FILLING_RETURN
 
     # --------------------------------------------------------------- sizing
-    def lot_for(self, symbol: str, entry: float, stop: float, risk_money: float) -> float | None:
-        """Lot whose loss at `stop` equals `risk_money`, clamped to broker limits."""
+    def _loss_per_lot(self, symbol: str, entry: float, stop: float, direction: str) -> float | None:
+        """Authoritative loss of ONE lot stopped out at `stop`, in account
+        currency. Uses MT5 order_calc_profit — correct for every instrument
+        including JPY-quoted ones (manual tick_value math is wrong for those)."""
         mt5 = self._ensure()
         ms = self.mt5_symbol(symbol)
         mt5.symbol_select(ms, True)
-        info = mt5.symbol_info(ms)
-        if info is None:
+        otype = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
+        profit = mt5.order_calc_profit(otype, ms, 1.0, float(entry), float(stop))
+        if profit is None:
             return None
-        tick_size = info.trade_tick_size or info.point
-        tick_value = info.trade_tick_value
-        sd = abs(entry - stop)
-        if sd <= 0 or tick_value <= 0 or tick_size <= 0:
-            return None
-        loss_per_lot = sd / tick_size * tick_value
-        if loss_per_lot <= 0:
+        return abs(profit)
+
+    def lot_for(self, symbol: str, entry: float, stop: float, risk_money: float,
+                direction: str = "BUY") -> float | None:
+        """Lot whose loss at `stop` equals `risk_money`, clamped to broker limits."""
+        mt5 = self._ensure()
+        info = mt5.symbol_info(self.mt5_symbol(symbol))
+        loss_per_lot = self._loss_per_lot(symbol, entry, stop, direction)
+        if info is None or not loss_per_lot or loss_per_lot <= 0:
             return None
         step = info.volume_step or 0.01
         lot = math.floor((risk_money / loss_per_lot) / step) * step
         lot = max(info.volume_min, min(info.volume_max, lot))
         return round(lot, 2)
 
-    def risk_for(self, symbol: str, entry: float, stop: float, lot: float) -> float:
+    def risk_for(self, symbol: str, entry: float, stop: float, lot: float,
+                 direction: str = "BUY") -> float:
         """Actual dollars at risk if `lot` is stopped out — accounts for min-lot floor."""
-        mt5 = self._ensure()
-        ms = self.mt5_symbol(symbol)
-        info = mt5.symbol_info(ms)
-        if info is None:
-            return 0.0
-        tick_size = info.trade_tick_size or info.point
-        tick_value = info.trade_tick_value
-        if tick_size <= 0:
-            return 0.0
-        return abs(entry - stop) / tick_size * tick_value * lot
+        loss_per_lot = self._loss_per_lot(symbol, entry, stop, direction)
+        return (loss_per_lot or 0.0) * lot
 
     # ---------------------------------------------------------------- orders
     def open(self, symbol: str, direction: str, lot: float, stop_price: float) -> dict | None:
