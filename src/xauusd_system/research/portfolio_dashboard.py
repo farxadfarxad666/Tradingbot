@@ -214,13 +214,56 @@ def generate(path: str | Path = "data/runtime/portfolio_dashboard.html") -> Path
     return out
 
 
+def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_dashboard.html") -> None:  # pragma: no cover
+    """Self-contained dashboard server: a background thread regenerates the HTML
+    (the only place that touches MT5/DB) while the HTTP handler only ever reads
+    the cached file — so a page request can never fail on MT5 contention."""
+    import http.server
+    import threading
+    import time
+
+    html_path = Path(path)
+
+    def _regen_loop() -> None:
+        while True:
+            try:
+                generate(html_path)
+            except Exception as exc:
+                print(f"dashboard regen error={type(exc).__name__}: {exc}", flush=True)
+            time.sleep(interval)
+
+    threading.Thread(target=_regen_loop, daemon=True).start()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            try:
+                body = html_path.read_text(encoding="utf-8").encode("utf-8")
+            except OSError:
+                body = b"<!doctype html><meta http-equiv=refresh content=3><h1>dashboard warming up...</h1>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # silence per-request logging
+            return
+
+    print(f"dashboard serving on http://localhost:{port}/  (regen every {interval}s)", flush=True)
+    http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
 def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     import argparse
     import time
 
-    p = argparse.ArgumentParser(description="Generate the live portfolio dashboard")
+    p = argparse.ArgumentParser(description="Generate / serve the live portfolio dashboard")
     p.add_argument("--loop", type=int, default=0, help="seconds between regenerations (0 = once)")
+    p.add_argument("--serve", type=int, default=0, help="serve the dashboard on this port (with --loop interval)")
     args = p.parse_args(argv)
+    if args.serve > 0:
+        serve(args.serve, args.loop or 120)
+        return
     if args.loop <= 0:
         print(f"dashboard -> {generate()}")
         return
