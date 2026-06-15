@@ -108,35 +108,100 @@ class MT5Executor:
         loss_per_lot = self._loss_per_lot(symbol, entry, stop, direction)
         return (loss_per_lot or 0.0) * lot
 
+    def _retry_codes(self, mt5) -> set:
+        return {mt5.TRADE_RETCODE_REQUOTE, mt5.TRADE_RETCODE_PRICE_CHANGED, mt5.TRADE_RETCODE_PRICE_OFF}
+
     # ---------------------------------------------------------------- orders
     def open(self, symbol: str, direction: str, lot: float, stop_price: float) -> dict | None:
-        """Send a market order with an attached stop. Returns dict with ticket/price."""
+        """Send a market order with an attached stop, retrying on requote.
+        Returns dict with ticket + ACTUAL filled price/volume (partial fills are
+        booked at their real size, not the intended lot)."""
         mt5 = self._ensure()
         ms = self.mt5_symbol(symbol)
         mt5.symbol_select(ms, True)
         info = mt5.symbol_info(ms)
-        tick = mt5.symbol_info_tick(ms)
-        if info is None or tick is None:
+        if info is None or mt5.symbol_info_tick(ms) is None:
             self.log.append(f"open {symbol}: no symbol/tick info")
             return None
-        price = tick.ask if direction == "BUY" else tick.bid
         otype = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
-        req = {
-            "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": float(lot), "type": otype,
-            "price": float(price), "sl": float(stop_price), "deviation": self.deviation,
-            "magic": self.magic, "comment": "portfolio", "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": self._filling(mt5, info),
-        }
         if self.dry_run:
+            tick = mt5.symbol_info_tick(ms)
+            price = tick.ask if direction == "BUY" else tick.bid
             self.log.append(f"DRYRUN open {symbol}/{ms} {direction} {lot}lot @~{price:.2f} sl {stop_price:.2f}")
             return {"dry_run": True, "ticket": None, "price": price, "lot": lot}
-        res = mt5.order_send(req)
-        if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
-            self.log.append(f"open {symbol} FAILED retcode={getattr(res,'retcode',None)} {mt5.last_error()}")
-            return None
-        ticket = self._newest_ticket(ms)
-        self.log.append(f"OPEN {symbol}/{ms} {direction} {lot}lot @ {res.price:.2f} sl {stop_price:.2f} #{ticket}")
-        return {"dry_run": False, "ticket": ticket, "price": float(res.price), "lot": float(lot)}
+        done = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1)}
+        last = None
+        for attempt in range(4):
+            tick = mt5.symbol_info_tick(ms)
+            price = tick.ask if direction == "BUY" else tick.bid
+            req = {
+                "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": float(lot), "type": otype,
+                "price": float(price), "sl": float(stop_price), "deviation": self.deviation + attempt * 10,
+                "magic": self.magic, "comment": "portfolio", "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": self._filling(mt5, info),
+            }
+            last = mt5.order_send(req)
+            if last is not None and last.retcode in done:
+                filled = float(last.volume) if getattr(last, "volume", 0) else float(lot)
+                ticket = self._position_ticket(last, ms)
+                tag = " PARTIAL" if last.retcode != mt5.TRADE_RETCODE_DONE else ""
+                self.log.append(f"OPEN{tag} {symbol}/{ms} {direction} {filled}lot @ {last.price:.2f} "
+                                f"sl {stop_price:.2f} #{ticket}")
+                return {"dry_run": False, "ticket": ticket, "price": float(last.price), "lot": filled}
+            if last is None or last.retcode not in self._retry_codes(mt5):
+                break  # non-retryable failure
+        self.log.append(f"open {symbol} FAILED retcode={getattr(last,'retcode',None)} {mt5.last_error()}")
+        return None
+
+    def close(self, symbol: str, ticket: int, volume: float, direction: str) -> bool:
+        """Market-close a position by ticket (opposite side), retrying on requote."""
+        mt5 = self._ensure()
+        ms = self.mt5_symbol(symbol)
+        if self.dry_run:
+            self.log.append(f"DRYRUN close {symbol} #{ticket} {volume}lot")
+            return True
+        info = mt5.symbol_info(ms)
+        otype = mt5.ORDER_TYPE_SELL if direction == "BUY" else mt5.ORDER_TYPE_BUY
+        done = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1)}
+        last = None
+        for attempt in range(4):
+            tick = mt5.symbol_info_tick(ms)
+            price = tick.bid if direction == "BUY" else tick.ask
+            req = {
+                "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": float(volume), "type": otype,
+                "position": int(ticket), "price": float(price), "deviation": self.deviation + attempt * 10,
+                "magic": self.magic, "comment": "portfolio-close", "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": self._filling(mt5, info),
+            }
+            last = mt5.order_send(req)
+            if last is not None and last.retcode in done:
+                self.log.append(f"CLOSE {symbol} #{ticket} {volume}lot @ {last.price:.2f}")
+                return True
+            if last is None or last.retcode not in self._retry_codes(mt5):
+                break
+        self.log.append(f"close {symbol} #{ticket} FAILED retcode={getattr(last,'retcode',None)} {mt5.last_error()}")
+        return False
+
+    def close_all(self) -> int:
+        """Market-close every position this strategy holds. Returns count closed."""
+        closed = 0
+        for tk, p in self.open_tickets().items():
+            direction = "BUY" if p.type == 0 else "SELL"
+            if self.close(p.symbol, tk, p.volume, direction):
+                closed += 1
+        return closed
+
+    def _position_ticket(self, res, ms: str) -> int | None:
+        """Resolve the position id from the send result (authoritative), with a
+        newest-magic-position fallback."""
+        mt5 = self._ensure()
+        try:
+            deals = mt5.history_deals_get(ticket=res.deal)
+            if deals:
+                return deals[0].position_id
+        except Exception:
+            pass
+        return self._newest_ticket(ms)
 
     def _newest_ticket(self, ms: str) -> int | None:
         mt5 = self._ensure()
