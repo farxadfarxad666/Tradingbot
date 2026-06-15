@@ -223,23 +223,30 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
     import time
 
     html_path = Path(path)
+    bt_path = Path("data/runtime/portfolio_backtest_report.html")
 
     def _regen_loop() -> None:
+        from xauusd_system.research import portfolio_backtest_report as _bt
+        i = 0
         while True:
             try:
                 generate(html_path)
+                if i % 15 == 0:  # backtest report is heavy — refresh ~every 30 min
+                    _bt.generate(bt_path)
             except Exception as exc:
                 print(f"dashboard regen error={type(exc).__name__}: {exc}", flush=True)
+            i += 1
             time.sleep(interval)
 
     threading.Thread(target=_regen_loop, daemon=True).start()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
+            target = bt_path if self.path.startswith("/backtest") else html_path
             try:
-                body = html_path.read_text(encoding="utf-8").encode("utf-8")
+                body = target.read_text(encoding="utf-8").encode("utf-8")
             except OSError:
-                body = b"<!doctype html><meta http-equiv=refresh content=3><h1>dashboard warming up...</h1>"
+                body = b"<!doctype html><meta http-equiv=refresh content=3><h1>warming up...</h1>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
