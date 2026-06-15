@@ -92,7 +92,7 @@ def _regime_ok_fn(m15: list[Candle]):
 
 
 def instrument_trades(symbol: str, *, spread_pct: float | None = None, candles_provider=db.load_ohlc,
-                      bricks=None, hierarchy: bool = True) -> list[PortfolioTrade]:
+                      bricks=None, hierarchy: bool = True, swap_table=None) -> list[PortfolioTrade]:
     """Run the swing system on one instrument; return trades as R-multiples.
 
     Timeframe hierarchy (hierarchy=True): D1 > H4 > H2 lead; H1 is taken ONLY
@@ -116,6 +116,9 @@ def instrument_trades(symbol: str, *, spread_pct: float | None = None, candles_p
         if stop_dist <= 0:
             continue
         r = (t.exit_price - t.entry_price) * d / stop_dist - spread * t.entry_price / stop_dist
+        if swap_table and symbol in swap_table:
+            from xauusd_system.research.portfolio_costs import swap_r as _swap_r
+            r += _swap_r(swap_table[symbol], t.direction, t.entry_time, t.exit_time, stop_dist)
         tf = _SENIOR.get(brick_name, "H1")
         pt = PortfolioTrade(symbol=symbol, direction=t.direction, exit_time=t.exit_time,
                             r_multiple=r, timeframe=tf, entry_time=t.entry_time)
