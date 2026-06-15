@@ -1,31 +1,49 @@
-"""Portfolio dashboard — build + render (no DB needed)."""
+"""Live portfolio dashboard — rendering + state parsing (no DB/MT5)."""
 from __future__ import annotations
-from xauusd_system.research.portfolio import PortfolioResult
-from xauusd_system.research.portfolio_dashboard import build_portfolio_dashboard, render_html
+
+import json
+
+from xauusd_system.research import portfolio_dashboard as pd
+
+SAMPLE = {
+    "balance": 49500.0, "equity": 49490.0, "peak": 49500.0, "dd_pct": 0.0,
+    "day_pnl": -1.2, "day_pnl_pct": -0.0024, "halted": False,
+    "open_risk": 491.0, "open_risk_pct": 0.99,
+    "positions": [{"symbol": "JP225", "tf": "D1", "direction": "BUY", "lot": 3.5,
+                   "entry": 69142.0, "stop": 64678.0, "risk": 98.0, "floating": -0.2}],
+    "waiting": [{"symbol": "GOLD", "brick": "h2_swing", "direction": "BUY", "dist_pct": 0.16,
+                 "dist_atr": 0.20, "adx": 43.0, "adx_min": 25.0, "adx_ok": True}],
+    "ready": [], "closed": [], "updated_at": "2026-06-15T10:00:00+00:00", "mt5_ok": True,
+}
 
 
-def _res():
-    r = PortfolioResult(net_profit=69272.0, max_drawdown_pct=7.7, final_balance=119272.0,
-                        monthly={"2026-01": 5000.0, "2026-06": 8900.0}, per_symbol={"GOLD": {"pnl": 6300.0, "trades": 50}})
-    r.per_timeframe = {"D1": 8479.0, "H4": 16353.0, "H2": 22174.0, "H1": 22266.0}
-    r.max_daily_loss_pct = 1.1
-    return r
+def test_render_html_self_contained() -> None:
+    html = pd.render_html(SAMPLE)
+    assert "<table" in html and "JP225" in html and "GOLD" in html
+    assert "https://" not in html and "src=" not in html  # no external assets
 
 
-def test_build_dashboard_summary() -> None:
-    d = build_portfolio_dashboard(result=_res())
-    assert d["summary"]["within_limits"] is True  # DD 7.7 < 10, daily 1.1 < 5
-    assert d["summary"]["net_profit"] == 69272.0
-    assert "D1" in d["per_timeframe"]
+def test_render_html_shows_halted() -> None:
+    html = pd.render_html({**SAMPLE, "halted": True})
+    assert "ОСТАНОВЛЕНА" in html
 
 
-def test_build_dashboard_flags_limit_breach() -> None:
-    r = _res(); r.max_drawdown_pct = 12.0
-    d = build_portfolio_dashboard(result=r)
-    assert d["summary"]["within_limits"] is False
-
-
-def test_render_html_is_self_contained() -> None:
-    html = render_html(build_portfolio_dashboard(result=_res()))
-    assert html.startswith("<!doctype html>") and "Trend Portfolio" in html
-    assert "http://" not in html and "https://" not in html  # no external deps
+def test_build_live_dashboard_parses_state(tmp_path, monkeypatch) -> None:
+    state = {"balance": 49500.0, "peak": 50000.0, "positions": {
+        "JP225": {"daily_swing": {"direction": "BUY", "entry_price": 69142.0, "stop_loss": 64678.0,
+                                  "lot": 3.5, "risk": 98.0, "ticket": 1}},
+        "NATGAS": {"h4_swing": {"direction": "SELL", "entry_price": 2.96, "stop_loss": 3.19,
+                                "lot": 0.44, "risk": 97.0, "ticket": 2}}}, "closed": []}
+    status = {"balance": 49500.0, "day_pnl": -1.2, "halted": False, "updated_at": "2026-06-15T10:00:00+00:00"}
+    sp = tmp_path / "state.json"
+    st = tmp_path / "status.json"
+    sp.write_text(json.dumps(state))
+    st.write_text(json.dumps(status))
+    monkeypatch.setattr(pd, "STATE_PATH", str(sp))
+    monkeypatch.setattr(pd, "STATUS_PATH", str(st))
+    monkeypatch.setattr(pd, "proximity_report", lambda *a, **k: [])  # no DB
+    monkeypatch.setattr(pd, "_mt5_snapshot", lambda: {})  # no MT5
+    d = pd.build_live_dashboard()
+    assert len(d["positions"]) == 2
+    assert abs(d["open_risk"] - 195.0) < 1e-6
+    assert d["dd_pct"] > 0  # peak 50k vs balance 49.5k
