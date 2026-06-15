@@ -22,7 +22,7 @@ PROCS: dict[str, list[str]] = {
     "data_sync": ["-m", "xauusd_system.research.portfolio_data_sync", "--loop", "300"],
     "trader": ["-m", "xauusd_system.research.portfolio_trader_loop",
                "--execution", "mt5", "--balance", "49500", "--interval-seconds", "600",
-               "--total-risk-budget", "0.01", "--max-per-symbol", "2",
+               "--total-risk-budget", "0.01", "--max-concurrent", "5", "--max-per-symbol", "2",
                "--state-path", "data/runtime/portfolio_trader_state_live.json",
                "--status-path", "data/runtime/portfolio_trader_status_live.json"],
     "monitor": ["-m", "xauusd_system.research.portfolio_breakout_monitor", "--loop", "300"],
