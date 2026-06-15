@@ -57,9 +57,16 @@ RISK_SIZING_PROVENANCE = {
     "chosen_date": "2026-06-15",
     "basis": "last-12-months real drawdown (annual-risk rule, not full history)",
     "data_window": "2025-06-16..2026-06-16",
-    "expected_real_dd_pct": 8.7,
+    "expected_real_dd_pct": 8.7,   # trailing-12mo basis (flattered by the rolling peak)
     "annual_dd_limit_pct": 10.0,
     "dd_by_size_pct": {0.20: 5.4, 0.30: 7.2, 0.40: 8.7, 0.50: 9.9, 0.60: 10.9},
+    # Honest caveat for audits: measured STANDALONE over the last 6mo (from $50k flat)
+    # the real DD at 0.40% is ~12.1% — ABOVE the 10% line. The 8.7% above is the
+    # trailing-12mo figure, smaller only because the peak balance had already grown.
+    # Owner confirmed 0.40% on 2026-06-15 with this understood: it leans on the
+    # annual-reset kill-switch to cap a chop year near -10%.
+    "standalone_6mo_dd_pct": 12.1,
+    "owner_confirmed": "2026-06-15",
 }
 
 # Live exposure caps (operational) — the single source the supervisor and dashboard
