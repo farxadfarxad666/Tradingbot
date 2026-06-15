@@ -125,6 +125,54 @@ def run_walkforward(symbols=None, candles_provider=None) -> dict:
             "fixed_config_test_r": round(fixed_total, 1), "n_windows": len(rows)}
 
 
+MIN_VAL_TRADES_PI = 8  # per-instrument windows have fewer trades than the portfolio
+
+
+def run_per_instrument(symbols=None, candles_provider=None) -> dict:
+    """Honest per-instrument tuning: each instrument picks its OWN (trail, adx) on
+    its train+validation slice, FROZEN for its OOS test. Compared to the shared
+    config on the SAME test slices. If per-instrument doesn't beat shared OOS, the
+    extra degrees of freedom are just overfitting."""
+    symbols = symbols or DEFAULT_SYMBOLS
+    kw = {"candles_provider": candles_provider} if candles_provider else {}
+    combos = [(tr, ax) for tr in GRID_TRAIL for ax in GRID_ADX]
+    by_sc: dict[tuple, list] = {}
+    span_lo = span_hi = None
+    for s in symbols:
+        for combo in combos:
+            ts = instrument_trades(s, bricks=build_library(*combo), **kw)
+            by_sc[(s, combo)] = ts
+            for t in ts:
+                if t.entry_time:
+                    span_lo = t.entry_time if span_lo is None or t.entry_time < span_lo else span_lo
+                    span_hi = t.entry_time if span_hi is None or t.entry_time > span_hi else span_hi
+    if span_lo is None:
+        return {"error": "no trades"}
+    wins = windows(span_lo, span_hi)
+    per_oos = shared_oos = 0.0
+    chosen: dict[str, list] = {s: [] for s in symbols}
+    test_by_sym: dict[str, float] = {s: 0.0 for s in symbols}
+    for w in wins:
+        for s in symbols:
+            best, best_val = None, None
+            for combo in combos:
+                vr, vn = _sum_r(by_sc[(s, combo)], w.val_start, w.test_start)
+                if vn < MIN_VAL_TRADES_PI:
+                    continue
+                if best_val is None or vr > best_val:
+                    best, best_val = combo, vr
+            if best is None:
+                continue
+            tr_r, _ = _sum_r(by_sc[(s, best)], w.test_start, w.test_end)
+            sh_r, _ = _sum_r(by_sc[(s, (5.0, 18))], w.test_start, w.test_end)
+            per_oos += tr_r
+            shared_oos += sh_r
+            test_by_sym[s] += tr_r
+            chosen[s].append(best)
+    return {"per_instrument_oos_r": round(per_oos, 1), "shared_oos_r": round(shared_oos, 1),
+            "n_windows": len(wins), "chosen": chosen, "test_by_sym": {k: round(v, 1) for k, v in test_by_sym.items()}}
+
+
 def main() -> None:  # pragma: no cover - CLI
     res = run_walkforward()
     print(f"=== HONEST WALK-FORWARD ({res['n_windows']} OOS test windows) ===", flush=True)
