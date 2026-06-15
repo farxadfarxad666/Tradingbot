@@ -1,5 +1,5 @@
 param(
-    [string]$ProjectDir = "C:\Trading\xauusd-trading-system"
+    [string]$ProjectDir = "C:\Dev\Tradingbot"
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,14 +11,12 @@ if (-not (Test-Path ".venv")) {
 }
 
 & .\.venv\Scripts\python.exe -m pip install --upgrade pip
-& .\.venv\Scripts\python.exe -m pip install -e ".[mt5,ai]"
+& .\.venv\Scripts\python.exe -m pip install -e ".[mt5]"
 
 if (-not (Test-Path ".env") -and (Test-Path ".env.example")) {
     Copy-Item ".env.example" ".env"
 }
 
 New-Item -ItemType Directory -Force -Path "data\runtime\logs" | Out-Null
-
-& .\deploy\windows\write_runtime_risk.ps1 -ProjectDir $ProjectDir
 
 Write-Host "Installed. Edit $ProjectDir\.env, then run deploy\windows\start_supervisor.ps1"
