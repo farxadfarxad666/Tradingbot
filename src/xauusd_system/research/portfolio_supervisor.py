@@ -6,8 +6,9 @@ boot entry point for the system (replaces the retired legacy supervisor):
     python -m xauusd_system.research.portfolio_supervisor
 
 Each child is a normal `python -m ...` process; on death it is relaunched after
-a short backoff. Trading args mirror the live config (2% budget, max 2 TF/instr,
-broker-side stops). Edit PROCS to change them.
+a short backoff. Trading args are sourced from portfolio.py (0.40%/trade -> 7.2%
+budget, max 3 TF/instr, broker-side stops). Edit PER_TRADE_RISK_PCT / the caps
+in portfolio.py to change sizing — the supervisor derives its flags from them.
 """
 from __future__ import annotations
 
@@ -16,15 +17,19 @@ import sys
 import time
 from datetime import datetime, timezone
 
+from xauusd_system.research.portfolio import MAX_CONCURRENT, MAX_PER_SYMBOL, TOTAL_RISK_BUDGET
+
 PY = sys.executable
 
+# Live sizing/exposure is sourced from portfolio.py (PER_TRADE_RISK_PCT +
+# RISK_SIZING_PROVENANCE) so the running config can't drift from its rationale:
+# per-trade 0.40% x 18 concurrent = 7.2% total budget. See RISK_SIZING_PROVENANCE.
 PROCS: dict[str, list[str]] = {
     "data_sync": ["-m", "xauusd_system.research.portfolio_data_sync", "--loop", "300"],
     "trader": ["-m", "xauusd_system.research.portfolio_trader_loop",
                "--execution", "mt5", "--balance", "49500", "--interval-seconds", "600",
-               # fixed 0.2%/trade, uncapped count: budget 3.6% / max 18 = the natural
-               # max (6 symbols x 3 TF), so the cap never artificially blocks. Max 3/symbol.
-               "--total-risk-budget", "0.036", "--max-concurrent", "18", "--max-per-symbol", "3",
+               "--total-risk-budget", str(TOTAL_RISK_BUDGET),
+               "--max-concurrent", str(MAX_CONCURRENT), "--max-per-symbol", str(MAX_PER_SYMBOL),
                "--state-path", "data/runtime/portfolio_trader_state_live.json",
                "--status-path", "data/runtime/portfolio_trader_status_live.json"],
     "monitor": ["-m", "xauusd_system.research.portfolio_breakout_monitor", "--loop", "300"],

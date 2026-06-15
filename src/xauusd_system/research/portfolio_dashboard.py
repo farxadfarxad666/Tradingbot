@@ -15,11 +15,19 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from xauusd_system.research.portfolio import (
+    MAX_PER_SYMBOL as _MAX_PER_SYMBOL,
+    PER_TRADE_RISK_PCT,
+    RISK_SIZING_PROVENANCE,
+    TOTAL_RISK_BUDGET,
+)
 from xauusd_system.research.portfolio_breakout_monitor import proximity_report
 
-# live config (matches the running trader launch flags)
-RISK_BUDGET_PCT = 1.0
-MAX_PER_SYMBOL = 2
+# live config — sourced from portfolio.py (single source of truth) so the dashboard
+# can never show a budget/size that differs from what the live trader actually runs.
+RISK_BUDGET_PCT = round(TOTAL_RISK_BUDGET * 100, 2)   # 7.2%
+PER_TRADE_PCT = round(PER_TRADE_RISK_PCT * 100, 2)    # 0.4%
+MAX_PER_SYMBOL = _MAX_PER_SYMBOL
 DAILY_LIMIT_PCT = 5.0
 TOTAL_LIMIT_PCT = 10.0
 STATUS_PATH = "data/runtime/portfolio_trader_status_live.json"
@@ -206,7 +214,8 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 
 <div class="panel"><h2>⚙️ Конфигурация</h2>
 <div>{''.join(f'<span class="chip">{x}</span>' for x in ['GOLD','BTCUSD','SP500','NAS100','NATGAS','JP225'])}</div>
-<div style="margin-top:10px;color:#94a3b8;font-size:12px">Риск-бюджет {RISK_BUDGET_PCT:.0f}% total (делёный) · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% / всего −{TOTAL_LIMIT_PCT:.0f}% · стопы на брокере · трейлинг 5×ATR</div>
+<div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% / всего −{TOTAL_LIMIT_PCT:.0f}% (годовой сброс) · стопы на брокере · трейлинг 5×ATR</div>
+<div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку выбран {RISK_SIZING_PROVENANCE['chosen_date']} по {RISK_SIZING_PROVENANCE['basis']} → целевая просадка ~{RISK_SIZING_PROVENANCE['expected_real_dd_pct']}% (лимит {RISK_SIZING_PROVENANCE['annual_dd_limit_pct']:.0f}%). Источник: <code>portfolio.PER_TRADE_RISK_PCT</code>. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
 </div>
 </body></html>"""
 
