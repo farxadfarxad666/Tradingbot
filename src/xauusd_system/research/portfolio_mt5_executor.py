@@ -66,11 +66,12 @@ class MT5Executor:
         return float(ai.balance) if ai else None
 
     def _filling(self, mt5, info):
-        # pick a filling mode the symbol actually allows
+        # symbol_info.filling_mode is a bitmask (the MT5 python module does NOT
+        # expose SYMBOL_FILLING_* constants): bit0=FOK, bit1=IOC.
         mode = getattr(info, "filling_mode", 0)
-        if mode & mt5.SYMBOL_FILLING_FOK:
+        if mode & 1:  # FOK
             return mt5.ORDER_FILLING_FOK
-        if mode & mt5.SYMBOL_FILLING_IOC:
+        if mode & 2:  # IOC
             return mt5.ORDER_FILLING_IOC
         return mt5.ORDER_FILLING_RETURN
 

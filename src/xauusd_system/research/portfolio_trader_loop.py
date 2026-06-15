@@ -270,7 +270,10 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
         _cycle()
         return
     while True:
-        _cycle()
+        try:
+            _cycle()
+        except Exception as exc:  # one bad cycle must not kill the live trader
+            print(f"portfolio cycle error={type(exc).__name__}: {exc}", flush=True)
         time.sleep(args.interval_seconds)
 
 
