@@ -27,16 +27,16 @@ from xauusd_system.research.daily_swing import DailySwingConfig, resample_daily
 from xauusd_system.research.swing_ensemble import Brick, run_ensemble
 from xauusd_system.research.unified_swing_trader import SENSITIVE_LIBRARY
 
-# Validated trend markets that survive REAL swap costs. SP500/NAS100 dropped:
-# long-only in a bull regime + negative long-swap made them net-negative/marginal
-# after financing (SP500 -4R, NAS100 +6R), and removing them KEPT the return
-# (+65% vs +66%) at LOWER drawdown (7.2% vs 9.3%). SILVER/OIL/US30/UK100/FX
-# screened out (negative after swap, or gold-correlated drawdowns). The 4 legs
-# have low monthly-return cross-correlation, so when one chops another may trend.
-DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "NATGAS", "JP225"]
-# Cost- and regime-aware sizing: 0.10%/trade keeps backtest DD ~5% (real headroom
-# under the 10% kill-switch through a chop drought). 0.20% breaches 10% in chop.
-DEFAULT_RISK_PCT = 0.0010
+# Six trend markets (owner's choice). NOTE: SP500/NAS100 are the weak legs after
+# real swap (long-only in a bull + negative long-swap -> ~0R), but kept for breadth
+# of entries / diversification; gold/BTC/NATGAS/JP225 carry the book. Oil/UK100/FX
+# screened out (no trend edge after costs). Crypto kept to BTC only (don't over-
+# concentrate the book in one correlated cluster).
+DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "SP500", "NAS100", "NATGAS", "JP225"]
+# Sizing: 0.20%/trade with a 1% TOTAL budget (cap ~5 concurrent). The 1% total is
+# the binding safety constraint — half the old 2% that breached the 10% kill-switch
+# in a chop regime; per-trade 0.10% was too small for the owner.
+DEFAULT_RISK_PCT = 0.0015
 # Rough round-trip spread as a fraction of price, per instrument.
 DEFAULT_SPREAD_PCT = {
     "GOLD": 0.00015, "BTCUSD": 0.0005, "SP500": 0.0002, "SILVER": 0.0003,
