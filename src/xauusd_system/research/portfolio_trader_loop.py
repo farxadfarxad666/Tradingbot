@@ -156,12 +156,13 @@ class PortfolioLiveTrader:
         }
         if self.executor is not None:  # live: place a real order with broker-side stop
             risk_money = self.state.balance * self.risk_pct
-            lot = self.executor.lot_for(sym, entry, stop0, risk_money)
+            direction = sig["direction"]
+            lot = self.executor.lot_for(sym, entry, stop0, risk_money, direction)
             if not lot:
                 events.append(f"SKIP {sym}/{name}: lot sizing failed")
                 return
-            # HARD CAP: total open risk must never exceed total_risk_budget (0.5%)
-            actual_risk = self.executor.risk_for(sym, entry, stop0, lot)
+            # HARD CAP: total open risk must never exceed total_risk_budget
+            actual_risk = self.executor.risk_for(sym, entry, stop0, lot, direction)
             open_risk = sum(p.get("risk", 0.0) for b in self.state.positions.values() for p in b.values())
             if open_risk + actual_risk > self.total_risk_budget * self.state.balance:
                 events.append(f"SKIP {sym}/{name}: would breach {self.total_risk_budget*100:.1f}% total "
