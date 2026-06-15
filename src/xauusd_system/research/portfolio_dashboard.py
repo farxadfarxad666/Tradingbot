@@ -1,130 +1,236 @@
-"""User-friendly dashboard for the multi-instrument trend portfolio.
+"""Single live page for the running trend portfolio.
 
-Renders a single self-contained HTML page (no external deps) summarising the
-current system: equity, drawdown vs the prop limits, per-instrument and
-per-timeframe contribution, monthly bars, and the live config. Generate with:
+One self-contained HTML page that answers, at a glance: how the real account is
+doing, what is open right now, what the system is WAITING on (breakout
+proximity, incl. gold), what it recently closed, and whether the plumbing is
+healthy. Reads the live trader's state/status JSON + the breakout monitor's
+proximity computation + a best-effort MT5 snapshot for floating P&L. Generate:
 
     python -m xauusd_system.research.portfolio_dashboard
-    # -> data/runtime/portfolio_dashboard.html  (open in a browser)
+    # -> data/runtime/portfolio_dashboard.html  (also served at /ui/portfolio)
 """
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 
-from xauusd_system.research.portfolio import (
-    DEFAULT_RISK_PCT,
-    DEFAULT_SYMBOLS,
-    PortfolioResult,
-    run_portfolio,
-)
+from xauusd_system.research.portfolio_breakout_monitor import proximity_report
 
+# live config (matches the running trader launch flags)
+RISK_BUDGET_PCT = 2.0
+MAX_PER_SYMBOL = 2
 DAILY_LIMIT_PCT = 5.0
 TOTAL_LIMIT_PCT = 10.0
+STATUS_PATH = "data/runtime/portfolio_trader_status_live.json"
+STATE_PATH = "data/runtime/portfolio_trader_state_live.json"
+
+_TF = {"daily_swing": "D1", "h4_swing": "H4", "h2_swing": "H2", "h1_swing": "H1"}
 
 
-def build_portfolio_dashboard(*, risk_pct: float = DEFAULT_RISK_PCT, balance: float = 50_000.0,
-                              result: PortfolioResult | None = None) -> dict:
-    res = result if result is not None else run_portfolio(risk_pct=risk_pct, balance=balance)
-    months = sorted(res.monthly)
-    recent = months[-6:]
+def _load(path: str) -> dict:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _mt5_snapshot() -> dict:
+    """Best-effort: real equity + floating P&L per ticket. Empty on any failure."""
+    try:
+        import MetaTrader5 as mt5
+        if not mt5.initialize():
+            return {}
+        ai = mt5.account_info()
+        floats = {p.ticket: p.profit for p in (mt5.positions_get() or []) if p.magic == 770_001}
+        snap = {"equity": float(ai.equity) if ai else None,
+                "balance": float(ai.balance) if ai else None, "floats": floats}
+        mt5.shutdown()
+        return snap
+    except Exception:
+        return {}
+
+
+def build_live_dashboard() -> dict:
+    status = _load(STATUS_PATH)
+    state = _load(STATE_PATH)
+    mt5 = _mt5_snapshot()
+    balance = mt5.get("balance") or status.get("balance") or state.get("balance") or 0.0
+    peak = state.get("peak") or balance
+    equity = mt5.get("equity")
+
+    positions = []
+    open_risk = 0.0
+    for sym, bricks in (state.get("positions") or {}).items():
+        for name, p in bricks.items():
+            risk = float(p.get("risk") or 0.0)
+            open_risk += risk
+            positions.append({
+                "symbol": sym, "tf": _TF.get(name, name), "direction": p.get("direction"),
+                "lot": p.get("lot"), "entry": p.get("entry_price"), "stop": p.get("stop_loss"),
+                "risk": risk, "floating": (mt5.get("floats") or {}).get(p.get("ticket")),
+            })
+    positions.sort(key=lambda r: (r["symbol"], r["tf"]))
+
+    prox = [r for r in proximity_report() if r["regime_ok"]]
+    waiting = [r for r in prox if r["dist_atr"] > 0][:10]
+    ready = [r for r in prox if r["dist_atr"] <= 0]
+
+    closed = list(reversed(state.get("closed") or []))[:10]
+    dd_pct = (peak - balance) / peak * 100.0 if peak else 0.0
+    day_pnl = float(status.get("day_pnl") or 0.0)
+
     return {
-        "config": {
-            "instruments": DEFAULT_SYMBOLS,
-            "timeframes": ["D1", "H4", "H2", "H1"],
-            "risk_pct": risk_pct * 100,
-            "balance": balance,
-            "daily_limit": DAILY_LIMIT_PCT,
-            "total_limit": TOTAL_LIMIT_PCT,
-        },
-        "summary": {
-            "net_profit": res.net_profit,
-            "final_balance": res.final_balance,
-            "return_pct": (res.final_balance / balance - 1) * 100 if balance else 0,
-            "max_drawdown_pct": res.max_drawdown_pct,
-            "max_daily_loss_pct": res.max_daily_loss_pct,
-            "within_limits": res.max_drawdown_pct <= TOTAL_LIMIT_PCT and res.max_daily_loss_pct <= DAILY_LIMIT_PCT,
-        },
-        "per_symbol": {k: round(v["pnl"], 0) for k, v in sorted(res.per_symbol.items(), key=lambda kv: -kv[1]["pnl"])},
-        "per_timeframe": dict(sorted(res.per_timeframe.items())),
-        "monthly_recent": {m: round(res.monthly[m], 0) for m in recent},
+        "balance": balance, "equity": equity, "peak": peak,
+        "dd_pct": dd_pct, "day_pnl": day_pnl, "day_pnl_pct": day_pnl / balance * 100.0 if balance else 0.0,
+        "halted": bool(status.get("halted")),
+        "open_risk": open_risk, "open_risk_pct": open_risk / balance * 100.0 if balance else 0.0,
+        "positions": positions, "waiting": waiting, "ready": ready, "closed": closed,
+        "updated_at": status.get("updated_at"), "mt5_ok": bool(mt5),
     }
 
 
-def _bar(value: float, vmax: float, color: str) -> str:
-    w = int(min(100, abs(value) / vmax * 100)) if vmax else 0
-    return f'<div style="background:{color};width:{w}%;height:14px;border-radius:3px"></div>'
+def _fmt(v, d=2):
+    return f"{v:,.{d}f}" if isinstance(v, (int, float)) else "—"
 
 
 def render_html(d: dict) -> str:
-    s, c = d["summary"], d["config"]
-    ok = s["within_limits"]
-    badge = ("#16a34a", "✓ В пределах лимитов") if ok else ("#dc2626", "✗ Превышен лимит")
-    dd_color = "#16a34a" if s["max_drawdown_pct"] <= c["total_limit"] else "#dc2626"
-    day_color = "#16a34a" if s["max_daily_loss_pct"] <= c["daily_limit"] else "#dc2626"
-    sym_max = max((abs(v) for v in d["per_symbol"].values()), default=1)
-    tf_max = max((abs(v) for v in d["per_timeframe"].values()), default=1)
-    mon_max = max((abs(v) for v in d["monthly_recent"].values()), default=1)
+    halted = d["halted"]
+    dd_color = "#16a34a" if d["dd_pct"] <= TOTAL_LIMIT_PCT else "#dc2626"
+    day_color = "#16a34a" if d["day_pnl_pct"] >= -DAILY_LIMIT_PCT else "#dc2626"
+    risk_color = "#16a34a" if d["open_risk_pct"] <= RISK_BUDGET_PCT + 0.01 else "#f59e0b"
+    state_badge = ("#dc2626", "⛔ ОСТАНОВЛЕНА (kill-switch)") if halted else ("#16a34a", "● РАБОТАЕТ")
+    eq = d["equity"]
+    eq_html = f'<div style="color:#94a3b8;font-size:13px">эквити ${_fmt(eq,0)}</div>' if eq else ""
 
-    def rows(data, vmax):
+    def pos_rows():
+        if not d["positions"]:
+            return '<tr><td colspan="7" style="color:#94a3b8">нет открытых позиций</td></tr>'
         out = ""
-        for k, v in data.items():
-            col = "#16a34a" if v >= 0 else "#dc2626"
-            out += (f'<tr><td>{k}</td><td style="text-align:right;color:{col}">${v:+,.0f}</td>'
-                    f'<td style="width:40%">{_bar(v, vmax, col)}</td></tr>')
+        for p in d["positions"]:
+            dcol = "#16a34a" if p["direction"] == "BUY" else "#dc2626"
+            fl = p["floating"]
+            flcol = "#16a34a" if (fl or 0) >= 0 else "#dc2626"
+            fl_html = f'<span style="color:{flcol}">${fl:+,.2f}</span>' if fl is not None else "—"
+            out += (f'<tr><td><b>{p["symbol"]}</b></td><td>{p["tf"]}</td>'
+                    f'<td style="color:{dcol}">{p["direction"]}</td><td>{_fmt(p["lot"])}</td>'
+                    f'<td>{_fmt(p["entry"])}</td><td>{_fmt(p["stop"])}</td>'
+                    f'<td style="text-align:right">${_fmt(p["risk"],0)}</td>'
+                    f'<td style="text-align:right">{fl_html}</td></tr>')
         return out
 
+    def wait_rows():
+        if not d["waiting"]:
+            return '<tr><td colspan="6" style="color:#94a3b8">никто не близко к пробою</td></tr>'
+        out = ""
+        for r in d["waiting"]:
+            dcol = "#16a34a" if r["direction"] == "BUY" else "#dc2626"
+            near = "#f59e0b" if r["dist_atr"] <= 0.3 else "#cbd5e1"
+            adxcol = "#16a34a" if r["adx_ok"] else "#dc2626"
+            flame = " 🔥" if r["dist_atr"] <= 0.25 and r["adx_ok"] else ""
+            out += (f'<tr><td><b>{r["symbol"]}</b>{flame}</td><td>{r["brick"].replace("_swing","").upper()}</td>'
+                    f'<td style="color:{dcol}">{r["direction"]}</td>'
+                    f'<td style="text-align:right;color:{near}">{r["dist_pct"]:+.2f}%</td>'
+                    f'<td style="text-align:right;color:{near}">{r["dist_atr"]:+.2f} ATR</td>'
+                    f'<td style="text-align:right;color:{adxcol}">{r["adx"]:.0f}/{r["adx_min"]:.0f}</td></tr>')
+        return out
+
+    def closed_rows():
+        if not d["closed"]:
+            return '<tr><td colspan="5" style="color:#94a3b8">сделок ещё не закрывалось</td></tr>'
+        out = ""
+        for c in d["closed"]:
+            pcol = "#16a34a" if (c.get("pnl") or 0) >= 0 else "#dc2626"
+            out += (f'<tr><td><b>{c.get("symbol")}</b></td><td>{_TF.get(c.get("brick"),c.get("brick"))}</td>'
+                    f'<td>{c.get("direction")}</td><td style="text-align:right">{c.get("r"):+.2f}R</td>'
+                    f'<td style="text-align:right;color:{pcol}">${c.get("pnl"):+,.0f}</td></tr>')
+        return out
+
+    ready_note = ""
+    if d["ready"]:
+        names = ", ".join(f'{r["symbol"]} {r["brick"].replace("_swing","").upper()}' for r in d["ready"][:5])
+        ready_note = f'<div class="panel" style="border-left:3px solid #16a34a"><b>🔥 Готовы войти прямо сейчас:</b> {names}</div>'
+
+    upd = (d["updated_at"] or "")[11:19]
+    mt5_badge = "MT5 live" if d["mt5_ok"] else "MT5 нет (данные из state)"
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Trend Portfolio — Dashboard</title><style>
+<meta http-equiv="refresh" content="60">
+<title>Trend Portfolio — Live</title><style>
 *{{box-sizing:border-box;font-family:-apple-system,Segoe UI,Roboto,sans-serif}}
-body{{margin:0;background:#0f172a;color:#e2e8f0;padding:24px}}
-h1{{font-size:20px;margin:0 0 4px}} .sub{{color:#94a3b8;font-size:13px;margin-bottom:20px}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:20px}}
-.card{{background:#1e293b;border-radius:12px;padding:18px}}
-.card .label{{color:#94a3b8;font-size:12px;text-transform:uppercase;letter-spacing:.5px}}
-.card .val{{font-size:26px;font-weight:700;margin-top:6px}}
-.panel{{background:#1e293b;border-radius:12px;padding:18px;margin-bottom:16px}}
-.panel h2{{font-size:14px;margin:0 0 14px;color:#cbd5e1}}
-table{{width:100%;border-collapse:collapse;font-size:13px}} td{{padding:6px 8px;border-bottom:1px solid #334155}}
+body{{margin:0;background:#0f172a;color:#e2e8f0;padding:22px;max-width:1100px;margin:auto}}
+h1{{font-size:20px;margin:0 0 2px}} .sub{{color:#94a3b8;font-size:12px;margin-bottom:16px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}}
+.card{{background:#1e293b;border-radius:12px;padding:14px}}
+.card .label{{color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:.4px}}
+.card .val{{font-size:23px;font-weight:700;margin-top:4px}}
+.panel{{background:#1e293b;border-radius:12px;padding:16px;margin-bottom:14px}}
+.panel h2{{font-size:13px;margin:0 0 12px;color:#cbd5e1;text-transform:uppercase;letter-spacing:.4px}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+td,th{{padding:6px 8px;border-bottom:1px solid #334155;text-align:left}}
+th{{color:#94a3b8;font-weight:600;font-size:11px;text-transform:uppercase}}
 .badge{{display:inline-block;padding:5px 12px;border-radius:20px;font-size:13px;font-weight:600;color:#fff}}
 .chip{{display:inline-block;background:#334155;border-radius:6px;padding:3px 9px;margin:2px;font-size:12px}}
-.green{{color:#16a34a}} .red{{color:#dc2626}}
-nav{{display:flex;gap:8px;margin-bottom:18px}}
-nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
-nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
-<nav><a class="active" href="/ui/portfolio">📈 Портфель (текущая)</a><a href="/ui">🔧 Gold Agents (legacy)</a></nav>
-<h1>📈 Trend Portfolio — текущая система</h1>
-<div class="sub">{len(c['instruments'])} инструмента · D1/H4/H2/H1 (иерархия) · риск {c['risk_pct']:.2f}%/сделку · баланс ${c['balance']:,.0f}</div>
+<h1>📈 Trend Portfolio — живая система</h1>
+<div class="sub">обновлено {upd} UTC · автообновление 60с · {mt5_badge} · 6 инструментов · D1/H4/H2/H1</div>
+
+<div style="margin-bottom:14px"><span class="badge" style="background:{state_badge[0]}">{state_badge[1]}</span></div>
 
 <div class="grid">
-  <div class="card"><div class="label">Прибыль (3.5г)</div><div class="val green">${s['net_profit']:+,.0f}</div></div>
-  <div class="card"><div class="label">Баланс</div><div class="val">${s['final_balance']:,.0f}</div><div style="color:#94a3b8;font-size:13px">+{s['return_pct']:.0f}%</div></div>
-  <div class="card"><div class="label">Макс просадка</div><div class="val" style="color:{dd_color}">{s['max_drawdown_pct']:.1f}%</div><div style="color:#94a3b8;font-size:12px">лимит {c['total_limit']:.0f}%</div></div>
-  <div class="card"><div class="label">Макс дневной убыток</div><div class="val" style="color:{day_color}">{s['max_daily_loss_pct']:.1f}%</div><div style="color:#94a3b8;font-size:12px">лимит {c['daily_limit']:.0f}%</div></div>
+  <div class="card"><div class="label">Баланс</div><div class="val">${_fmt(d['balance'],0)}</div>{eq_html}</div>
+  <div class="card"><div class="label">Просадка</div><div class="val" style="color:{dd_color}">{d['dd_pct']:.2f}%</div><div style="color:#94a3b8;font-size:12px">лимит {TOTAL_LIMIT_PCT:.0f}%</div></div>
+  <div class="card"><div class="label">Дневной P&L</div><div class="val" style="color:{day_color}">${d['day_pnl']:+,.0f}</div><div style="color:#94a3b8;font-size:12px">стоп −{DAILY_LIMIT_PCT:.0f}%</div></div>
+  <div class="card"><div class="label">Риск в рынке</div><div class="val" style="color:{risk_color}">{d['open_risk_pct']:.2f}%</div><div style="color:#94a3b8;font-size:12px">бюджет {RISK_BUDGET_PCT:.0f}% · ${_fmt(d['open_risk'],0)}</div></div>
+  <div class="card"><div class="label">Открыто</div><div class="val">{len(d['positions'])}</div><div style="color:#94a3b8;font-size:12px">макс {MAX_PER_SYMBOL} ТФ/инстр</div></div>
 </div>
-<div style="margin-bottom:20px"><span class="badge" style="background:{badge[0]}">{badge[1]}</span></div>
 
-<div class="panel"><h2>По инструментам</h2><table>{rows(d['per_symbol'], sym_max)}</table></div>
-<div class="panel"><h2>По таймфреймам (D1 главный → H1 подтверждает)</h2><table>{rows(d['per_timeframe'], tf_max)}</table></div>
-<div class="panel"><h2>Последние 6 месяцев</h2><table>{rows(d['monthly_recent'], mon_max)}</table></div>
+{ready_note}
 
-<div class="panel"><h2>Конфигурация</h2>
-  <div>Инструменты: {''.join(f'<span class="chip">{x}</span>' for x in c['instruments'])}</div>
-  <div style="margin-top:10px">Таймфреймы: {''.join(f'<span class="chip">{x}</span>' for x in c['timeframes'])}</div>
-  <div style="margin-top:10px;color:#94a3b8;font-size:13px">Risk control: дневной стоп {c['daily_limit']:.0f}% · общий стоп {c['total_limit']:.0f}% · иерархия H1-confirm</div>
+<div class="panel"><h2>📌 Открытые позиции</h2><table>
+<tr><th>Инстр</th><th>ТФ</th><th>Напр</th><th>Лот</th><th>Вход</th><th>Стоп</th><th style="text-align:right">Риск</th><th style="text-align:right">Float</th></tr>
+{pos_rows()}</table></div>
+
+<div class="panel"><h2>⏳ Что ждёт — близость к пробою</h2><table>
+<tr><th>Инстр</th><th>ТФ</th><th>Напр</th><th style="text-align:right">До пробоя</th><th style="text-align:right">ATR</th><th style="text-align:right">ADX</th></tr>
+{wait_rows()}</table>
+<div style="color:#94a3b8;font-size:11px;margin-top:8px">🔥 = почти пробой + сильный ADX · красный ADX = тренд слаб, вход не сработает</div></div>
+
+<div class="panel"><h2>✅ Последние закрытия</h2><table>
+<tr><th>Инстр</th><th>ТФ</th><th>Напр</th><th style="text-align:right">R</th><th style="text-align:right">P&L</th></tr>
+{closed_rows()}</table></div>
+
+<div class="panel"><h2>⚙️ Конфигурация</h2>
+<div>{''.join(f'<span class="chip">{x}</span>' for x in ['GOLD','BTCUSD','SP500','NAS100','NATGAS','JP225'])}</div>
+<div style="margin-top:10px;color:#94a3b8;font-size:12px">Риск-бюджет {RISK_BUDGET_PCT:.0f}% total (делёный) · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% / всего −{TOTAL_LIMIT_PCT:.0f}% · стопы на брокере · трейлинг 5×ATR</div>
 </div>
 </body></html>"""
 
 
-def generate(path: str | Path = "data/runtime/portfolio_dashboard.html", **kwargs) -> Path:
-    d = build_portfolio_dashboard(**kwargs)
+def generate(path: str | Path = "data/runtime/portfolio_dashboard.html") -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render_html(d), encoding="utf-8")
+    out.write_text(render_html(build_live_dashboard()), encoding="utf-8")
     return out
 
 
+def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
+    import argparse
+    import time
+
+    p = argparse.ArgumentParser(description="Generate the live portfolio dashboard")
+    p.add_argument("--loop", type=int, default=0, help="seconds between regenerations (0 = once)")
+    args = p.parse_args(argv)
+    if args.loop <= 0:
+        print(f"dashboard -> {generate()}")
+        return
+    while True:
+        try:
+            generate()
+        except Exception as exc:
+            print(f"dashboard error={type(exc).__name__}: {exc}", flush=True)
+        time.sleep(args.loop)
+
+
 if __name__ == "__main__":  # pragma: no cover
-    p = generate()
-    print(f"dashboard -> {p}")
+    main()
