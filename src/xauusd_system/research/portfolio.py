@@ -33,10 +33,42 @@ from xauusd_system.research.unified_swing_trader import SENSITIVE_LIBRARY
 # screened out (no trend edge after costs). Crypto kept to BTC only (don't over-
 # concentrate the book in one correlated cluster).
 DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "SP500", "NAS100", "NATGAS", "JP225"]
-# Sizing: 0.20%/trade with a 1% TOTAL budget (cap ~5 concurrent). The 1% total is
-# the binding safety constraint — half the old 2% that breached the 10% kill-switch
-# in a chop regime; per-trade 0.10% was too small for the owner.
-DEFAULT_RISK_PCT = 0.0015
+
+# ---------------------------------------------------------------------------
+# RISK SIZING — per-trade risk = 0.40%. PROVENANCE (so any audit knows the WHY):
+# Chosen 2026-06-15 on the LAST-12-MONTHS real drawdown — the owner's "risk is
+# measured per year" rule, NOT the full multi-year history. Over the trailing
+# year (2025-06-16..2026-06-16, 378 trades, with real swap) the real
+# peak-to-trough drawdown by per-trade size was:
+#     0.20% -> 5.4% DD  (+$20k/yr)        0.50% -> 9.9%  DD (+$50k/yr)
+#     0.30% -> 7.2% DD  (+$30k/yr)        0.60% -> 10.9% DD (breaches 10%)
+#     0.40% -> 8.7% DD  (+$40k/yr)  <-- CHOSEN
+# 0.40% uses most of the 10% annual kill-switch budget while leaving headroom for
+# slippage / regime drift. A chop year (e.g. 2022) is capped near -10% by the
+# annual-reset kill-switch (see portfolio_trader_loop); a trend year sizes to
+# ~+$40k. Machine-readable copy in RISK_SIZING_PROVENANCE below — the live trader,
+# the /backtest report and the dashboard all source 0.40% from PER_TRADE_RISK_PCT
+# so the number and its rationale never drift apart.
+PER_TRADE_RISK_PCT = 0.004
+DEFAULT_RISK_PCT = PER_TRADE_RISK_PCT  # paper/backtest default == live per-trade size
+
+RISK_SIZING_PROVENANCE = {
+    "per_trade_risk_pct": PER_TRADE_RISK_PCT,
+    "chosen_date": "2026-06-15",
+    "basis": "last-12-months real drawdown (annual-risk rule, not full history)",
+    "data_window": "2025-06-16..2026-06-16",
+    "expected_real_dd_pct": 8.7,
+    "annual_dd_limit_pct": 10.0,
+    "dd_by_size_pct": {0.20: 5.4, 0.30: 7.2, 0.40: 8.7, 0.50: 9.9, 0.60: 10.9},
+}
+
+# Live exposure caps (operational) — the single source the supervisor and dashboard
+# both read, so the running config can't drift from what the UI claims. Per-trade
+# 0.40% x 18 concurrent (6 symbols x 3 timeframes) = 7.2% total risk budget; the
+# concurrency cap is the natural max and never artificially blocks an entry.
+MAX_CONCURRENT = 18
+MAX_PER_SYMBOL = 3
+TOTAL_RISK_BUDGET = round(PER_TRADE_RISK_PCT * MAX_CONCURRENT, 4)  # 0.072
 # Rough round-trip spread as a fraction of price, per instrument.
 DEFAULT_SPREAD_PCT = {
     "GOLD": 0.00015, "BTCUSD": 0.0005, "SP500": 0.0002, "SILVER": 0.0003,

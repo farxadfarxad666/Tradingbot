@@ -20,7 +20,9 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 
-PER_TRADE = 0.002    # 0.2% of base per trade (matches live)
+from xauusd_system.research.portfolio import PER_TRADE_RISK_PCT, RISK_SIZING_PROVENANCE
+
+PER_TRADE = PER_TRADE_RISK_PCT    # single source of truth (see portfolio.RISK_SIZING_PROVENANCE)
 BASE = 50_000.0
 DAILY_STOP = 0.05    # daily loss guard (matches live --daily 5%)
 TOTAL_STOP = 0.10    # total drawdown halt; LATCHES permanently in live
@@ -132,6 +134,7 @@ def build_report() -> dict:
         "raw_net": raw["net"], "raw_return_pct": raw["return_pct"], "raw_cagr": raw["cagr"], "raw_max_dd": raw["max_dd"],
         "halt_years": kill["halt_years"], "daily_hits": kill["daily_hits"],
         "trades": len(trades), "base": BASE,
+        "per_trade_pct": round(PER_TRADE * 100, 2), "provenance": RISK_SIZING_PROVENANCE,
         "per_symbol": {k: round(v) for k, v in sorted(per_symbol.items(), key=lambda kv: -kv[1])},
     }
 
@@ -182,7 +185,11 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
 <nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a></nav>
 <h1>📊 Бэктест по месяцам + просадка</h1>
-<div class="sub">логика: 6 инструментов · 0.2%/сделку · без лимита количества (макс 3/инстр) · со swap · база ${d['base']:,.0f} (без компаунда) · автообновление 120с</div>
+<div class="sub">логика: 6 инструментов · {d['per_trade_pct']}%/сделку · без лимита количества (макс 3/инстр) · со swap · база ${d['base']:,.0f} (без компаунда) · автообновление 120с</div>
+<div class="panel" style="border-left:3px solid #0f766e"><h2>Откуда {d['per_trade_pct']}%/сделку (провенанс для аудита)</h2>
+<div style="color:#cbd5e1;font-size:13px;line-height:1.6">Выбрано <b>{d['provenance']['chosen_date']}</b> на основе <b>{d['provenance']['basis']}</b> (окно {d['provenance']['data_window']}). Целевая реальная просадка ~<b>{d['provenance']['expected_real_dd_pct']}%</b> при годовом лимите {d['provenance']['annual_dd_limit_pct']}%. Зависимость DD от размера риска (за последний год):<br>
+{' · '.join(f"{k}%→{v}%" for k,v in d['provenance']['dd_by_size_pct'].items())}<br>
+<span style="color:#94a3b8">Источник истины: <code>portfolio.PER_TRADE_RISK_PCT</code> — live-трейдер, этот отчёт и дашборд берут число отсюда.</span></div></div>
 <div class="grid">
   <div class="card"><div class="label">Прибыль (с kill-switch)</div><div class="val" style="color:{'#16a34a' if d['net']>=0 else '#dc2626'}">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год · годовой сброс · так торгует live</div></div>
   <div class="card"><div class="label">Прибыль (без лимитов)</div><div class="val" style="color:#64748b">${d['raw_net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['raw_return_pct']}% · теор. эдж без kill-switch</div></div>
