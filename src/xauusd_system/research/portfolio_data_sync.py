@@ -61,7 +61,8 @@ def sync_all(timeframes=("M15", "D1"), recent_bars: int = _RECENT_BARS) -> dict:
                         cur.execute("CREATE TEMP TABLE _stage (LIKE market.ohlc INCLUDING DEFAULTS) ON COMMIT DROP")
                         with cur.copy("COPY _stage(instrument_id,timeframe,ts,open,high,low,close,volume) FROM STDIN") as cp:
                             cp.write(buf.read())
-                        cur.execute("""INSERT INTO market.ohlc SELECT * FROM _stage
+                        cur.execute("""INSERT INTO market.ohlc(instrument_id,timeframe,ts,open,high,low,close,volume)
+                                       SELECT instrument_id,timeframe,ts,open,high,low,close,volume FROM _stage
                                        ON CONFLICT(instrument_id,timeframe,ts) DO UPDATE
                                        SET high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close, volume=EXCLUDED.volume""")
                     conn.commit()
