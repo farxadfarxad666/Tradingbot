@@ -39,6 +39,7 @@ class PortfolioState:
     day: str = ""
     day_pnl: float = 0.0
     day_start_balance: float = 50_000.0
+    caught_up: bool = False  # one-shot: entered already-running trends on launch
 
 
 def _regime(m15) -> int:
@@ -53,8 +54,10 @@ class PortfolioLiveTrader:
     def __init__(self, *, symbols=None, risk_pct: float = DEFAULT_RISK_PCT, balance: float = 50_000.0,
                  daily_stop_pct: float = 0.05, total_stop_pct: float = 0.10,
                  bricks: list[Brick] | None = None, state_path: str | Path = DEFAULT_STATE,
-                 executor=None, total_risk_budget: float = 0.005, max_concurrent: int = 10) -> None:
+                 executor=None, total_risk_budget: float = 0.005, max_concurrent: int = 10,
+                 catch_up: bool = False) -> None:
         self.symbols = symbols or DEFAULT_SYMBOLS
+        self.catch_up = catch_up
         # paper mode keeps risk_pct; live mode divides a 0.5% TOTAL budget across
         # up to max_concurrent positions so aggregate open risk never exceeds it.
         self.executor = executor
@@ -102,6 +105,9 @@ class PortfolioLiveTrader:
             self.state.day_start_balance = self.state.balance
         if self.executor is not None:
             self.state.day_pnl = self.state.balance - self.state.day_start_balance
+        if self.catch_up and not self.state.caught_up:
+            self._catch_up(events)
+            self.state.caught_up = True
         for sym in self.symbols:
             try:
                 m15 = db.load_ohlc(sym, "M15")
@@ -158,7 +164,7 @@ class PortfolioLiveTrader:
             actual_risk = self.executor.risk_for(sym, entry, stop0, lot)
             open_risk = sum(p.get("risk", 0.0) for b in self.state.positions.values() for p in b.values())
             if open_risk + actual_risk > self.total_risk_budget * self.state.balance:
-                events.append(f"SKIP {sym}/{name}: would breach 0.5% total "
+                events.append(f"SKIP {sym}/{name}: would breach {self.total_risk_budget*100:.1f}% total "
                               f"(${open_risk:.0f}+${actual_risk:.0f}>${self.total_risk_budget*self.state.balance:.0f})")
                 return
             res = self.executor.open(sym, sig["direction"], lot, stop0)
@@ -223,6 +229,51 @@ class PortfolioLiveTrader:
                     self._close(sym, name, pos["stop_loss"], datetime.now(timezone.utc), events)
                     events[-1] += " [broker-closed]"
 
+    def _synth_signal(self, sym: str, name: str, m15, direction: str) -> dict | None:
+        """A catch-up entry at the CURRENT price with a fresh 5xATR stop —
+        joins an already-running trend mid-way with a well-defined risk."""
+        brick = self.bricks[name]
+        tf = resample_timeframe(m15, brick.timeframe_hours)
+        if len(tf) < 20:
+            return None
+        trs = [max(tf[i].high - tf[i].low, abs(tf[i].high - tf[i - 1].close),
+                   abs(tf[i].low - tf[i - 1].close)) for i in range(1, len(tf))]
+        atr = sum(trs[-14:]) / 14
+        entry = m15[-1].close
+        d = 1 if direction == "BUY" else -1
+        stop = entry - d * atr * brick.config.trail_atr_mult
+        return {"direction": direction, "entry_price": entry, "stop_loss": stop,
+                "atr": atr, "bar_time": m15[-1].time.isoformat()}
+
+    def _catch_up(self, events: list[str]) -> None:
+        """One-shot: enter every trend that is ALREADY running right now (the
+        backtest holds it but we launched after it started). Seniors first so
+        H1 can confirm them; then the normal loop manages everything forward."""
+        from xauusd_system.research.portfolio import instrument_trades
+
+        rev = {"D1": "daily_swing", "H4": "h4_swing", "H2": "h2_swing", "H1": "h1_swing"}
+        order = {"D1": 0, "H4": 1, "H2": 2, "H1": 3}
+        events.append("CATCH-UP: entering already-running trends")
+        for sym in self.symbols:
+            try:
+                m15 = db.load_ohlc(sym, "M15")
+            except Exception:
+                continue
+            if len(m15) < 5000:
+                continue
+            regime = _regime(m15)
+            lb = m15[-1].time
+            self.state.positions.setdefault(sym, {})
+            active = [t for t in instrument_trades(sym)
+                      if t.exit_time and t.exit_time >= lb - timedelta(hours=3)]
+            for t in sorted(active, key=lambda x: order.get(x.timeframe, 9)):
+                name = rev.get(t.timeframe)
+                if not name or name not in self.bricks or name in self.state.positions[sym]:
+                    continue
+                sig = self._synth_signal(sym, name, m15, t.direction)
+                if sig and self._allow(sym, name, sig, regime):
+                    self._open(sym, name, self.bricks[name], sig, events)
+
     def status(self, events: list[str] | None = None) -> dict:
         opens = sum(len(v) for v in self.state.positions.values())
         dd = (self.state.peak - self.state.balance) / self.state.peak * 100.0 if self.state.peak else 0.0
@@ -246,6 +297,8 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
                    help="paper=sim only; mt5_dryrun=compute real lots/orders but DON'T send; mt5=REAL orders")
     p.add_argument("--total-risk-budget", type=float, default=0.005, help="live: max total open risk (0.005=0.5%)")
     p.add_argument("--max-concurrent", type=int, default=10, help="live: cap on simultaneous positions")
+    p.add_argument("--catch-up", action="store_true",
+                   help="on first cycle, enter trends already running (one-shot), then trade normally")
     args = p.parse_args(argv)
 
     executor = None
@@ -257,7 +310,7 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
               f"{args.total_risk_budget/args.max_concurrent*100:.3f}% per trade", flush=True)
     trader = PortfolioLiveTrader(risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path,
                                  executor=executor, total_risk_budget=args.total_risk_budget,
-                                 max_concurrent=args.max_concurrent)
+                                 max_concurrent=args.max_concurrent, catch_up=args.catch_up)
 
     def _cycle() -> None:
         st = trader.evaluate()
