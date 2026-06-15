@@ -92,6 +92,41 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
     }
 
 
+def _walk_withdraw(trades, r_per_dollar: float) -> dict:
+    """Model: skim ALL profit back to $50k at each month-end (monthly income, no
+    cushion). Floor stays $45k — without an accumulating buffer every drawdown is
+    10% away, so the account is lost far more often. On a floor hit, re-deposit
+    $50k and continue (to count how OFTEN it blows up)."""
+    bal = BASE
+    cur_month = None
+    income: dict[str, float] = defaultdict(float)
+    losses: list[str] = []
+    total = 0.0
+    for t in trades:
+        mk = f"{t.exit_time.year}-{t.exit_time.month:02d}"
+        if cur_month is None:
+            cur_month = mk
+        if mk != cur_month:
+            if bal > BASE:
+                income[cur_month] = bal - BASE
+                total += bal - BASE
+                bal = BASE
+            else:
+                income.setdefault(cur_month, 0.0)
+            cur_month = mk
+        bal += t.r_multiple * r_per_dollar
+        if bal <= BASE - TOTAL_STOP * BASE:   # hit the $45k floor -> account lost
+            losses.append(t.exit_time.strftime("%Y-%m-%d"))
+            bal = BASE
+    if bal > BASE:
+        income[cur_month] = bal - BASE
+        total += bal - BASE
+    months = sorted(income)
+    return {"income": {m: round(income[m]) for m in months}, "loss_dates": losses,
+            "total": round(total), "income_months": sum(1 for m in months if income[m] > 0),
+            "n_months": len(months)}
+
+
 def build_report() -> dict:
     from xauusd_system.research.portfolio import DEFAULT_SYMBOLS, instrument_trades
     from xauusd_system.research.portfolio_costs import load_swap_table
@@ -129,11 +164,14 @@ def build_report() -> dict:
         below = -min_eq / BASE * 100.0  # 0 if the year never went underwater vs its start
         per_year.append({"year": y, "pnl": round(pnl), "max_dd": round(below, 1), "breach": below >= 10})
 
+    withdraw = _walk_withdraw(trades, r_per_dollar)
+
     per_symbol = defaultdict(float)
     for t in trades:
         per_symbol[t.symbol] += t.r_multiple * r_per_dollar
     return {
         "per_year": per_year,
+        "withdraw": withdraw,
         # monthly table shows the RAW edge (all months populated, 31/52 green).
         "months": raw["months"],
         "monthly_pnl": raw["monthly_pnl"],
@@ -176,6 +214,13 @@ def render_html(d: dict) -> str:
         f'<td style="text-align:right;color:{"#dc2626" if r["breach"] else "#16a34a"};font-weight:600">'
         f'{"⚠ СЧЁТ ПОТЕРЯН" if r["breach"] else "жив"}</td></tr>'
         for r in d["per_year"])
+    wd = d["withdraw"]
+    loss_months = {ld[:7] for ld in wd["loss_dates"]}
+    wrows = "".join(
+        f'<tr><td>{m}{" <span style=color:#dc2626;font-weight:700>⚠ потеря счёта</span>" if m in loss_months else ""}</td>'
+        f'<td style="text-align:right;color:{"#16a34a" if wd["income"][m] > 0 else "#64748b"}">'
+        f'{("+$" + format(wd["income"][m], ",")) if wd["income"][m] > 0 else "0 (убыточный)"}</td></tr>'
+        for m in sorted(wd["income"]))
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="120">
 <title>Backtest — месяцы и просадка</title><style>
@@ -212,6 +257,14 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">просадка ниже старта</th><th style="text-align:right">счёт</th></tr>
 {yrows}</table>
 <div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол $45k). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол $45k отодвигается.</div></div>
+<div class="panel" style="border-left:3px solid #f59e0b"><h2>💸 Со снятием прибыли каждый месяц (ским до $50k — без подушки)</h2>
+<div class="grid">
+  <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${round(wd['total']/wd['n_months']):,}/мес среднее</div></div>
+  <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*wd['income_months']/wd['n_months'])}% · остальные ноль</div></div>
+  <div class="card"><div class="label">Счёт потерян</div><div class="val" style="color:#dc2626">{len(wd['loss_dates'])} раз</div><div style="color:#94a3b8;font-size:12px">≈ каждые {round(wd['n_months']/max(1,len(wd['loss_dates'])))} мес · без подушки пол $45k всегда близко</div></div>
+</div>
+<div style="color:#94a3b8;font-size:12px;margin-bottom:10px">⚠️ Снимая ВСЮ прибыль, убираешь подушку → счёт теряется <b style="color:#dc2626">{len(wd['loss_dates'])} раз</b> вместо 1 (когда копишь). Даты потерь: {', '.join(wd['loss_dates']) or '—'}.</div>
+<table><tr><th>Месяц</th><th style="text-align:right">снял бы ($)</th></tr>{wrows}</table></div>
 <div class="panel"><h2>По месяцам: прибыль (зелёный/красный) + просадка НИЖЕ старта года (жёлтый; 0% = месяц был в плюсе)</h2>
 <table><tr><th>Месяц</th><th style="text-align:right">P&L</th><th>прибыль</th><th style="text-align:right">DD</th><th>просадка</th></tr>
 {rows}</table></div>
