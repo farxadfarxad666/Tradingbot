@@ -22,7 +22,9 @@ PROCS: dict[str, list[str]] = {
     "data_sync": ["-m", "xauusd_system.research.portfolio_data_sync", "--loop", "300"],
     "trader": ["-m", "xauusd_system.research.portfolio_trader_loop",
                "--execution", "mt5", "--balance", "49500", "--interval-seconds", "600",
-               "--total-risk-budget", "0.01", "--max-concurrent", "5", "--max-per-symbol", "2",
+               # fixed 0.2%/trade, uncapped count: budget 3.6% / max 18 = the natural
+               # max (6 symbols x 3 TF), so the cap never artificially blocks. Max 3/symbol.
+               "--total-risk-budget", "0.036", "--max-concurrent", "18", "--max-per-symbol", "3",
                "--state-path", "data/runtime/portfolio_trader_state_live.json",
                "--status-path", "data/runtime/portfolio_trader_status_live.json"],
     "monitor": ["-m", "xauusd_system.research.portfolio_breakout_monitor", "--loop", "300"],
