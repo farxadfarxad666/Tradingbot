@@ -13,9 +13,10 @@ def test_close_r_multiple_sizing(tmp_path) -> None:
     tr.state.positions["GOLD"] = {"daily_swing": {"direction": "BUY", "entry_price": 2000.0,
         "stop0": 1980.0, "stop_loss": 1980.0, "atr": 10.0, "trail": 5.0, "peak": 2040.0,
         "last_bar_time": "2026-01-01T00:00:00+00:00"}}
-    # exit at 2040 -> R = (2040-2000)/20 = +2R ; pnl = 50000*1%*2 = +1000
+    # exit at 2040 -> +2R, minus GOLD spread (0.00015*2000/20=0.015R) = 1.985R
+    # pnl = 50000 * 1% * 1.985 = +992.5
     tr._close("GOLD", "daily_swing", 2040.0, datetime(2026, 1, 2, tzinfo=timezone.utc), [])
-    assert abs(tr.state.balance - 51000.0) < 1e-6
+    assert abs(tr.state.balance - 50992.5) < 1e-6
 
 
 def test_hierarchy_blocks_h1_without_senior(tmp_path) -> None:

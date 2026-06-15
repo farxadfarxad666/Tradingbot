@@ -22,7 +22,7 @@ from pathlib import Path
 from xauusd_system.indicators import ema
 from xauusd_system.research import db
 from xauusd_system.research.daily_swing import latest_entry_signal, resample_daily, resample_timeframe
-from xauusd_system.research.portfolio import DEFAULT_RISK_PCT, DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY
+from xauusd_system.research.portfolio import DEFAULT_RISK_PCT, DEFAULT_SPREAD_PCT, DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY
 from xauusd_system.research.swing_ensemble import Brick
 
 _SENIOR = {"daily_swing", "h4_swing", "h2_swing"}
@@ -278,6 +278,8 @@ class PortfolioLiveTrader:
         d = 1 if pos["direction"] == "BUY" else -1
         sd = abs(pos["entry_price"] - pos["stop0"])
         r = (exit_price - pos["entry_price"]) * d / sd if sd else 0.0
+        if self.executor is None and sd:  # paper: charge the spread so paper R matches the backtest
+            r -= DEFAULT_SPREAD_PCT.get(sym, 0.0003) * pos["entry_price"] / sd
         pnl = self.state.balance * self.risk_pct * r
         if self.executor is None:  # paper: our sim balance tracks P&L
             self.state.balance += pnl
