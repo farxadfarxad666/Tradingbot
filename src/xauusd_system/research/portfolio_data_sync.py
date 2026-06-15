@@ -74,16 +74,27 @@ def sync_all(timeframes=("M15", "D1"), recent_bars: int = _RECENT_BARS) -> dict:
     return report
 
 
+SYNC_STATUS_PATH = "data/runtime/portfolio_sync_status.json"
+
+
 def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
+    import json
+    from pathlib import Path
+
     p = argparse.ArgumentParser(description="Sync portfolio M15/D1 from MT5 into Postgres")
     p.add_argument("--loop", type=int, default=0, help="seconds between syncs (0 = run once)")
     args = p.parse_args(argv)
 
     def _once() -> None:
         rep = sync_all()
-        stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        now = datetime.now(timezone.utc)
         added = sum(v for tfs in rep.values() for v in tfs.values())
-        print(f"[{stamp}] synced {len(rep)} instruments, +{added} new bars", flush=True)
+        # heartbeat the trader reads to gate live entries on data freshness
+        sp = Path(SYNC_STATUS_PATH)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(json.dumps({"updated_at": now.isoformat(), "instruments": len(rep),
+                                  "bars_added": added}, indent=2), encoding="utf-8")
+        print(f"[{now.strftime('%H:%M:%S')}] synced {len(rep)} instruments, +{added} new bars", flush=True)
 
     if args.loop <= 0:
         _once()

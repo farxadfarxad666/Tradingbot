@@ -68,7 +68,14 @@ class _FakeExec:
 
     def open(self, *a):
         self.opened += 1
-        return {"dry_run": True, "ticket": None, "price": 2000.0, "lot": 0.10}
+        return {"dry_run": True, "ticket": 1, "price": 2000.0, "lot": 0.10}
+
+    def close(self, *a):
+        return True
+
+    def close_all(self):
+        self.closed_all = getattr(self, "closed_all", 0) + 1
+        return 1
 
 
 def test_total_risk_cap_blocks_overbudget(tmp_path) -> None:
@@ -85,3 +92,55 @@ def test_total_risk_cap_blocks_overbudget(tmp_path) -> None:
     tr._open("GOLD", "h2_swing", brick, sig, [])  # would be $360 > $250 -> blocked
     assert "h2_swing" not in tr.state.positions["GOLD"]
     assert ex.opened == 1  # only the first real open went through
+
+
+def test_closed_drops_forming_bar() -> None:
+    from xauusd_system.research.portfolio_trader_loop import _closed
+    assert _closed([1, 2, 3]) == [1, 2]  # forming last bar dropped
+    assert _closed([1]) == []
+    assert _closed([]) == []
+
+
+def test_corrupt_state_raises_not_silently_resets(tmp_path) -> None:
+    import pytest
+    sp = tmp_path / "s.json"
+    sp.write_text("{ this is not json", encoding="utf-8")
+    with pytest.raises(Exception):  # must NOT silently reset (would erase day drawdown)
+        PortfolioLiveTrader(symbols=["GOLD"], state_path=sp)
+
+
+def test_kill_switch_flattens_and_latches(tmp_path) -> None:
+    ex = _FakeExec(fixed_risk=100.0)
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json",
+                             executor=ex, total_risk_budget=0.02)
+    tr.state.peak = 50_000.0
+    tr.state.balance = 44_000.0  # 12% DD > 10% total stop
+    tr.state.positions["GOLD"] = {"daily_swing": {"direction": "BUY", "entry_price": 2000.0,
+        "stop0": 1980.0, "stop_loss": 1980.0, "risk": 100.0, "ticket": 1, "lot": 0.1}}
+    tr._enforce_kill_switch([])
+    assert ex.closed_all == 1
+    assert tr.state.kill_latched and tr.state.kill_reason == "total"
+    assert not tr.state.positions["GOLD"]  # everything flattened
+    # latched -> no new entries even if numbers recover
+    sig = {"direction": "BUY"}
+    assert tr._allow("GOLD", "daily_swing", sig, regime=1) is False
+
+
+def test_open_records_last_entry_for_reentry_guard(tmp_path) -> None:
+    tr = _tr(tmp_path)  # paper
+    tr.state.positions["GOLD"] = {}
+    sig = {"direction": "BUY", "entry_price": 2000.0, "stop_loss": 1980.0, "atr": 10.0,
+           "bar_time": "2026-01-01T00:00:00+00:00"}
+    tr._open("GOLD", "daily_swing", tr.bricks["daily_swing"], sig, [])
+    assert tr.state.last_entry["GOLD/daily_swing"] == "2026-01-01T00:00:00+00:00"
+
+
+def test_data_stale_gate(tmp_path) -> None:
+    import json
+    from datetime import datetime, timezone
+    sync = tmp_path / "sync.json"
+    tr = PortfolioLiveTrader(symbols=["GOLD"], state_path=tmp_path / "s.json",
+                             sync_status_path=str(sync), stale_seconds=900)
+    assert tr._data_stale() is True  # no sync file -> stale
+    sync.write_text(json.dumps({"updated_at": datetime.now(timezone.utc).isoformat()}))
+    assert tr._data_stale() is False
