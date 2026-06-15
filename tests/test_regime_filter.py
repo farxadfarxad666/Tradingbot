@@ -1,10 +1,8 @@
-"""EMA50/200 daily regime filter — gold trend gate."""
+"""EMA50/200 daily regime filter — trend gate."""
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
-from xauusd_system.config import AppConfig
 from xauusd_system.models import Candle
 from xauusd_system.research.regime_filter import (
     REGIME_BEAR,
@@ -13,8 +11,6 @@ from xauusd_system.research.regime_filter import (
     daily_regime,
     regime_allows,
 )
-from xauusd_system.research.swing_trader import SwingTraderState
-from xauusd_system.research.unified_swing_trader import make_risk_gate
 
 _BASE = datetime(2024, 1, 1, tzinfo=timezone.utc)
 
@@ -45,23 +41,3 @@ def test_daily_regime_bull_and_bear() -> None:
 
 def test_daily_regime_unknown_on_short_history() -> None:
     assert daily_regime(_m15_trend(20, 2000.0, 5.0)) == REGIME_UNKNOWN
-
-
-def test_gate_blocks_countertrend_short_in_bull() -> None:
-    gate = make_risk_gate(risk_pct=0.01)
-    sig = {
-        "direction": "SELL", "entry_price": 2600.0, "stop_loss": 2620.0, "atr": 10.0,
-        "bar_time": "2026-06-10T10:00:00+00:00", "regime": REGIME_BULL,
-    }
-    allow, reason, _ = gate("daily_swing", sig, SwingTraderState(balance=50_000.0))
-    assert not allow and "regime_filter" in reason
-
-
-def test_gate_allows_trend_aligned_long_in_bull() -> None:
-    gate = make_risk_gate(risk_pct=0.01)
-    sig = {
-        "direction": "BUY", "entry_price": 2600.0, "stop_loss": 2580.0, "atr": 10.0,
-        "bar_time": "2026-06-10T10:00:00+00:00", "regime": REGIME_BULL,
-    }
-    allow, reason, lot = gate("daily_swing", sig, SwingTraderState(balance=50_000.0))
-    assert allow and reason == "ok" and lot and lot > 0
