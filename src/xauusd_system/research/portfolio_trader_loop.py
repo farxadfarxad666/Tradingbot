@@ -143,6 +143,7 @@ class PortfolioLiveTrader:
                 self.state.peak = max(self.state.peak, bal)
             self._reconcile(events)
         today = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+        new_year = self.state.day[:4] != today[:4]
         if today != self.state.day:
             self.state.day = today
             self.state.day_pnl = 0.0
@@ -150,6 +151,17 @@ class PortfolioLiveTrader:
             if self.state.kill_reason == "daily":  # daily latch clears on a new day
                 self.state.kill_latched = False
                 self.state.kill_reason = ""
+            # ANNUAL reset: the total-10% halt is a per-YEAR risk limit. Every Jan 1
+            # the drawdown baseline rebaselines to the current balance (so the 10% is
+            # measured from each year's high) and a total halt clears — a chop year
+            # that tripped it resumes next year instead of dying for good. This is
+            # the most profitable kill-switch handling (backtest 2022-2026: permanent
+            # latch -$3.4k vs annual reset +$34.4k). Matches portfolio_backtest_report.
+            if new_year:
+                self.state.peak = self.state.balance
+                if self.state.kill_reason == "total":
+                    self.state.kill_latched = False
+                    self.state.kill_reason = ""
         if self.executor is not None:
             self.state.day_pnl = self.state.balance - self.state.day_start_balance
             self._enforce_kill_switch(events)
