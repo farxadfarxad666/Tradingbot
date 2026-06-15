@@ -35,7 +35,8 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
     day) and the total-10% halt with an ANNUAL reset — a 10% drawdown halts trading
     for the rest of that year, then the baseline rebaselines on Jan 1 and trading
     resumes (the most profitable handling; matches live)."""
-    equity = peak = BASE
+    equity = BASE
+    year_start_eq = BASE  # DD floor rebaselines each Jan 1 (annual-risk rule)
     max_dd = 0.0
     halted = False
     daily_hits = 0
@@ -50,10 +51,11 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
         y = t.exit_time.year
         m = f"{y}-{t.exit_time.month:02d}"
         day = t.exit_time.date()
-        if kill and y != cur_year:  # annual reset: clear the total-halt, rebaseline DD
-            halted = False
-            peak = equity
-        cur_year = y
+        if y != cur_year:  # new calendar year: rebaseline the DD floor + clear the halt
+            if kill:
+                halted = False
+            year_start_eq = equity
+            cur_year = y
         if day != cur_day:
             cur_day, day_start, day_blocked = day, equity, False
         monthly_pnl.setdefault(m, 0.0)  # keep the month on the axis even if skipped
@@ -61,17 +63,20 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
             pnl = t.r_multiple * r_per_dollar
             equity += pnl
             monthly_pnl[m] += pnl
-            peak = max(peak, equity)
             if kill:
-                if equity - day_start <= -DAILY_STOP * equity and not day_blocked:
+                if equity - day_start <= -DAILY_STOP * day_start and not day_blocked:
                     day_blocked = True
                     daily_hits += 1
-                if (peak - equity) / peak >= TOTAL_STOP and not halted:
+                # account lost = equity drops 10% BELOW the year-start baseline
+                if (year_start_eq - equity) / BASE >= TOTAL_STOP and not halted:
                     halted = True
                     halt_years.add(y)
-        dd = (peak - equity) / peak * 100.0
-        max_dd = max(max_dd, dd)
-        monthly_dd[m] = dd
+        # DD = max drop BELOW the year-start baseline (NOT trailing from an intra-year
+        # peak): a profitable month that pulls back from a high but stays above the
+        # year-start shows 0% — it never risked the floor.
+        below = max(0.0, year_start_eq - equity) / BASE * 100.0
+        max_dd = max(max_dd, below)
+        monthly_dd[m] = max(monthly_dd.get(m, 0.0), below)
     months = sorted(monthly_pnl)
     net = equity - BASE
     yrs = len(months) / 12 if months else 1
@@ -108,16 +113,21 @@ def build_report() -> dict:
     by_year: dict[int, list] = defaultdict(list)
     for t in trades:
         by_year[t.exit_time.year].append(t)
+    # DD measure = max drop BELOW the year-start baseline ($50k), NOT trailing from
+    # the intra-year peak. A profitable year that pulls back from a high but stays
+    # above its start shows ~0% — it never risked the floor. "Account lost" = the
+    # below-baseline drop reaches 10% (the $45k floor at base $50k).
     per_year = []
     for y in sorted(by_year):
-        eq = peak = mdd = pnl = 0.0
+        eq = pnl = 0.0
+        min_eq = 0.0
         for t in by_year[y]:
             v = t.r_multiple * r_per_dollar
             eq += v
             pnl += v
-            peak = max(peak, eq)
-            mdd = max(mdd, (peak - eq) / BASE * 100.0)  # DD as % of the $50k account
-        per_year.append({"year": y, "pnl": round(pnl), "max_dd": round(mdd, 1), "breach": mdd >= 10})
+            min_eq = min(min_eq, eq)
+        below = -min_eq / BASE * 100.0  # 0 if the year never went underwater vs its start
+        per_year.append({"year": y, "pnl": round(pnl), "max_dd": round(below, 1), "breach": below >= 10})
 
     per_symbol = defaultdict(float)
     for t in trades:
@@ -164,7 +174,7 @@ def render_html(d: dict) -> str:
         f'<td style="text-align:right;color:{"#16a34a" if r["pnl"]>=0 else "#dc2626"}">${r["pnl"]:+,}</td>'
         f'<td style="text-align:right;color:#f59e0b">−{r["max_dd"]}%</td>'
         f'<td style="text-align:right;color:{"#dc2626" if r["breach"] else "#16a34a"};font-weight:600">'
-        f'{"⚠ пробой" if r["breach"] else "ок"}</td></tr>'
+        f'{"⚠ СЧЁТ ПОТЕРЯН" if r["breach"] else "жив"}</td></tr>'
         for r in d["per_year"])
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="120">
@@ -193,16 +203,16 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div class="grid">
   <div class="card"><div class="label">Прибыль (с kill-switch)</div><div class="val" style="color:{'#16a34a' if d['net']>=0 else '#dc2626'}">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год · годовой сброс · так торгует live</div></div>
   <div class="card"><div class="label">Прибыль (без лимитов)</div><div class="val" style="color:#64748b">${d['raw_net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['raw_return_pct']}% · теор. эдж без kill-switch</div></div>
-  <div class="card"><div class="label">Макс просадка</div><div class="val" style="color:#f59e0b">−{d['max_dd']}%</div><div style="color:#94a3b8;font-size:12px">без лимитов было бы −{d['raw_max_dd']}% · лимит 10%</div></div>
-  <div class="card"><div class="label">Halt (10% за год)</div><div class="val" style="color:{'#dc2626' if d['halt_years'] else '#16a34a'}">{(', '.join(str(y) for y in d['halt_years'])) if d['halt_years'] else 'ни разу'}</div><div style="color:#94a3b8;font-size:12px">{'эти годы стоп до 1 янв, потом сам включается' if d['halt_years'] else 'DD не дошёл до 10%'} · дн.стопов: {d['daily_hits']}</div></div>
+  <div class="card"><div class="label">Макс просадка ниже старта</div><div class="val" style="color:#f59e0b">−{d['max_dd']}%</div><div style="color:#94a3b8;font-size:12px">без kill-switch было бы −{d['raw_max_dd']}% · пол потери 10%</div></div>
+  <div class="card"><div class="label">Счёт потерян (года)</div><div class="val" style="color:{'#dc2626' if d['halt_years'] else '#16a34a'}">{(', '.join(str(y) for y in d['halt_years'])) if d['halt_years'] else 'ни разу'}</div><div style="color:#94a3b8;font-size:12px">{'упал на 10% ниже старта года → стоп до 1 янв' if d['halt_years'] else 'просадка не дошла до 10%'} · дн.−5%: {d['daily_hits']}</div></div>
   <div class="card"><div class="label">Плюсовых месяцев</div><div class="val">{d['win_months']}/{d['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*d['win_months']/d['n_months']) if d['n_months'] else 0}%</div></div>
   <div class="card"><div class="label">Сделок</div><div class="val">{d['trades']:,}</div></div>
 </div>
-<div class="panel"><h2>По годам: P&L + макс просадка ВНУТРИ года (риск считается за год, база $50k)</h2>
-<table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">макс DD</th><th style="text-align:right">лимит 10%</th></tr>
+<div class="panel"><h2>По годам: P&L + макс просадка НИЖЕ старта года (когда теряется счёт, база $50k)</h2>
+<table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">просадка ниже старта</th><th style="text-align:right">счёт</th></tr>
 {yrows}</table>
-<div style="color:#94a3b8;font-size:12px;margin-top:8px">Только 2022 (чоп) пробивает 10%. Остальные годы — плюс при DD &lt;8%. Оговорка: годовой сброс базы может «разрезать» просадку на стыке лет.</div></div>
-<div class="panel"><h2>По месяцам: прибыль (зелёный/красный) + просадка (жёлтый)</h2>
+<div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол $45k). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол $45k отодвигается.</div></div>
+<div class="panel"><h2>По месяцам: прибыль (зелёный/красный) + просадка НИЖЕ старта года (жёлтый; 0% = месяц был в плюсе)</h2>
 <table><tr><th>Месяц</th><th style="text-align:right">P&L</th><th>прибыль</th><th style="text-align:right">DD</th><th>просадка</th></tr>
 {rows}</table></div>
 <div class="panel"><h2>По инструментам (вклад в эдж, без лимитов)</h2><table>{syms}</table></div>
