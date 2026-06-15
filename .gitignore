@@ -18,3 +18,6 @@ data/runtime/test_*/
 data/runtime/tmp/
 data/runtime/test_*.sqlite3
 data/server_snapshots/
+
+# Claude Code local state / worktrees
+.claude/
