@@ -27,6 +27,15 @@ def test_hierarchy_blocks_h1_without_senior(tmp_path) -> None:
     assert tr._allow("GOLD", "h1_swing", sig, regime=1) is True  # senior present -> H1 allowed
 
 
+def test_max_per_symbol_caps_timeframes(tmp_path) -> None:
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json",
+                             executor=object(), max_per_symbol=2)
+    sig = {"direction": "BUY"}
+    tr.state.positions["GOLD"] = {"daily_swing": {"direction": "BUY"}, "h4_swing": {"direction": "BUY"}}
+    # already 2 timeframes on GOLD -> a 3rd is blocked
+    assert tr._allow("GOLD", "h2_swing", sig, regime=1) is False
+
+
 def test_regime_blocks_countertrend(tmp_path) -> None:
     tr = _tr(tmp_path)
     tr.state.positions["GOLD"] = {}
