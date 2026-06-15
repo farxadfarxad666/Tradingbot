@@ -55,9 +55,10 @@ class PortfolioLiveTrader:
                  daily_stop_pct: float = 0.05, total_stop_pct: float = 0.10,
                  bricks: list[Brick] | None = None, state_path: str | Path = DEFAULT_STATE,
                  executor=None, total_risk_budget: float = 0.005, max_concurrent: int = 10,
-                 catch_up: bool = False) -> None:
+                 catch_up: bool = False, max_per_symbol: int = 0) -> None:
         self.symbols = symbols or DEFAULT_SYMBOLS
         self.catch_up = catch_up
+        self.max_per_symbol = max_per_symbol  # 0 = unlimited; e.g. 2 = max 2 timeframes/instrument
         # paper mode keeps risk_pct; live mode divides a 0.5% TOTAL budget across
         # up to max_concurrent positions so aggregate open risk never exceeds it.
         self.executor = executor
@@ -139,6 +140,8 @@ class PortfolioLiveTrader:
             return False
         if self.executor is not None and self._open_count() >= self.max_concurrent:
             return False  # cap concurrent positions so total risk stays within budget
+        if self.max_per_symbol > 0 and len(self.state.positions.get(sym, {})) >= self.max_per_symbol:
+            return False  # cap timeframes per instrument (avoid single-symbol concentration)
         if regime != 0 and (regime == 1) != (sig["direction"] == "BUY"):
             return False  # regime filter
         if name == "h1_swing":  # hierarchy: H1 confirms an open senior same-direction
@@ -300,6 +303,8 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     p.add_argument("--max-concurrent", type=int, default=10, help="live: cap on simultaneous positions")
     p.add_argument("--catch-up", action="store_true",
                    help="on first cycle, enter trends already running (one-shot), then trade normally")
+    p.add_argument("--max-per-symbol", type=int, default=0,
+                   help="cap timeframes per instrument (0=unlimited, 2=max 2 TF/instrument)")
     args = p.parse_args(argv)
 
     executor = None
@@ -311,7 +316,8 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
               f"{args.total_risk_budget/args.max_concurrent*100:.3f}% per trade", flush=True)
     trader = PortfolioLiveTrader(risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path,
                                  executor=executor, total_risk_budget=args.total_risk_budget,
-                                 max_concurrent=args.max_concurrent, catch_up=args.catch_up)
+                                 max_concurrent=args.max_concurrent, catch_up=args.catch_up,
+                                 max_per_symbol=args.max_per_symbol)
 
     def _cycle() -> None:
         st = trader.evaluate()
