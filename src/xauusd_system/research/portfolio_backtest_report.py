@@ -90,9 +90,13 @@ h1{{font-size:19px;margin:0 0 2px}} .sub{{color:#94a3b8;font-size:12px;margin-bo
 .panel h2{{font-size:13px;margin:0 0 12px;color:#cbd5e1;text-transform:uppercase}}
 table{{width:100%;border-collapse:collapse;font-size:13px}} td,th{{padding:5px 8px;border-bottom:1px solid #334155;text-align:left}}
 th{{color:#94a3b8;font-size:11px;text-transform:uppercase}} a{{color:#38bdf8}}
+nav{{display:flex;gap:8px;margin-bottom:14px}}
+nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
+nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
+<nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a></nav>
 <h1>📊 Бэктест по месяцам + просадка</h1>
-<div class="sub">логика: 6 инструментов · 0.2%/сделку · без лимита количества (макс 3/инстр) · со swap · база ${d['base']:,.0f} (без компаунда) · <a href="/">← живая система</a></div>
+<div class="sub">логика: 6 инструментов · 0.2%/сделку · без лимита количества (макс 3/инстр) · со swap · база ${d['base']:,.0f} (без компаунда) · автообновление 120с</div>
 <div class="grid">
   <div class="card"><div class="label">Прибыль</div><div class="val" style="color:#16a34a">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год</div></div>
   <div class="card"><div class="label">Макс просадка</div><div class="val" style="color:#f59e0b">−{d['max_dd']}%</div><div style="color:#94a3b8;font-size:12px">лимит kill-switch 10%</div></div>

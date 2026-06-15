@@ -171,7 +171,11 @@ td,th{{padding:6px 8px;border-bottom:1px solid #334155;text-align:left}}
 th{{color:#94a3b8;font-weight:600;font-size:11px;text-transform:uppercase}}
 .badge{{display:inline-block;padding:5px 12px;border-radius:20px;font-size:13px;font-weight:600;color:#fff}}
 .chip{{display:inline-block;background:#334155;border-radius:6px;padding:3px 9px;margin:2px;font-size:12px}}
+nav{{display:flex;gap:8px;margin-bottom:14px}}
+nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
+nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
+<nav><a class="active" href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест по месяцам</a></nav>
 <h1>📈 Trend Portfolio — живая система</h1>
 <div class="sub">обновлено {upd} UTC · автообновление 60с · {mt5_badge} · 6 инструментов · D1/H4/H2/H1</div>
 
