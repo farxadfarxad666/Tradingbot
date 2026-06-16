@@ -65,6 +65,14 @@ class MT5Executor:
         ai = mt5.account_info()
         return float(ai.balance) if ai else None
 
+    def account_equity(self) -> float | None:
+        """Equity = balance + floating P&L of all open positions. This is what
+        the FTMO daily-loss limit is measured against (an open book bleeding
+        unrealised loss can breach the daily cap before anything closes)."""
+        mt5 = self._ensure()
+        ai = mt5.account_info()
+        return float(ai.equity) if ai else None
+
     def _filling(self, mt5, info):
         # symbol_info.filling_mode is a bitmask (the MT5 python module does NOT
         # expose SYMBOL_FILLING_* constants): bit0=FOK, bit1=IOC.
