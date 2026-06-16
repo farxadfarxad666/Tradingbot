@@ -71,10 +71,15 @@ RISK_SIZING_PROVENANCE = {
 
 # Live exposure caps (operational) — the single source the supervisor and dashboard
 # both read, so the running config can't drift from what the UI claims. Per-trade
-# 0.40% x 18 concurrent (6 symbols x 3 timeframes) = 7.2% total risk budget; the
-# concurrency cap is the natural max and never artificially blocks an entry.
+# 0.40% x 18 concurrent = 7.2% total risk budget (the binding TOTAL-open-risk limit).
+# MAX_PER_SYMBOL=4 (all four timeframes per instrument): the cap study 2026-06-16
+# found 3/symbol silently dropped the 4th-TF leg, halving the book (11.9%->22.0%/yr
+# at the SAME realized DD). MAX_CONCURRENT=18 + the 7.2% budget still cap TOTAL open
+# risk (peak stays ~18 positions / 7.2% — unchanged), so 4/symbol only improves the
+# COMPOSITION of the book, it does NOT raise total exposure. The floating daily
+# kill-switch (portfolio_trader_loop._day_blocked) backstops a correlated red day.
 MAX_CONCURRENT = 18
-MAX_PER_SYMBOL = 3
+MAX_PER_SYMBOL = 4
 TOTAL_RISK_BUDGET = round(PER_TRADE_RISK_PCT * MAX_CONCURRENT, 4)  # 0.072
 # Rough round-trip spread as a fraction of price, per instrument.
 DEFAULT_SPREAD_PCT = {
