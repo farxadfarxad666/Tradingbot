@@ -83,6 +83,7 @@ class PortfolioLiveTrader:
         self.total_stop_pct = total_stop_pct
         self.bricks = {b.name: b for b in (bricks or PORTFOLIO_LIBRARY)}
         self.state_path = Path(state_path)
+        self._equity: float | None = None  # live floating equity (transient, refreshed each cycle)
         self.state = self._load(balance)
 
     def _load(self, balance: float) -> PortfolioState:
@@ -102,6 +103,12 @@ class PortfolioLiveTrader:
         return (self.state.peak - self.state.balance) / self.state.peak >= self.total_stop_pct
 
     def _day_blocked(self) -> bool:
+        # FTMO daily 5%: live, measure on EQUITY (balance + floating) vs the
+        # day-start balance — an open book bleeding unrealised loss must trip the
+        # guard BEFORE it closes. Checking realized day_pnl alone is blind to a
+        # correlated red day (open risk is up to 7.2% — well past the 5% daily).
+        if self.executor is not None and self._equity is not None:
+            return (self._equity - self.state.day_start_balance) <= -self.daily_stop_pct * self.state.day_start_balance
         return self.state.day_pnl <= -self.daily_stop_pct * self.state.balance
 
     def _data_stale(self) -> bool:
@@ -141,6 +148,7 @@ class PortfolioLiveTrader:
             if bal:
                 self.state.balance = bal
                 self.state.peak = max(self.state.peak, bal)
+            self._equity = self.executor.account_equity() or bal or self.state.balance
             self._reconcile(events)
         today = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
         new_year = self.state.day[:4] != today[:4]
@@ -164,6 +172,11 @@ class PortfolioLiveTrader:
                     self.state.kill_reason = ""
         if self.executor is not None:
             self.state.day_pnl = self.state.balance - self.state.day_start_balance
+            if self._equity is not None:  # warn once floating day-loss passes half the 5% guard
+                day_eq_pnl = self._equity - self.state.day_start_balance
+                if day_eq_pnl <= -0.5 * self.daily_stop_pct * self.state.day_start_balance:
+                    events.append(f"⚠ floating дневной P&L ${day_eq_pnl:+.0f} (equity ${self._equity:.0f}) — "
+                                  f"guard −{self.daily_stop_pct*100:.0f}% при ${-self.daily_stop_pct*self.state.day_start_balance:.0f}")
             self._enforce_kill_switch(events)
         stale = self._data_stale() if self.executor is not None else False
         if stale:
@@ -363,6 +376,8 @@ class PortfolioLiveTrader:
         dd = (self.state.peak - self.state.balance) / self.state.peak * 100.0 if self.state.peak else 0.0
         return {
             "status": "portfolio-live-trader", "balance": round(self.state.balance, 2),
+            "equity": round(self._equity, 2) if self._equity is not None else None,
+            "day_equity_pnl": round(self._equity - self.state.day_start_balance, 2) if self._equity is not None else None,
             "open_positions": opens, "closed_count": len(self.state.closed),
             "drawdown_pct": round(dd, 2), "day_pnl": round(self.state.day_pnl, 2),
             "halted": self._halted(), "kill_latched": self.state.kill_latched,
