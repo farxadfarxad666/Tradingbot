@@ -54,19 +54,32 @@ def _mt5_snapshot() -> dict:
         ai = mt5.account_info()
         floats = {p.ticket: p.profit for p in (mt5.positions_get() or []) if p.magic == 770_001}
         # realized P&L of THIS bot's trades only (magic 770001 — excludes the legacy
-        # gold orphan), per month, from the broker's deal history: net = profit +
-        # swap + commission. This is the authoritative "what the bot actually made".
-        by_month: dict[str, float] = defaultdict(float)
+        # gold orphan), from the broker's deal history: net = profit + swap +
+        # commission. Authoritative "what the bot actually made", per month AND per
+        # year (with the max intra-year drawdown of the cumulative realized curve).
         deals = mt5.history_deals_get(datetime(2026, 1, 1, tzinfo=timezone.utc),
                                       datetime.now(timezone.utc) + timedelta(days=1))
-        for dl in (deals or []):
-            if getattr(dl, "magic", 0) != 770_001:
-                continue
-            mk = datetime.fromtimestamp(dl.time, tz=timezone.utc).strftime("%Y-%m")
-            by_month[mk] += float(dl.profit) + float(getattr(dl, "swap", 0.0)) + float(getattr(dl, "commission", 0.0))
+        magic_deals = sorted(
+            ((dl.time, float(dl.profit) + float(getattr(dl, "swap", 0.0)) + float(getattr(dl, "commission", 0.0)))
+             for dl in (deals or []) if getattr(dl, "magic", 0) == 770_001),
+            key=lambda x: x[0])
+        by_month: dict[str, float] = defaultdict(float)
+        by_year: dict[str, dict] = {}
+        cum: dict[str, float] = defaultdict(float)
+        peak: dict[str, float] = defaultdict(float)
+        for ts, net in magic_deals:
+            t = datetime.fromtimestamp(ts, tz=timezone.utc)
+            by_month[t.strftime("%Y-%m")] += net
+            y = t.strftime("%Y")
+            cum[y] += net
+            peak[y] = max(peak[y], cum[y])
+            yr = by_year.setdefault(y, {"pnl": 0.0, "dd": 0.0})
+            yr["dd"] = max(yr["dd"], peak[y] - cum[y])  # max drop from the intra-year peak ($)
+        for y in by_year:
+            by_year[y]["pnl"] = cum[y]
         snap = {"equity": float(ai.equity) if ai else None,
                 "balance": float(ai.balance) if ai else None, "floats": floats,
-                "realized_by_month": dict(by_month)}
+                "realized_by_month": dict(by_month), "realized_by_year": by_year}
         mt5.shutdown()
         return snap
     except Exception:
@@ -109,18 +122,32 @@ def build_live_dashboard() -> dict:
     day_pnl = float(fday) if fday is not None else realized_day_pnl
 
     realized_by_month = mt5.get("realized_by_month") or {}
+    realized_by_year = mt5.get("realized_by_year") or {}
     if not realized_by_month:  # MT5 history unavailable -> fall back to the trader's own closed log
         agg: dict[str, float] = defaultdict(float)
-        for c in (state.get("closed") or []):
-            xt = c.get("exit_time") or ""
+        cl = sorted(((c.get("exit_time") or "", float(c.get("pnl") or 0.0)) for c in (state.get("closed") or [])),
+                    key=lambda x: x[0])
+        cumy: dict[str, float] = defaultdict(float)
+        peaky: dict[str, float] = defaultdict(float)
+        yr_agg: dict[str, dict] = {}
+        for xt, pnl in cl:
             if len(xt) >= 7:
-                agg[xt[:7]] += float(c.get("pnl") or 0.0)
+                agg[xt[:7]] += pnl
+            if len(xt) >= 4:
+                y = xt[:4]
+                cumy[y] += pnl
+                peaky[y] = max(peaky[y], cumy[y])
+                yr_agg.setdefault(y, {"pnl": 0.0, "dd": 0.0})["dd"] = max(yr_agg[y]["dd"], peaky[y] - cumy[y])
+        for y in yr_agg:
+            yr_agg[y]["pnl"] = cumy[y]
         realized_by_month = dict(agg)
+        realized_by_year = yr_agg
 
     return {
         "balance": balance, "equity": equity, "peak": peak,
         "dd_pct": dd_pct, "day_pnl": day_pnl, "realized_day_pnl": realized_day_pnl,
         "day_pnl_floating": fday is not None, "realized_by_month": realized_by_month,
+        "realized_by_year": realized_by_year,
         "day_pnl_pct": day_pnl / balance * 100.0 if balance else 0.0,
         "halted": bool(status.get("halted")),
         "open_risk": open_risk, "open_risk_pct": open_risk / balance * 100.0 if balance else 0.0,
@@ -200,6 +227,16 @@ def render_html(d: dict) -> str:
     else:
         pnl_rows = '<tr><td colspan="2" style="color:#94a3b8">бот ещё не закрывал сделок</td></tr>'
 
+    ry = d.get("realized_by_year") or {}
+    if ry:
+        year_rows = "".join(
+            f'<tr><td>{y}</td>'
+            f'<td style="text-align:right;color:{"#16a34a" if ry[y]["pnl"] >= 0 else "#dc2626"}">${ry[y]["pnl"]:+,.2f}</td>'
+            f'<td style="text-align:right;color:#f59e0b">−${ry[y]["dd"]:,.0f} ({ry[y]["dd"] / 50000 * 100:.1f}%)</td></tr>'
+            for y in sorted(ry))
+    else:
+        year_rows = '<tr><td colspan="3" style="color:#94a3b8">бот ещё не закрывал сделок</td></tr>'
+
     upd = (d["updated_at"] or "")[11:19]
     mt5_badge = "MT5 live" if d["mt5_ok"] else "MT5 нет (данные из state)"
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -259,6 +296,11 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 {pnl_rows}
 <tr style="border-top:2px solid #475569"><td style="font-weight:700">ИТОГО</td><td style="text-align:right;font-weight:700;color:{pnl_total_col}">${pnl_total:+,.2f}</td></tr></table>
 <div style="color:#64748b;font-size:11px;margin-top:6px">Только сделки этого бота (magic 770001), из истории MT5: profit + swap + комиссия. Легаси gold (magic 260427) не входит. С запуска 2026-06-14.</div></div>
+
+<div class="panel" style="border-left:3px solid #16a34a"><h2>📅 Реальные результаты бота по годам</h2><table>
+<tr><th>Год</th><th style="text-align:right">P&L (реализ.)</th><th style="text-align:right">макс просадка</th></tr>
+{year_rows}</table>
+<div style="color:#64748b;font-size:11px;margin-top:6px">Реальные сделки бота (magic 770001). Просадка = макс падение кумулятивной прибыли внутри года (% от $50k). Реальные данные — бот живёт с 2026-06-14, поэтому пока только текущий год.</div></div>
 
 <div class="panel"><h2>⚙️ Конфигурация</h2>
 <div>{''.join(f'<span class="chip">{x}</span>' for x in ['GOLD','BTCUSD','SP500','NAS100','NATGAS','JP225'])}</div>

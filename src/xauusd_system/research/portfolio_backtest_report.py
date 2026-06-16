@@ -269,6 +269,7 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
 <nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a></nav>
 <h1>📊 Бэктест по месяцам + просадка</h1>
+<div style="background:#7c2d12;border:1px solid #ea580c;border-radius:10px;padding:11px 14px;margin:6px 0 14px;color:#fed7aa;font-size:13px">⚠ <b>Это БЭКТЕСТ</b> — симуляция нашей стратегии (те же брики/regime/swap, что и в live) на истории <b>2022-2026</b>. Это <b>НЕ реальные деньги</b>: бот реально торгует с 2026-06-14. Реальный P&L бота — на <a href="/" style="color:#fdba74;font-weight:600">живой странице</a>.</div>
 <div class="sub">логика: 6 инструментов · {d['per_trade_pct']}%/сделку · со swap · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>
 <div class="panel" style="border-left:3px solid #0f766e"><h2>Откуда {d['per_trade_pct']}%/сделку (провенанс для аудита)</h2>
 <div style="color:#cbd5e1;font-size:13px;line-height:1.6">Выбрано <b>{d['provenance']['chosen_date']}</b> на основе <b>{d['provenance']['basis']}</b> (окно {d['provenance']['data_window']}). Целевая реальная просадка ~<b>{d['provenance']['expected_real_dd_pct']}%</b> при годовом лимите {d['provenance']['annual_dd_limit_pct']}%. Зависимость DD от размера риска (за последний год):<br>
@@ -282,11 +283,11 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
   <div class="card"><div class="label">Плюсовых месяцев</div><div class="val">{d['win_months']}/{d['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*d['win_months']/d['n_months']) if d['n_months'] else 0}%</div></div>
   <div class="card"><div class="label">Сделок</div><div class="val">{d['trades']:,}</div></div>
 </div>
-<div class="panel"><h2>По годам: P&L + макс просадка НИЖЕ старта года (когда теряется счёт, база $50k)</h2>
+<div class="panel"><h2>🧪 БЭКТЕСТ · По годам: P&L + макс просадка НИЖЕ старта года (когда теряется счёт, база $50k)</h2>
 <table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">просадка ниже старта</th><th style="text-align:right">счёт</th></tr>
 {yrows}</table>
 <div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол $45k). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол $45k отодвигается. <b style="color:#f59e0b">Таблица БЕЗ кэпа</b>; с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} kill-switch срабатывает в годы: <b style="color:#dc2626">{', '.join(str(y) for y in d['capped_halt_years']) or 'ни один'}</b> (под лимитом подушка копится медленнее → стоп чаще).</div></div>
-<div class="panel" style="border-left:3px solid #f59e0b"><h2>💸 Со снятием прибыли каждый месяц (ским до $50k — без подушки)</h2>
+<div class="panel" style="border-left:3px solid #f59e0b"><h2>🧪 БЭКТЕСТ · 💸 Со снятием прибыли каждый месяц (ским до $50k — без подушки)</h2>
 <div class="grid">
   <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${round(wd['total']/wd['n_months']):,}/мес среднее</div></div>
   <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*wd['income_months']/wd['n_months'])}% · остальные ноль</div></div>
