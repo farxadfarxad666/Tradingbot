@@ -107,7 +107,11 @@ def build_live_dashboard() -> dict:
             })
     positions.sort(key=lambda r: (r["symbol"], r["tf"]))
 
-    prox = [r for r in proximity_report() if r["regime_ok"]]
+    # don't list a (symbol, brick) as "waiting"/"ready" if it's ALREADY open — after
+    # entry, price often sits back near the breakout level, which would otherwise
+    # show the held position as still waiting to enter (confusing).
+    open_pairs = {(sym, name) for sym, bricks in (state.get("positions") or {}).items() for name in bricks}
+    prox = [r for r in proximity_report() if r["regime_ok"] and (r["symbol"], r["brick"]) not in open_pairs]
     waiting = [r for r in prox if r["dist_atr"] > 0][:10]
     ready = [r for r in prox if r["dist_atr"] <= 0]
 
