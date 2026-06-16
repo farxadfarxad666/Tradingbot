@@ -20,7 +20,8 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 
-from xauusd_system.research.portfolio import PER_TRADE_RISK_PCT, RISK_SIZING_PROVENANCE
+from xauusd_system.research.portfolio import (
+    MAX_CONCURRENT, MAX_PER_SYMBOL, PER_TRADE_RISK_PCT, RISK_SIZING_PROVENANCE)
 
 PER_TRADE = PER_TRADE_RISK_PCT    # single source of truth (see portfolio.RISK_SIZING_PROVENANCE)
 BASE = 50_000.0
@@ -127,6 +128,26 @@ def _walk_withdraw(trades, r_per_dollar: float) -> dict:
             "n_months": len(months)}
 
 
+def _apply_cap(trades: list) -> list:
+    """Filter the trade stream through the LIVE concurrency caps (max
+    MAX_CONCURRENT open positions, max MAX_PER_SYMBOL per instrument). Admit
+    greedily in entry-time order, skipping any entry that would exceed a cap —
+    this mirrors the live trader's `_allow` gate. The raw report ignores these
+    caps (it takes every signal); the capped curve is what the bot can ACTUALLY
+    hold, so it's the realistic figure."""
+    open_pos: list = []  # (exit_time, symbol)
+    out: list = []
+    for t in sorted(trades, key=lambda x: x.entry_time):
+        open_pos = [o for o in open_pos if o[0] > t.entry_time]
+        if len(open_pos) >= MAX_CONCURRENT:
+            continue
+        if MAX_PER_SYMBOL and sum(1 for o in open_pos if o[1] == t.symbol) >= MAX_PER_SYMBOL:
+            continue
+        out.append(t)
+        open_pos.append((t.exit_time, t.symbol))
+    return out
+
+
 def build_report() -> dict:
     from xauusd_system.research.portfolio import DEFAULT_SYMBOLS, instrument_trades
     from xauusd_system.research.portfolio_costs import load_swap_table
@@ -141,6 +162,10 @@ def build_report() -> dict:
     r_per_dollar = PER_TRADE * BASE  # $ per 1R, fixed base (non-compounded)
     raw = _walk(trades, r_per_dollar, kill=False)
     kill = _walk(trades, r_per_dollar, kill=True)
+    # REALISTIC curve: the same trades the live bot can actually hold under its
+    # position caps (raw/kill take every signal — the bot can't).
+    capped_trades = _apply_cap([t for t in trades if t.entry_time])
+    capped = _walk(sorted(capped_trades, key=lambda t: t.exit_time), r_per_dollar, kill=True)
 
     # per CALENDAR YEAR: P&L + max drawdown WITHIN that year (baseline resets each
     # Jan 1) — the "risk is measured per year" view. Shows that only the 2022 chop
@@ -177,9 +202,13 @@ def build_report() -> dict:
         "monthly_pnl": raw["monthly_pnl"],
         "monthly_dd": raw["monthly_dd"],
         "win_months": raw["win_months"], "n_months": raw["n_months"],
-        # headline: BOTH net numbers side by side
+        # headline: net numbers side by side (kill = no cap; capped = realistic)
         "net": kill["net"], "return_pct": kill["return_pct"], "cagr": kill["cagr"], "max_dd": kill["max_dd"],
         "raw_net": raw["net"], "raw_return_pct": raw["return_pct"], "raw_cagr": raw["cagr"], "raw_max_dd": raw["max_dd"],
+        "capped_net": capped["net"], "capped_return_pct": capped["return_pct"], "capped_cagr": capped["cagr"],
+        "capped_max_dd": capped["max_dd"], "capped_halt_years": capped["halt_years"],
+        "capped_daily_hits": capped["daily_hits"], "capped_trades": len(capped_trades),
+        "cap_concurrent": MAX_CONCURRENT, "cap_per_symbol": MAX_PER_SYMBOL,
         "halt_years": kill["halt_years"], "daily_hits": kill["daily_hits"],
         "trades": len(trades), "base": BASE,
         "per_trade_pct": round(PER_TRADE * 100, 2), "provenance": RISK_SIZING_PROVENANCE,
@@ -240,15 +269,15 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
 <nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a></nav>
 <h1>📊 Бэктест по месяцам + просадка</h1>
-<div class="sub">логика: 6 инструментов · {d['per_trade_pct']}%/сделку · без лимита количества (макс 3/инстр) · со swap · база ${d['base']:,.0f} (без компаунда) · автообновление 120с</div>
+<div class="sub">логика: 6 инструментов · {d['per_trade_pct']}%/сделку · со swap · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>
 <div class="panel" style="border-left:3px solid #0f766e"><h2>Откуда {d['per_trade_pct']}%/сделку (провенанс для аудита)</h2>
 <div style="color:#cbd5e1;font-size:13px;line-height:1.6">Выбрано <b>{d['provenance']['chosen_date']}</b> на основе <b>{d['provenance']['basis']}</b> (окно {d['provenance']['data_window']}). Целевая реальная просадка ~<b>{d['provenance']['expected_real_dd_pct']}%</b> при годовом лимите {d['provenance']['annual_dd_limit_pct']}%. Зависимость DD от размера риска (за последний год):<br>
 {' · '.join(f"{k}%→{v}%" for k,v in d['provenance']['dd_by_size_pct'].items())}<br>
 <span style="color:#94a3b8">Источник истины: <code>portfolio.PER_TRADE_RISK_PCT</code> — live-трейдер, этот отчёт и дашборд берут число отсюда.</span></div></div>
 <div class="grid">
-  <div class="card"><div class="label">Прибыль (с kill-switch)</div><div class="val" style="color:{'#16a34a' if d['net']>=0 else '#dc2626'}">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год · годовой сброс · так торгует live</div></div>
-  <div class="card"><div class="label">Прибыль (без лимитов)</div><div class="val" style="color:#64748b">${d['raw_net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['raw_return_pct']}% · теор. эдж без kill-switch</div></div>
-  <div class="card"><div class="label">Макс просадка ниже старта</div><div class="val" style="color:#f59e0b">−{d['max_dd']}%</div><div style="color:#94a3b8;font-size:12px">без kill-switch было бы −{d['raw_max_dd']}% · пол потери 10%</div></div>
+  <div class="card" style="outline:2px solid #0f766e"><div class="label">✅ Прибыль (с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']}) — РЕАЛЬНО</div><div class="val" style="color:{'#16a34a' if d['capped_net']>=0 else '#dc2626'}">${d['capped_net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['capped_return_pct']}% / ~{d['capped_cagr']}%/год · DD −{d['capped_max_dd']}% · так бот РЕАЛЬНО торгует (лимит позиций + kill)</div></div>
+  <div class="card"><div class="label">Прибыль (с kill, без кэпа)</div><div class="val" style="color:#64748b">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год · если бы брали КАЖДЫЙ сигнал · DD −{d['max_dd']}%</div></div>
+  <div class="card"><div class="label">Прибыль (без лимитов)</div><div class="val" style="color:#64748b">${d['raw_net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['raw_return_pct']}% · теор. эдж без kill и без кэпа · DD −{d['raw_max_dd']}%</div></div>
   <div class="card"><div class="label">Счёт потерян (года)</div><div class="val" style="color:{'#dc2626' if d['halt_years'] else '#16a34a'}">{(', '.join(str(y) for y in d['halt_years'])) if d['halt_years'] else 'ни разу'}</div><div style="color:#94a3b8;font-size:12px">{'упал на 10% ниже старта года → стоп до 1 янв' if d['halt_years'] else 'просадка не дошла до 10%'} · дн.−5%: {d['daily_hits']}</div></div>
   <div class="card"><div class="label">Плюсовых месяцев</div><div class="val">{d['win_months']}/{d['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*d['win_months']/d['n_months']) if d['n_months'] else 0}%</div></div>
   <div class="card"><div class="label">Сделок</div><div class="val">{d['trades']:,}</div></div>
@@ -256,7 +285,7 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div class="panel"><h2>По годам: P&L + макс просадка НИЖЕ старта года (когда теряется счёт, база $50k)</h2>
 <table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">просадка ниже старта</th><th style="text-align:right">счёт</th></tr>
 {yrows}</table>
-<div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол $45k). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол $45k отодвигается.</div></div>
+<div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол $45k). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол $45k отодвигается. <b style="color:#f59e0b">Таблица БЕЗ кэпа</b>; с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} kill-switch срабатывает в годы: <b style="color:#dc2626">{', '.join(str(y) for y in d['capped_halt_years']) or 'ни один'}</b> (под лимитом подушка копится медленнее → стоп чаще).</div></div>
 <div class="panel" style="border-left:3px solid #f59e0b"><h2>💸 Со снятием прибыли каждый месяц (ским до $50k — без подушки)</h2>
 <div class="grid">
   <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${round(wd['total']/wd['n_months']):,}/мес среднее</div></div>
