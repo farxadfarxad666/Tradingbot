@@ -12,7 +12,8 @@ proximity computation + a best-effort MT5 snapshot for floating P&L. Generate:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from xauusd_system.research.portfolio import (
@@ -44,15 +45,28 @@ def _load(path: str) -> dict:
 
 
 def _mt5_snapshot() -> dict:
-    """Best-effort: real equity + floating P&L per ticket. Empty on any failure."""
+    """Best-effort: real equity + floating P&L per ticket + the bot's realized
+    P&L per month. Empty on any failure."""
     try:
         import MetaTrader5 as mt5
         if not mt5.initialize():
             return {}
         ai = mt5.account_info()
         floats = {p.ticket: p.profit for p in (mt5.positions_get() or []) if p.magic == 770_001}
+        # realized P&L of THIS bot's trades only (magic 770001 — excludes the legacy
+        # gold orphan), per month, from the broker's deal history: net = profit +
+        # swap + commission. This is the authoritative "what the bot actually made".
+        by_month: dict[str, float] = defaultdict(float)
+        deals = mt5.history_deals_get(datetime(2026, 1, 1, tzinfo=timezone.utc),
+                                      datetime.now(timezone.utc) + timedelta(days=1))
+        for dl in (deals or []):
+            if getattr(dl, "magic", 0) != 770_001:
+                continue
+            mk = datetime.fromtimestamp(dl.time, tz=timezone.utc).strftime("%Y-%m")
+            by_month[mk] += float(dl.profit) + float(getattr(dl, "swap", 0.0)) + float(getattr(dl, "commission", 0.0))
         snap = {"equity": float(ai.equity) if ai else None,
-                "balance": float(ai.balance) if ai else None, "floats": floats}
+                "balance": float(ai.balance) if ai else None, "floats": floats,
+                "realized_by_month": dict(by_month)}
         mt5.shutdown()
         return snap
     except Exception:
@@ -86,11 +100,28 @@ def build_live_dashboard() -> dict:
 
     closed = list(reversed(state.get("closed") or []))[:10]
     dd_pct = (peak - balance) / peak * 100.0 if peak else 0.0
-    day_pnl = float(status.get("day_pnl") or 0.0)
+    realized_day_pnl = float(status.get("day_pnl") or 0.0)
+    # The live daily-5% kill-switch is measured on EQUITY (incl floating), so the
+    # dashboard's daily figure must be the floating one too — otherwise it shows
+    # $0 while an open book bleeds toward the stop. Fall back to realized P&L when
+    # the floating figure is absent (paper mode / pre-guard status files).
+    fday = status.get("day_equity_pnl")
+    day_pnl = float(fday) if fday is not None else realized_day_pnl
+
+    realized_by_month = mt5.get("realized_by_month") or {}
+    if not realized_by_month:  # MT5 history unavailable -> fall back to the trader's own closed log
+        agg: dict[str, float] = defaultdict(float)
+        for c in (state.get("closed") or []):
+            xt = c.get("exit_time") or ""
+            if len(xt) >= 7:
+                agg[xt[:7]] += float(c.get("pnl") or 0.0)
+        realized_by_month = dict(agg)
 
     return {
         "balance": balance, "equity": equity, "peak": peak,
-        "dd_pct": dd_pct, "day_pnl": day_pnl, "day_pnl_pct": day_pnl / balance * 100.0 if balance else 0.0,
+        "dd_pct": dd_pct, "day_pnl": day_pnl, "realized_day_pnl": realized_day_pnl,
+        "day_pnl_floating": fday is not None, "realized_by_month": realized_by_month,
+        "day_pnl_pct": day_pnl / balance * 100.0 if balance else 0.0,
         "halted": bool(status.get("halted")),
         "open_risk": open_risk, "open_risk_pct": open_risk / balance * 100.0 if balance else 0.0,
         "positions": positions, "waiting": waiting, "ready": ready, "closed": closed,
@@ -159,6 +190,16 @@ def render_html(d: dict) -> str:
         names = ", ".join(f'{r["symbol"]} {r["brick"].replace("_swing","").upper()}' for r in d["ready"][:5])
         ready_note = f'<div class="panel" style="border-left:3px solid #16a34a"><b>🔥 Готовы войти прямо сейчас:</b> {names}</div>'
 
+    rm = d.get("realized_by_month") or {}
+    pnl_total = sum(rm.values())
+    pnl_total_col = "#16a34a" if pnl_total >= 0 else "#dc2626"
+    if rm:
+        pnl_rows = "".join(
+            f'<tr><td>{mk}</td><td style="text-align:right;color:{"#16a34a" if rm[mk] >= 0 else "#dc2626"}">${rm[mk]:+,.2f}</td></tr>'
+            for mk in sorted(rm))
+    else:
+        pnl_rows = '<tr><td colspan="2" style="color:#94a3b8">бот ещё не закрывал сделок</td></tr>'
+
     upd = (d["updated_at"] or "")[11:19]
     mt5_badge = "MT5 live" if d["mt5_ok"] else "MT5 нет (данные из state)"
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -192,9 +233,10 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div class="grid">
   <div class="card"><div class="label">Баланс</div><div class="val">${_fmt(d['balance'],0)}</div>{eq_html}</div>
   <div class="card"><div class="label">Просадка</div><div class="val" style="color:{dd_color}">{d['dd_pct']:.2f}%</div><div style="color:#94a3b8;font-size:12px">лимит {TOTAL_LIMIT_PCT:.0f}%</div></div>
-  <div class="card"><div class="label">Дневной P&L</div><div class="val" style="color:{day_color}">${d['day_pnl']:+,.0f}</div><div style="color:#94a3b8;font-size:12px">стоп −{DAILY_LIMIT_PCT:.0f}%</div></div>
+  <div class="card"><div class="label">Дневной P&L{' (плавающий)' if d['day_pnl_floating'] else ''}</div><div class="val" style="color:{day_color}">${d['day_pnl']:+,.0f}</div><div style="color:#94a3b8;font-size:12px">стоп −{DAILY_LIMIT_PCT:.0f}% по equity{f" · реализ. ${d['realized_day_pnl']:+,.0f}" if d['day_pnl_floating'] else ''}</div></div>
   <div class="card"><div class="label">Риск в рынке</div><div class="val" style="color:{risk_color}">{d['open_risk_pct']:.2f}%</div><div style="color:#94a3b8;font-size:12px">бюджет {RISK_BUDGET_PCT:.0f}% · ${_fmt(d['open_risk'],0)}</div></div>
   <div class="card"><div class="label">Открыто</div><div class="val">{len(d['positions'])}</div><div style="color:#94a3b8;font-size:12px">макс {MAX_PER_SYMBOL} ТФ/инстр</div></div>
+  <div class="card"><div class="label">P&L бота (всего)</div><div class="val" style="color:{pnl_total_col}">${pnl_total:+,.0f}</div><div style="color:#94a3b8;font-size:12px">magic 770001 · реализ.</div></div>
 </div>
 
 {ready_note}
@@ -212,9 +254,15 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <tr><th>Инстр</th><th>ТФ</th><th>Напр</th><th style="text-align:right">R</th><th style="text-align:right">P&L</th></tr>
 {closed_rows()}</table></div>
 
+<div class="panel" style="border-left:3px solid #16a34a"><h2>💰 Реальный P&L бота по месяцам</h2><table>
+<tr><th>Месяц</th><th style="text-align:right">P&L (реализованный)</th></tr>
+{pnl_rows}
+<tr style="border-top:2px solid #475569"><td style="font-weight:700">ИТОГО</td><td style="text-align:right;font-weight:700;color:{pnl_total_col}">${pnl_total:+,.2f}</td></tr></table>
+<div style="color:#64748b;font-size:11px;margin-top:6px">Только сделки этого бота (magic 770001), из истории MT5: profit + swap + комиссия. Легаси gold (magic 260427) не входит. С запуска 2026-06-14.</div></div>
+
 <div class="panel"><h2>⚙️ Конфигурация</h2>
 <div>{''.join(f'<span class="chip">{x}</span>' for x in ['GOLD','BTCUSD','SP500','NAS100','NATGAS','JP225'])}</div>
-<div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% / всего −{TOTAL_LIMIT_PCT:.0f}% (годовой сброс) · стопы на брокере · трейлинг 5×ATR</div>
+<div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% по equity/плавающему / всего −{TOTAL_LIMIT_PCT:.0f}% (годовой сброс) · стопы на брокере · трейлинг 5×ATR</div>
 <div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку выбран {RISK_SIZING_PROVENANCE['chosen_date']} по {RISK_SIZING_PROVENANCE['basis']} → целевая просадка ~{RISK_SIZING_PROVENANCE['expected_real_dd_pct']}% (лимит {RISK_SIZING_PROVENANCE['annual_dd_limit_pct']:.0f}%). Источник: <code>portfolio.PER_TRADE_RISK_PCT</code>. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
 </div>
 </body></html>"""
