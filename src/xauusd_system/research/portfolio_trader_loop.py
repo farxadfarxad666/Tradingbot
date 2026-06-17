@@ -61,6 +61,32 @@ def _closed(tf):
     return tf[:-1] if len(tf) > 1 else []
 
 
+def acquire_singleton_lock(name: str):
+    """Exclusive cross-process lock so a SECOND instance can't run — two live
+    traders (or two supervisors) would place duplicate broker orders at 2x risk
+    and clobber the shared state file. Returns the held file handle (the caller
+    MUST keep a reference for the process lifetime); exits the process if another
+    instance already holds the lock."""
+    import os
+    import sys
+    import tempfile
+
+    path = os.path.join(tempfile.gettempdir(), name)
+    f = open(path, "a+")  # noqa: SIM115 - handle intentionally kept open for the lock
+    f.seek(0)
+    try:
+        try:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except ImportError:  # pragma: no cover - non-Windows
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"[singleton] another instance already holds '{name}' — exiting", flush=True)
+        sys.exit(1)
+    return f
+
+
 class PortfolioLiveTrader:
     def __init__(self, *, symbols=None, risk_pct: float = DEFAULT_RISK_PCT, balance: float = 50_000.0,
                  daily_stop_pct: float = 0.05, total_stop_pct: float = 0.10,
@@ -125,20 +151,56 @@ class PortfolioLiveTrader:
         return (datetime.now(timezone.utc) - ts).total_seconds() > self.stale_seconds
 
     def _enforce_kill_switch(self, events: list[str]) -> None:
-        """On a daily/total limit breach: market-close EVERYTHING and latch off.
-        Blocking new entries alone lets open positions bleed past the limit."""
-        if self.executor is None or self.state.kill_latched:
+        """On a daily/total breach: latch off and market-close EVERYTHING — and
+        VERIFY it closed. If close_all() leaves a leg open at the broker (market
+        closed / no liquidity / requote exhausted), KEEP it in state and retry
+        every cycle until open_tickets() is empty; a leg is booked only once the
+        broker confirms it's gone. Assuming close_all() succeeded (the old code)
+        would pop every position locally and latch 'flat' while real positions
+        bled past the limit, unmanaged."""
+        if self.executor is None:
             return
-        reason = "total" if self._halted() else ("daily" if self._day_blocked() else "")
-        if not reason:
+        if not self.state.kill_latched:
+            reason = "total" if self._halted() else ("daily" if self._day_blocked() else "")
+            if not reason:
+                return
+            self.state.kill_latched = True
+            self.state.kill_reason = reason
+            events.append(f"KILL-SWITCH ({reason}): halting + flattening")
+        # latched: flatten and verify against the broker, retrying any leg left open
+        if not any(p.get("ticket") for b in self.state.positions.values() for p in b.values()):
             return
-        n = self.executor.close_all()
+        self.executor.close_all()
+        live = self.executor.open_tickets()
         for sym, bricks in list(self.state.positions.items()):
             for name, pos in list(bricks.items()):
-                self._close(sym, name, pos["stop_loss"], datetime.now(timezone.utc), events)
-        self.state.kill_latched = True
-        self.state.kill_reason = reason
-        events.append(f"KILL-SWITCH ({reason}): flattened {n} positions, trading halted")
+                if pos.get("ticket") and pos["ticket"] not in live:
+                    self._close(sym, name, pos["stop_loss"], datetime.now(timezone.utc), events)
+        remaining = sum(1 for b in self.state.positions.values() for p in b.values() if p.get("ticket"))
+        if remaining:
+            events.append(f"KILL-SWITCH: {remaining} leg(s) STILL OPEN at broker — retrying next cycle")
+
+    def equity_guard_check(self) -> dict | None:
+        """Lightweight BETWEEN-cycle guard (run every ~30s): refresh balance/equity
+        and trip the kill-switch if the daily-5% (measured on equity incl. floating)
+        or the total halt is breached — WITHOUT the full signal evaluation. Closes
+        the 10-minute blind window where a fast correlated move (up to ~12.8% gross
+        open risk at 0.8%/trade) could blow past the 5% daily limit between full
+        cycles. Returns a status dict only when it acts, else None."""
+        if self.executor is None:
+            return None
+        bal = self.executor.account_balance()
+        if bal:
+            self.state.balance = bal
+            self.state.peak = max(self.state.peak, bal)
+        self._equity = self.executor.account_equity() or bal or self.state.balance
+        if self.state.kill_latched or self._day_blocked() or self._halted():
+            events: list[str] = []
+            self._enforce_kill_switch(events)
+            if events:
+                self._save()
+                return self.status(events)
+        return None
 
     def evaluate(self, *, now: datetime | None = None) -> dict:
         events: list[str] = []
@@ -403,6 +465,10 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
                    help="cap timeframes per instrument (0=unlimited, 2=max 2 TF/instrument)")
     args = p.parse_args(argv)
 
+    _lock = None  # noqa: F841 - held for the process lifetime to block a 2nd live trader
+    if args.execution != "paper":
+        _lock = acquire_singleton_lock(f"pf_trader_{Path(args.state_path).stem}.lock")
+
     executor = None
     if args.execution != "paper":
         from xauusd_system.research.portfolio_mt5_executor import MT5Executor
@@ -425,12 +491,34 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     if args.interval_seconds <= 0:
         _cycle()
         return
+
+    if executor is None:  # paper: simple full-cycle loop, no between-cycle guard
+        while True:
+            try:
+                _cycle()
+            except Exception as exc:  # one bad cycle must not kill the trader
+                print(f"portfolio cycle error={type(exc).__name__}: {exc}", flush=True)
+            time.sleep(args.interval_seconds)
+
+    # live: run the full evaluation every interval, but a lightweight equity-only
+    # kill-switch check every GUARD_SECONDS so a fast correlated move can't blow
+    # past the 5% daily limit in the gap between full cycles.
+    guard_seconds = 30
+    last_full = 0.0
     while True:
         try:
-            _cycle()
-        except Exception as exc:  # one bad cycle must not kill the live trader
+            now = time.monotonic()
+            if now - last_full >= args.interval_seconds:
+                _cycle()
+                last_full = now
+            else:
+                st = trader.equity_guard_check()
+                if st is not None:  # guard tripped the kill-switch between cycles
+                    Path(args.status_path).write_text(json.dumps(st, indent=2, default=str), encoding="utf-8")
+                    print(f"[equity-guard] {st['events']}", flush=True)
+        except Exception as exc:  # one bad tick must not kill the live trader
             print(f"portfolio cycle error={type(exc).__name__}: {exc}", flush=True)
-        time.sleep(args.interval_seconds)
+        time.sleep(guard_seconds)
 
 
 if __name__ == "__main__":  # pragma: no cover

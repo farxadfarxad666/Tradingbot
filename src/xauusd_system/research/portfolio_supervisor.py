@@ -18,6 +18,7 @@ import time
 from datetime import datetime, timezone
 
 from xauusd_system.research.portfolio import MAX_CONCURRENT, MAX_PER_SYMBOL, TOTAL_RISK_BUDGET
+from xauusd_system.research.portfolio_trader_loop import acquire_singleton_lock
 
 PY = sys.executable
 
@@ -45,6 +46,7 @@ def _now() -> str:
 
 
 def main() -> None:  # pragma: no cover - operational entry point
+    _lock = acquire_singleton_lock("pf_supervisor.lock")  # noqa: F841 - held for process lifetime
     procs: dict[str, subprocess.Popen] = {}
 
     def launch(name: str) -> None:
