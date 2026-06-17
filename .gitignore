@@ -21,3 +21,6 @@ data/server_snapshots/
 
 # Claude Code local state / worktrees
 .claude/
+build/
+/_*.py
+/_*.out
