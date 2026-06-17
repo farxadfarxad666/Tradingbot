@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from xauusd_system.research.portfolio import (
+    DEFAULT_SYMBOLS,
     MAX_PER_SYMBOL as _MAX_PER_SYMBOL,
     PER_TRADE_RISK_PCT,
     RISK_SIZING_PROVENANCE,
@@ -267,7 +268,7 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
 <nav><a class="active" href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест по месяцам</a></nav>
 <h1>📈 Trend Portfolio — живая система</h1>
-<div class="sub">обновлено {upd} UTC · автообновление 60с · {mt5_badge} · 6 инструментов · D1/H4/H2/H1</div>
+<div class="sub">обновлено {upd} UTC · автообновление 60с · {mt5_badge} · {len(DEFAULT_SYMBOLS)} инструмента · D1/H4/H2/H1</div>
 
 <div style="margin-bottom:14px"><span class="badge" style="background:{state_badge[0]}">{state_badge[1]}</span></div>
 
@@ -307,7 +308,7 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div style="color:#64748b;font-size:11px;margin-top:6px">Реальные сделки бота (magic 770001). Просадка = макс падение кумулятивной прибыли внутри года (% от $50k). Реальные данные — бот живёт с 2026-06-14, поэтому пока только текущий год.</div></div>
 
 <div class="panel"><h2>⚙️ Конфигурация</h2>
-<div>{''.join(f'<span class="chip">{x}</span>' for x in ['GOLD','BTCUSD','SP500','NAS100','NATGAS','JP225'])}</div>
+<div>{''.join(f'<span class="chip">{x}</span>' for x in DEFAULT_SYMBOLS)}</div>
 <div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% по equity/плавающему / всего −{TOTAL_LIMIT_PCT:.0f}% (годовой сброс) · стопы на брокере · трейлинг 5×ATR</div>
 <div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку выбран {RISK_SIZING_PROVENANCE['chosen_date']} по {RISK_SIZING_PROVENANCE['basis']} → целевая просадка ~{RISK_SIZING_PROVENANCE['expected_real_dd_pct']}% (лимит {RISK_SIZING_PROVENANCE['annual_dd_limit_pct']:.0f}%). Источник: <code>portfolio.PER_TRADE_RISK_PCT</code>. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
 </div>
