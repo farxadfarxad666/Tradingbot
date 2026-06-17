@@ -183,7 +183,9 @@ def render_html(d: dict) -> str:
             fl = p["floating"]
             flcol = "#16a34a" if (fl or 0) >= 0 else "#dc2626"
             fl_html = f'<span style="color:{flcol}">${fl:+,.2f}</span>' if fl is not None else "—"
-            out += (f'<tr><td><b>{p["symbol"]}</b></td><td>{p["tf"]}</td>'
+            # flag positions on a symbol that's no longer traded (winding down to its stop)
+            ret = '' if p["symbol"] in DEFAULT_SYMBOLS else ' <span style="color:#f59e0b;font-size:9px">выводится</span>'
+            out += (f'<tr><td><b>{p["symbol"]}</b>{ret}</td><td>{p["tf"]}</td>'
                     f'<td style="color:{dcol}">{p["direction"]}</td><td>{_fmt(p["lot"])}</td>'
                     f'<td>{_fmt(p["entry"])}</td><td>{_fmt(p["stop"])}</td>'
                     f'<td style="text-align:right">${_fmt(p["risk"],0)}</td>'
