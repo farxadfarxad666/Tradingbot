@@ -312,7 +312,8 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div class="panel"><h2>⚙️ Конфигурация</h2>
 <div>{''.join(f'<span class="chip">{x}</span>' for x in DEFAULT_SYMBOLS)}</div>
 <div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% по equity/плавающему / всего −{TOTAL_LIMIT_PCT:.0f}% (годовой сброс) · стопы на брокере · трейлинг 5×ATR</div>
-<div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку выбран {RISK_SIZING_PROVENANCE['chosen_date']} по {RISK_SIZING_PROVENANCE['basis']} → целевая просадка ~{RISK_SIZING_PROVENANCE['expected_real_dd_pct']}% (лимит {RISK_SIZING_PROVENANCE['annual_dd_limit_pct']:.0f}%). Источник: <code>portfolio.PER_TRADE_RISK_PCT</code>. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
+<div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку, выбран {RISK_SIZING_PROVENANCE['chosen_date']}. Источник: <code>portfolio.PER_TRADE_RISK_PCT</code>.</div>
+<div style="margin-top:6px;color:#fdba74;font-size:11px;line-height:1.5">🎯 <b>Честное ожидание (не цифры бэктеста):</b> ~{RISK_SIZING_PROVENANCE.get('honest_forward_cagr_pct','5-12')}%/год, реальная просадка ~15-20% (peak-to-trough), шанс &gt;10% DD за год ~30-40%. Бэктест 35.5% — удачное окно 2022-25. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
 </div>
 </body></html>"""
 
