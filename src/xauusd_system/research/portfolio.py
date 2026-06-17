@@ -59,18 +59,25 @@ DEFAULT_RISK_PCT = PER_TRADE_RISK_PCT  # paper/backtest default == live per-trad
 RISK_SIZING_PROVENANCE = {
     "per_trade_risk_pct": PER_TRADE_RISK_PCT,
     "chosen_date": "2026-06-17",
-    "basis": "4-carrier book (SP500/NAS100 removed) full-history DD sweep, prod + real swap",
-    "data_window": "full history per instrument",
-    "expected_real_dd_pct": 8.6,   # 4-carrier @0.80% with annual+daily kill
+    "basis": "4-carrier book DD sweep on the DB window (2022-2026), prod + real swap",
+    "data_window": "2022-2026 (DB span — a FAVORABLE gold/BTC trend regime, not full cycle)",
+    "expected_real_dd_pct": 8.6,   # 4-carrier @0.80%, BELOW-BASELINE metric (see dd_metric)
     "annual_dd_limit_pct": 10.0,
     "dd_by_size_pct": {0.40: 4.3, 0.60: 6.5, 0.80: 8.6, 0.90: 9.7, 1.00: 10.8},
-    # Why the jump from 0.40% to 0.80%: removing the two index legs (equity-beta
-    # drag, ~0R after swap) HALVED portfolio drawdown (10.2% -> 4.3% @0.40%) and
-    # killed the annual-limit breach. 0.80% spends the freed DD budget for ~+63%
-    # more return (21.8% -> 35.5%/yr) at a LOWER DD (8.6%) than the old 6-instr
-    # 0.40% book. 1.00% breaches (10.8% -> 2024 kill, return falls). Backtest
-    # figures; real slippage/fills will differ, the ~1.4% margin under 10% absorbs it.
-    "return_cagr_pct": 35.5,
+    # Why 0.40%->0.80%: removing the index legs HALVED the (below-baseline) DD 10.2%->4.3%
+    # @0.40%; 0.80% spends the freed budget for ~+63% backtest return. BUT READ THE CAVEAT:
+    "dd_metric": "below year-start baseline w/ annual reset — NOT trailing peak-to-trough",
+    "honest_caveat": (
+        "8.6% is the below-baseline metric, NOT peak-to-trough — the real max swing at "
+        "0.80% is plausibly 15-20%. The DB window (2022-2026) is the single most favorable "
+        "4-yr slice in 12 years: on the full 11.6yr daily history GOLD makes only ~+1.5R/yr "
+        "and this strategy BLEEDS in a multi-year chop (SILVER -269R, every year negative). "
+        "35.5%/yr is a trend-regime artifact, NOT a forward guarantee — honest forward "
+        "expectation ~5-12%/yr and ~0/negative in a chop year. 0.80% is sized to this lucky "
+        "window and sits one grid-notch (0.2%) from the 1.0% that breaches; >10% DD in 12mo "
+        "is ~30-40% likely, not tail. Owner kept 0.80% understanding all this (2026-06-17)."),
+    "honest_forward_cagr_pct": "5-12 (trend) / ~0 or negative (chop)",
+    "return_cagr_pct": 35.5,   # backtest on the favorable 2022-2026 window — see honest_caveat
     "owner_confirmed": "2026-06-17",
 }
 

@@ -84,7 +84,11 @@ def acquire_singleton_lock(name: str):
     except OSError:
         print(f"[singleton] another instance already holds '{name}' — exiting", flush=True)
         sys.exit(1)
+    _HELD_LOCKS.append(f)  # keep a hard ref so GC can't close the fd and release the lock
     return f
+
+
+_HELD_LOCKS: list = []  # module-global so the lock's liveness never depends on the caller
 
 
 class PortfolioLiveTrader:
@@ -122,8 +126,12 @@ class PortfolioLiveTrader:
         return PortfolioState(**{k: v for k, v in raw.items() if k in known})
 
     def _save(self) -> None:
+        # atomic write: a crash mid-write must not leave a truncated/corrupt state
+        # file (which _load refuses to trade on → supervisor crash-loop).
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(json.dumps(asdict(self.state), indent=2, default=str), encoding="utf-8")
+        tmp = self.state_path.parent / (self.state_path.name + ".tmp")
+        tmp.write_text(json.dumps(asdict(self.state), indent=2, default=str), encoding="utf-8")
+        tmp.replace(self.state_path)
 
     def _halted(self) -> bool:
         return (self.state.peak - self.state.balance) / self.state.peak >= self.total_stop_pct
@@ -180,27 +188,54 @@ class PortfolioLiveTrader:
         if remaining:
             events.append(f"KILL-SWITCH: {remaining} leg(s) STILL OPEN at broker — retrying next cycle")
 
-    def equity_guard_check(self) -> dict | None:
-        """Lightweight BETWEEN-cycle guard (run every ~30s): refresh balance/equity
-        and trip the kill-switch if the daily-5% (measured on equity incl. floating)
-        or the total halt is breached — WITHOUT the full signal evaluation. Closes
-        the 10-minute blind window where a fast correlated move (up to ~12.8% gross
-        open risk at 0.8%/trade) could blow past the 5% daily limit between full
-        cycles. Returns a status dict only when it acts, else None."""
+    def equity_guard_check(self) -> dict:
+        """Lightweight BETWEEN-cycle guard (run every ~30s): refresh balance/equity,
+        do day/year rollover, and trip the kill-switch if the daily-5% (on equity
+        incl. floating) or the total halt is breached — WITHOUT the full signal
+        evaluation. Closes the 10-minute blind window where a fast correlated move
+        (up to ~12.8% gross open risk at 0.8%/trade) could blow past the 5% daily
+        limit between full cycles. ALWAYS returns a status dict (a heartbeat so the
+        status file's updated_at stays fresh between full cycles)."""
         if self.executor is None:
-            return None
+            return self.status()
         bal = self.executor.account_balance()
         if bal:
             self.state.balance = bal
             self.state.peak = max(self.state.peak, bal)
         self._equity = self.executor.account_equity() or bal or self.state.balance
+        prev_day = self.state.day
+        self._rollover()  # keep the daily baseline + latches correct across midnight
+        events: list[str] = []
         if self.state.kill_latched or self._day_blocked() or self._halted():
-            events: list[str] = []
             self._enforce_kill_switch(events)
-            if events:
-                self._save()
-                return self.status(events)
-        return None
+        if events or self.state.day != prev_day:  # persist a kill action or a rollover
+            self._save()
+        return self.status(events)
+
+    def _rollover(self, now: datetime | None = None) -> None:
+        """Day/year boundary housekeeping — called by BOTH the full cycle and the
+        fast equity guard so the daily-5% baseline and the kill latches never go
+        stale at midnight UTC. Without this, the guard (running between 600s full
+        cycles) would measure the daily 5% against yesterday's baseline and leave a
+        daily/total latch uncleared for up to a full cycle after the boundary."""
+        today = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+        if today == self.state.day:
+            return
+        new_year = self.state.day[:4] != today[:4]
+        self.state.day = today
+        self.state.day_pnl = 0.0
+        self.state.day_start_balance = self.state.balance
+        if self.state.kill_reason == "daily":  # daily latch clears on a new day
+            self.state.kill_latched = False
+            self.state.kill_reason = ""
+        # ANNUAL reset: the total-10% halt is a per-YEAR limit — Jan 1 rebaselines the
+        # peak to current balance and clears a total halt (a chop year that tripped it
+        # resumes next year). Most profitable handling; matches portfolio_backtest_report.
+        if new_year:
+            self.state.peak = self.state.balance
+            if self.state.kill_reason == "total":
+                self.state.kill_latched = False
+                self.state.kill_reason = ""
 
     def evaluate(self, *, now: datetime | None = None) -> dict:
         events: list[str] = []
@@ -212,26 +247,7 @@ class PortfolioLiveTrader:
                 self.state.peak = max(self.state.peak, bal)
             self._equity = self.executor.account_equity() or bal or self.state.balance
             self._reconcile(events)
-        today = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
-        new_year = self.state.day[:4] != today[:4]
-        if today != self.state.day:
-            self.state.day = today
-            self.state.day_pnl = 0.0
-            self.state.day_start_balance = self.state.balance
-            if self.state.kill_reason == "daily":  # daily latch clears on a new day
-                self.state.kill_latched = False
-                self.state.kill_reason = ""
-            # ANNUAL reset: the total-10% halt is a per-YEAR risk limit. Every Jan 1
-            # the drawdown baseline rebaselines to the current balance (so the 10% is
-            # measured from each year's high) and a total halt clears — a chop year
-            # that tripped it resumes next year instead of dying for good. This is
-            # the most profitable kill-switch handling (backtest 2022-2026: permanent
-            # latch -$3.4k vs annual reset +$34.4k). Matches portfolio_backtest_report.
-            if new_year:
-                self.state.peak = self.state.balance
-                if self.state.kill_reason == "total":
-                    self.state.kill_latched = False
-                    self.state.kill_reason = ""
+        self._rollover(now)
         if self.executor is not None:
             self.state.day_pnl = self.state.balance - self.state.day_start_balance
             if self._equity is not None:  # warn once floating day-loss passes half the 5% guard
@@ -512,9 +528,9 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
                 _cycle()
                 last_full = now
             else:
-                st = trader.equity_guard_check()
-                if st is not None:  # guard tripped the kill-switch between cycles
-                    Path(args.status_path).write_text(json.dumps(st, indent=2, default=str), encoding="utf-8")
+                st = trader.equity_guard_check()  # heartbeat every tick + acts on breach
+                Path(args.status_path).write_text(json.dumps(st, indent=2, default=str), encoding="utf-8")
+                if st["events"]:
                     print(f"[equity-guard] {st['events']}", flush=True)
         except Exception as exc:  # one bad tick must not kill the live trader
             print(f"portfolio cycle error={type(exc).__name__}: {exc}", flush=True)

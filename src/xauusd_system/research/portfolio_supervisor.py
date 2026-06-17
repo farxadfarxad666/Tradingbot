@@ -39,6 +39,9 @@ PROCS: dict[str, list[str]] = {
 
 CHECK_SECONDS = 15
 RESTART_BACKOFF = 5
+CRASH_WINDOW = 180     # seconds: window over which restarts are counted
+CRASH_MAX = 5          # if a child dies this many times in CRASH_WINDOW, stop relaunching it
+BACKOFF_CAP = 300      # max exponential backoff between restarts (s)
 
 
 def _now() -> str:
@@ -57,15 +60,32 @@ def main() -> None:  # pragma: no cover - operational entry point
         launch(name)
         time.sleep(1)  # stagger so MT5 init doesn't stampede
 
+    restarts: dict[str, list[float]] = {name: [] for name in PROCS}  # recent restart times
+    gave_up: set[str] = set()
+
     print(f"[{_now()}] portfolio supervisor up ({len(procs)} processes)", flush=True)
     while True:
         time.sleep(CHECK_SECONDS)
         for name, proc in list(procs.items()):
-            if proc.poll() is not None:
-                print(f"[{_now()}] {name} died (code {proc.returncode}) — restarting in {RESTART_BACKOFF}s",
-                      flush=True)
-                time.sleep(RESTART_BACKOFF)
-                launch(name)
+            if name in gave_up or proc.poll() is None:
+                continue
+            now = time.monotonic()
+            recent = restarts[name] = [t for t in restarts[name] if now - t < CRASH_WINDOW]
+            # crash-loop guard: a child dying repeatedly (e.g. lock held by a stale
+            # process, bad config) must NOT hot-restart forever silently — give up and
+            # shout so a human looks, instead of leaving the bot down behind a healthy
+            # poll() that keeps relaunching into immediate exit.
+            if len(recent) >= CRASH_MAX:
+                gave_up.add(name)
+                print(f"[{_now()}] *** {name} crash-looped {len(recent)}x in {CRASH_WINDOW}s — GIVING UP, "
+                      f"NOT relaunching. MANUAL ATTENTION NEEDED. ***", flush=True)
+                continue
+            backoff = min(RESTART_BACKOFF * (2 ** len(recent)), BACKOFF_CAP)  # exponential
+            print(f"[{_now()}] {name} died (code {proc.returncode}) — restart #{len(recent) + 1} in {backoff}s",
+                  flush=True)
+            time.sleep(backoff)
+            recent.append(time.monotonic())
+            launch(name)
 
 
 if __name__ == "__main__":  # pragma: no cover
