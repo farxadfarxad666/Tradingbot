@@ -19,3 +19,6 @@ data/runtime/tmp/
 data/runtime/test_*.sqlite3
 data/server_snapshots/
 
+build/
+/_*.py
+/_*.out
