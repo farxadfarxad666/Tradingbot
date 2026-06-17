@@ -27,6 +27,9 @@ PER_TRADE = PER_TRADE_RISK_PCT    # single source of truth (see portfolio.RISK_S
 BASE = 50_000.0
 DAILY_STOP = 0.05    # daily loss guard (matches live --daily 5%)
 TOTAL_STOP = 0.10    # total drawdown halt; LATCHES permanently in live
+WITHDRAW_CUSHION = 15_000  # monthly-income buffer kept above $50k base (skim only above
+                           # $65k) — at 0.80%/trade this absorbs the DD so the floor is
+                           # ~never hit (0 losses vs 11 for full-skim no-cushion)
 
 
 def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
@@ -93,10 +96,12 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
     }
 
 
-def _walk_withdraw(trades, r_per_dollar: float) -> dict:
-    """Model: skim ALL profit back to $50k at each month-end (monthly income, no
-    cushion). Floor stays $45k — without an accumulating buffer every drawdown is
-    10% away, so the account is lost far more often. On a floor hit, re-deposit
+def _walk_withdraw(trades, r_per_dollar: float, *, keep: float = BASE) -> dict:
+    """Model monthly income: at each month-end skim profit ABOVE ``keep`` (so a
+    cushion of ``keep - BASE`` stays in the account); the $45k floor is fixed. With
+    keep=BASE there is NO cushion — every drawdown is 10% from flat $50k, so the
+    account blows up often (the danger illustration). With a buffer (keep>BASE) the
+    cushion absorbs the drawdown and losses fall to ~0. On a floor hit, re-deposit
     $50k and continue (to count how OFTEN it blows up)."""
     bal = BASE
     cur_month = None
@@ -108,10 +113,10 @@ def _walk_withdraw(trades, r_per_dollar: float) -> dict:
         if cur_month is None:
             cur_month = mk
         if mk != cur_month:
-            if bal > BASE:
-                income[cur_month] = bal - BASE
-                total += bal - BASE
-                bal = BASE
+            if bal > keep:
+                income[cur_month] = bal - keep
+                total += bal - keep
+                bal = keep
             else:
                 income.setdefault(cur_month, 0.0)
             cur_month = mk
@@ -119,13 +124,13 @@ def _walk_withdraw(trades, r_per_dollar: float) -> dict:
         if bal <= BASE - TOTAL_STOP * BASE:   # hit the $45k floor -> account lost
             losses.append(t.exit_time.strftime("%Y-%m-%d"))
             bal = BASE
-    if bal > BASE:
-        income[cur_month] = bal - BASE
-        total += bal - BASE
+    if bal > keep:
+        income[cur_month] = bal - keep
+        total += bal - keep
     months = sorted(income)
     return {"income": {m: round(income[m]) for m in months}, "loss_dates": losses,
             "total": round(total), "income_months": sum(1 for m in months if income[m] > 0),
-            "n_months": len(months)}
+            "n_months": len(months), "keep": round(keep)}
 
 
 def _apply_cap(trades: list) -> list:
@@ -189,14 +194,19 @@ def build_report() -> dict:
         below = -min_eq / BASE * 100.0  # 0 if the year never went underwater vs its start
         per_year.append({"year": y, "pnl": round(pnl), "max_dd": round(below, 1), "breach": below >= 10})
 
-    withdraw = _walk_withdraw(trades, r_per_dollar)
+    # Realistic monthly income keeps a cushion (skim only above BASE+cushion) so the
+    # buffer absorbs drawdowns and the account ~never hits the floor; the no-cushion
+    # full-skim is shown only as the danger number.
+    withdraw = _walk_withdraw(trades, r_per_dollar, keep=BASE + WITHDRAW_CUSHION)
+    withdraw_nocushion = _walk_withdraw(trades, r_per_dollar)
 
     per_symbol = defaultdict(float)
     for t in trades:
         per_symbol[t.symbol] += t.r_multiple * r_per_dollar
     return {
         "per_year": per_year,
-        "withdraw": withdraw,
+        "withdraw": withdraw, "withdraw_cushion": WITHDRAW_CUSHION,
+        "withdraw_nocushion_losses": len(withdraw_nocushion["loss_dates"]),
         # monthly table shows the RAW edge (all months populated, 31/52 green).
         "months": raw["months"],
         "monthly_pnl": raw["monthly_pnl"],
@@ -287,13 +297,13 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">просадка ниже старта</th><th style="text-align:right">счёт</th></tr>
 {yrows}</table>
 <div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол $45k). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол $45k отодвигается. <b style="color:#f59e0b">Таблица БЕЗ кэпа</b>; с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} kill-switch срабатывает в годы: <b style="color:#dc2626">{', '.join(str(y) for y in d['capped_halt_years']) or 'ни один'}</b> (под лимитом подушка копится медленнее → стоп чаще).</div></div>
-<div class="panel" style="border-left:3px solid #f59e0b"><h2>🧪 БЭКТЕСТ · 💸 Со снятием прибыли каждый месяц (ским до $50k — без подушки)</h2>
+<div class="panel" style="border-left:3px solid #16a34a"><h2>🧪 БЭКТЕСТ · 💸 Снятие прибыли С ПОДУШКОЙ (держим ${wd['keep']:,}, снимаешь только выше)</h2>
 <div class="grid">
   <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${round(wd['total']/wd['n_months']):,}/мес среднее</div></div>
-  <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*wd['income_months']/wd['n_months'])}% · остальные ноль</div></div>
-  <div class="card"><div class="label">Счёт потерян</div><div class="val" style="color:#dc2626">{len(wd['loss_dates'])} раз</div><div style="color:#94a3b8;font-size:12px">≈ каждые {round(wd['n_months']/max(1,len(wd['loss_dates'])))} мес · без подушки пол $45k всегда близко</div></div>
+  <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*wd['income_months']/wd['n_months'])}% · остальные оставляют подушку</div></div>
+  <div class="card"><div class="label">Счёт потерян</div><div class="val" style="color:{'#16a34a' if not wd['loss_dates'] else '#dc2626'}">{len(wd['loss_dates'])} раз</div><div style="color:#94a3b8;font-size:12px">{'буфера хватает — пол $45k не достаётся' if not wd['loss_dates'] else 'буфер мал, увеличь'}</div></div>
 </div>
-<div style="color:#94a3b8;font-size:12px;margin-bottom:10px">⚠️ Снимая ВСЮ прибыль, убираешь подушку → счёт теряется <b style="color:#dc2626">{len(wd['loss_dates'])} раз</b> вместо 1 (когда копишь). Даты потерь: {', '.join(wd['loss_dates']) or '—'}.</div>
+<div style="color:#94a3b8;font-size:12px;margin-bottom:10px">💡 Держа буфер <b>${d['withdraw_cushion']:,}</b> над капиталом (баланс ${wd['keep']:,}, снимаешь только прибыль выше) при {d['per_trade_pct']}%/сделку: ~<b style="color:#16a34a">${round(wd['total']/wd['n_months']):,}/мес</b> и счёт теряется <b>{len(wd['loss_dates'])} раз</b>.<br>⚠️ Если снимать ВСЮ прибыль ПОДЧИСТУЮ (без подушки, до $50k) — счёт теряется <b style="color:#dc2626">{d['withdraw_nocushion_losses']} раз</b> (свинги ×2 при {d['per_trade_pct']}%, пол всегда в 10%). Подчистую снимать НЕЛЬЗЯ.</div>
 <table><tr><th>Месяц</th><th style="text-align:right">снял бы ($)</th></tr>{wrows}</table></div>
 <div class="panel"><h2>По месяцам: прибыль (зелёный/красный) + просадка НИЖЕ старта года (жёлтый; 0% = месяц был в плюсе)</h2>
 <table><tr><th>Месяц</th><th style="text-align:right">P&L</th><th>прибыль</th><th style="text-align:right">DD</th><th>просадка</th></tr>
