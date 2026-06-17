@@ -210,7 +210,7 @@ def build_report() -> dict:
         "capped_daily_hits": capped["daily_hits"], "capped_trades": len(capped_trades),
         "cap_concurrent": MAX_CONCURRENT, "cap_per_symbol": MAX_PER_SYMBOL,
         "halt_years": kill["halt_years"], "daily_hits": kill["daily_hits"],
-        "trades": len(trades), "base": BASE,
+        "trades": len(trades), "base": BASE, "n_symbols": len(DEFAULT_SYMBOLS),
         "per_trade_pct": round(PER_TRADE * 100, 2), "provenance": RISK_SIZING_PROVENANCE,
         "per_symbol": {k: round(v) for k, v in sorted(per_symbol.items(), key=lambda kv: -kv[1])},
     }
@@ -270,7 +270,7 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a></nav>
 <h1>📊 Бэктест по месяцам + просадка</h1>
 <div style="background:#7c2d12;border:1px solid #ea580c;border-radius:10px;padding:11px 14px;margin:6px 0 14px;color:#fed7aa;font-size:13px">⚠ <b>Это БЭКТЕСТ</b> — симуляция нашей стратегии (те же брики/regime/swap, что и в live) на истории <b>2022-2026</b>. Это <b>НЕ реальные деньги</b>: бот реально торгует с 2026-06-14. Реальный P&L бота — на <a href="/" style="color:#fdba74;font-weight:600">живой странице</a>.</div>
-<div class="sub">логика: 6 инструментов · {d['per_trade_pct']}%/сделку · со swap · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>
+<div class="sub">логика: {d['n_symbols']} инструмента · {d['per_trade_pct']}%/сделку · со swap · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>
 <div class="panel" style="border-left:3px solid #0f766e"><h2>Откуда {d['per_trade_pct']}%/сделку (провенанс для аудита)</h2>
 <div style="color:#cbd5e1;font-size:13px;line-height:1.6">Выбрано <b>{d['provenance']['chosen_date']}</b> на основе <b>{d['provenance']['basis']}</b> (окно {d['provenance']['data_window']}). Целевая реальная просадка ~<b>{d['provenance']['expected_real_dd_pct']}%</b> при годовом лимите {d['provenance']['annual_dd_limit_pct']}%. Зависимость DD от размера риска (за последний год):<br>
 {' · '.join(f"{k}%→{v}%" for k,v in d['provenance']['dd_by_size_pct'].items())}<br>

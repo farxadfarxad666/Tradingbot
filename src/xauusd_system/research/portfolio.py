@@ -27,60 +27,65 @@ from xauusd_system.research.daily_swing import DailySwingConfig, resample_daily
 from xauusd_system.research.swing_ensemble import Brick, run_ensemble
 from xauusd_system.research.unified_swing_trader import SENSITIVE_LIBRARY
 
-# Six trend markets (owner's choice). NOTE: SP500/NAS100 are the weak legs after
-# real swap (long-only in a bull + negative long-swap -> ~0R), but kept for breadth
-# of entries / diversification; gold/BTC/NATGAS/JP225 carry the book. Oil/UK100/FX
-# screened out (no trend edge after costs). Crypto kept to BTC only (don't over-
-# concentrate the book in one correlated cluster).
-DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "SP500", "NAS100", "NATGAS", "JP225"]
+# Four carrier markets — one per uncorrelated cluster (metal / crypto / energy /
+# equity), all low-correlation to each other. SP500 + NAS100 REMOVED 2026-06-17:
+# a full-DB instrument screen (production instrument_trades + real swap + OOS
+# walk-forward) showed SP500 -4R / NAS100 ~+5R (≈0 after costs, both equity-beta
+# = redundant with JP225 and with each other). Dropping them did NOT lower return
+# (raw R nearly identical) but HALVED portfolio drawdown (10.2% -> 4.3% @0.4%) and
+# removed the annual kill-switch breach — the indices were adding correlated risk-
+# off drawdown without adding return. The screen also rejected every candidate
+# (OIL -127R, FX EURUSD/USDJPY/GBPUSD negative, US30/UK100 negative, SILVER weak +
+# correlated to gold) — no uncorrelated market on the broker trends net-of-cost,
+# so breadth-expansion is a dead end here; concentration on the 4 carriers wins.
+DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "NATGAS", "JP225"]
 
 # ---------------------------------------------------------------------------
-# RISK SIZING — per-trade risk = 0.40%. PROVENANCE (so any audit knows the WHY):
-# Chosen 2026-06-15 on the LAST-12-MONTHS real drawdown — the owner's "risk is
-# measured per year" rule, NOT the full multi-year history. Over the trailing
-# year (2025-06-16..2026-06-16, 378 trades, with real swap) the real
-# peak-to-trough drawdown by per-trade size was:
-#     0.20% -> 5.4% DD  (+$20k/yr)        0.50% -> 9.9%  DD (+$50k/yr)
-#     0.30% -> 7.2% DD  (+$30k/yr)        0.60% -> 10.9% DD (breaches 10%)
-#     0.40% -> 8.7% DD  (+$40k/yr)  <-- CHOSEN
-# 0.40% uses most of the 10% annual kill-switch budget while leaving headroom for
-# slippage / regime drift. A chop year (e.g. 2022) is capped near -10% by the
-# annual-reset kill-switch (see portfolio_trader_loop); a trend year sizes to
-# ~+$40k. Machine-readable copy in RISK_SIZING_PROVENANCE below — the live trader,
-# the /backtest report and the dashboard all source 0.40% from PER_TRADE_RISK_PCT
-# so the number and its rationale never drift apart.
-PER_TRADE_RISK_PCT = 0.004
+# RISK SIZING — per-trade risk = 0.80%. PROVENANCE (so any audit knows the WHY):
+# Re-chosen 2026-06-17 AFTER removing SP500/NAS100 (see DEFAULT_SYMBOLS). On the
+# leaner 4-carrier book the full-history drawdown by per-trade size (production
+# instrument_trades + real swap, annual+daily kill) is:
+#     0.40% -> 4.3% DD  (~22.0%/yr)       0.80% -> 8.6% DD  (~35.5%/yr)  <-- CHOSEN
+#     0.60% -> 6.5% DD  (~29.4%/yr)       0.90% -> 9.7% DD  (~38.3%/yr)
+#                                         1.00% -> 10.8% DD (BREACHES -> 2024 kill)
+# Dropping the index drag freed ~6% of the 10% annual DD budget; 0.80% spends it
+# for ~+63% more return (21.8% -> 35.5%/yr) AT A LOWER drawdown (10.2% -> 8.6%)
+# than the old 6-instrument 0.40% book. 0.80% keeps a ~1.4% margin under the 10%
+# limit for slippage/regime drift; 1.0% breaks it. The floating daily kill-switch
+# backstops a correlated day. Machine-readable copy in RISK_SIZING_PROVENANCE.
+PER_TRADE_RISK_PCT = 0.008
 DEFAULT_RISK_PCT = PER_TRADE_RISK_PCT  # paper/backtest default == live per-trade size
 
 RISK_SIZING_PROVENANCE = {
     "per_trade_risk_pct": PER_TRADE_RISK_PCT,
-    "chosen_date": "2026-06-15",
-    "basis": "last-12-months real drawdown (annual-risk rule, not full history)",
-    "data_window": "2025-06-16..2026-06-16",
-    "expected_real_dd_pct": 8.7,   # trailing-12mo basis (flattered by the rolling peak)
+    "chosen_date": "2026-06-17",
+    "basis": "4-carrier book (SP500/NAS100 removed) full-history DD sweep, prod + real swap",
+    "data_window": "full history per instrument",
+    "expected_real_dd_pct": 8.6,   # 4-carrier @0.80% with annual+daily kill
     "annual_dd_limit_pct": 10.0,
-    "dd_by_size_pct": {0.20: 5.4, 0.30: 7.2, 0.40: 8.7, 0.50: 9.9, 0.60: 10.9},
-    # Honest caveat for audits: measured STANDALONE over the last 6mo (from $50k flat)
-    # the real DD at 0.40% is ~12.1% — ABOVE the 10% line. The 8.7% above is the
-    # trailing-12mo figure, smaller only because the peak balance had already grown.
-    # Owner confirmed 0.40% on 2026-06-15 with this understood: it leans on the
-    # annual-reset kill-switch to cap a chop year near -10%.
-    "standalone_6mo_dd_pct": 12.1,
-    "owner_confirmed": "2026-06-15",
+    "dd_by_size_pct": {0.40: 4.3, 0.60: 6.5, 0.80: 8.6, 0.90: 9.7, 1.00: 10.8},
+    # Why the jump from 0.40% to 0.80%: removing the two index legs (equity-beta
+    # drag, ~0R after swap) HALVED portfolio drawdown (10.2% -> 4.3% @0.40%) and
+    # killed the annual-limit breach. 0.80% spends the freed DD budget for ~+63%
+    # more return (21.8% -> 35.5%/yr) at a LOWER DD (8.6%) than the old 6-instr
+    # 0.40% book. 1.00% breaches (10.8% -> 2024 kill, return falls). Backtest
+    # figures; real slippage/fills will differ, the ~1.4% margin under 10% absorbs it.
+    "return_cagr_pct": 35.5,
+    "owner_confirmed": "2026-06-17",
 }
 
 # Live exposure caps (operational) — the single source the supervisor and dashboard
 # both read, so the running config can't drift from what the UI claims. Per-trade
-# 0.40% x 18 concurrent = 7.2% total risk budget (the binding TOTAL-open-risk limit).
-# MAX_PER_SYMBOL=4 (all four timeframes per instrument): the cap study 2026-06-16
-# found 3/symbol silently dropped the 4th-TF leg, halving the book (11.9%->22.0%/yr
-# at the SAME realized DD). MAX_CONCURRENT=18 + the 7.2% budget still cap TOTAL open
-# risk (peak stays ~18 positions / 7.2% — unchanged), so 4/symbol only improves the
-# COMPOSITION of the book, it does NOT raise total exposure. The floating daily
-# kill-switch (portfolio_trader_loop._day_blocked) backstops a correlated red day.
+# 0.80% x 18 = 14.4% nominal budget, but with 4 symbols x 4 timeframes the REAL
+# peak is 16 positions = ~12.8% gross open risk (MAX_CONCURRENT=18 never binds at 4
+# symbols). MAX_PER_SYMBOL=4 keeps all four timeframes per instrument. The 12.8%
+# gross is high, but realized DD is bounded to ~8.6% because the 4 carriers are
+# low-correlation (no equity-beta index stack anymore) AND the annual+daily kill-
+# switch caps a bad year; the floating daily kill-switch (portfolio_trader_loop.
+# _day_blocked) backstops a correlated red day between cycles.
 MAX_CONCURRENT = 18
 MAX_PER_SYMBOL = 4
-TOTAL_RISK_BUDGET = round(PER_TRADE_RISK_PCT * MAX_CONCURRENT, 4)  # 0.072
+TOTAL_RISK_BUDGET = round(PER_TRADE_RISK_PCT * MAX_CONCURRENT, 4)  # 0.80% x 18 = 0.144
 # Rough round-trip spread as a fraction of price, per instrument.
 DEFAULT_SPREAD_PCT = {
     "GOLD": 0.00015, "BTCUSD": 0.0005, "SP500": 0.0002, "SILVER": 0.0003,
