@@ -27,8 +27,8 @@ from xauusd_system.research.portfolio_breakout_monitor import proximity_report
 
 # live config — sourced from portfolio.py (single source of truth) so the dashboard
 # can never show a budget/size that differs from what the live trader actually runs.
-RISK_BUDGET_PCT = round(TOTAL_RISK_BUDGET * 100, 2)   # 14.4% (derived; see portfolio.py)
-PER_TRADE_PCT = round(PER_TRADE_RISK_PCT * 100, 2)    # 0.8% (derived; see portfolio.py)
+RISK_BUDGET_PCT = round(TOTAL_RISK_BUDGET * 100, 2)   # 10.8% (derived; see portfolio.py)
+PER_TRADE_PCT = round(PER_TRADE_RISK_PCT * 100, 2)    # 0.6% (derived; see portfolio.py)
 MAX_PER_SYMBOL = _MAX_PER_SYMBOL
 DAILY_LIMIT_PCT = 5.0
 TOTAL_LIMIT_PCT = 10.0
@@ -333,7 +333,7 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div>{''.join(f'<span class="chip">{x}</span>' for x in DEFAULT_SYMBOLS)}</div>
 <div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% по equity/плавающему / всего −{TOTAL_LIMIT_PCT:.0f}% (годовой сброс) · стопы на брокере · трейлинг 5×ATR</div>
 <div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку, выбран {RISK_SIZING_PROVENANCE['chosen_date']}. Источник: <code>portfolio.PER_TRADE_RISK_PCT</code>.</div>
-<div style="margin-top:6px;color:#fdba74;font-size:11px;line-height:1.5">🎯 <b>Честное ожидание (не цифры бэктеста):</b> ~{RISK_SIZING_PROVENANCE.get('honest_forward_cagr_pct','5-12')}%/год, реальная просадка ~15-20% (peak-to-trough), шанс &gt;10% DD за год ~30-40%. Бэктест 35.5% — удачное окно 2022-25. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
+<div style="margin-top:6px;color:#fdba74;font-size:11px;line-height:1.5">🎯 <b>Честное ожидание (не цифры бэктеста):</b> ~{RISK_SIZING_PROVENANCE.get('honest_forward_cagr_pct','5-12')}%/год, реальная просадка ~11-15% (peak-to-trough), шанс &gt;10% DD за год ~15-25%. Бэктест ~25% — удачное окно 2022-26. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
 </div>
 </body></html>"""
 
