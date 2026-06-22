@@ -93,11 +93,38 @@ RISK_SIZING_PROVENANCE = {
 MAX_CONCURRENT = 18
 MAX_PER_SYMBOL = 4
 TOTAL_RISK_BUDGET = round(PER_TRADE_RISK_PCT * MAX_CONCURRENT, 4)  # 0.80% x 18 = 0.144
-# Rough round-trip spread as a fraction of price, per instrument.
+# ONE-WAY spread as a fraction of price, per instrument. (GOLD 0.00015 x ~3300 ≈ 49
+# points — matches the calibrated XM one-way XAUUSD spread in cost_model; the old
+# "round-trip" label was wrong, the magnitude is one-way.)
 DEFAULT_SPREAD_PCT = {
     "GOLD": 0.00015, "BTCUSD": 0.0005, "SP500": 0.0002, "SILVER": 0.0003,
     "NAS100": 0.0002, "NATGAS": 0.0006, "JP225": 0.0002,
 }
+
+# Transaction-cost realism (BACKTEST/PAPER ONLY — live uses real broker fills, so this
+# never touches live order sizing). The realized per-trade cost charges a ROUND TRIP
+# plus expected slippage and commission, as a multiple of the one-way spread above:
+#     entry + exit spread                       = 2.0x
+#     slippage ≈ 0.5x spread each side          = 1.0x
+#     commission (R-model is instrument-agnostic — no lot/contract here — folded in as
+#                 a one-way-spread equivalent)  = 0.5x
+#     ------------------------------------------------
+#     ROUNDTRIP_COST_MULT                       = 3.5x
+# Audit 2026-06-22: the old code charged only 1.0x (a single one-way spread), so the
+# portfolio backtest/paper understated transaction cost ~3.5x. Deliberately conservative
+# (over-charge) so the reported edge is not optimistic. Estimates pending per-instrument
+# calibration. Lowers reported backtest/paper P&L; does NOT change live behavior.
+ROUNDTRIP_COST_MULT = 3.5
+
+
+def transaction_cost_r(symbol: str, entry_price: float, stop_dist: float,
+                       spread_pct: float | None = None) -> float:
+    """Round-trip transaction cost (spread + slippage + commission) as an R-multiple
+    hit for one trade. Backtest/paper only — see ROUNDTRIP_COST_MULT."""
+    if stop_dist <= 0:
+        return 0.0
+    one_way = DEFAULT_SPREAD_PCT.get(symbol, 0.0003) if spread_pct is None else spread_pct
+    return ROUNDTRIP_COST_MULT * one_way * entry_price / stop_dist
 
 # Portfolio trades FOUR timeframes: the sensitive D1/H4/H2 set + an H1 breakout
 # brick. Adding H1 RAISES net profit (3-instrument backtest +$149k -> +$259k
@@ -174,7 +201,8 @@ def instrument_trades(symbol: str, *, spread_pct: float | None = None, candles_p
         stop_dist = abs(t.entry_price - t.stop_loss)
         if stop_dist <= 0:
             continue
-        r = (t.exit_price - t.entry_price) * d / stop_dist - spread * t.entry_price / stop_dist
+        r = (t.exit_price - t.entry_price) * d / stop_dist
+        r -= transaction_cost_r(symbol, t.entry_price, stop_dist, spread)  # round-trip + slip + comm
         if swap_table and symbol in swap_table:
             from xauusd_system.research.portfolio_costs import swap_r as _swap_r
             r += _swap_r(swap_table[symbol], t.direction, t.entry_time, t.exit_time, stop_dist)

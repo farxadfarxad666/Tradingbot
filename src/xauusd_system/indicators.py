@@ -101,6 +101,12 @@ def adx(candles: list[Candle], period: int = 14) -> float:
       3) +DI = 100 * smoothed_+DM / smoothed_TR; -DI similarly.
       4) DX = 100 * |+DI − −DI| / (+DI + −DI).
       5) ADX = Wilder-smoothed DX with `period`.
+
+    NOTE on convergence: ADX needs a long warmup to settle. If the input has only
+    ~2*period bars the DX series is exactly `period` long and step 5's smoothing loop
+    is empty — ADX returns the plain mean of `period` DX values (≈1pt off a fully
+    warmed ADX). Feed ~5*period+ bars for a converged value (see daily_swing
+    ADX_WARMUP_MULT, audit H6).
     """
     if len(candles) <= period * 2:
         return 0.0
@@ -148,11 +154,19 @@ def adx(candles: list[Candle], period: int = 14) -> float:
 
 
 def recent_high(candles: list[Candle], lookback: int = 20) -> float:
+    """Highest high over the last `lookback` bars — INCLUDING the current/last bar.
+
+    ⚠ This is NOT the breakout level used by daily_swing: that one excludes the
+    current bar (``candles[i-lookback:i]``) so a close can break a PRIOR extreme.
+    Using this for breakout detection would compare a bar's high against itself
+    (off-by-one). Used only by the legacy agents, not the swing/portfolio path."""
     window = candles[-lookback:]
     return max((c.high for c in window), default=0.0)
 
 
 def recent_low(candles: list[Candle], lookback: int = 20) -> float:
+    """Lowest low over the last `lookback` bars — INCLUDING the current/last bar.
+    See ``recent_high`` for the breakout off-by-one caveat."""
     window = candles[-lookback:]
     return min((c.low for c in window), default=0.0)
 

@@ -28,6 +28,17 @@ from xauusd_system.research.dataset import load_price_csv
 
 CONTRACT_SIZE = 100.0  # XAUUSD: 1 lot = 100 oz
 
+# ADX warmup = how many `adx_period` multiples of bars are fed to adx(). At the current
+# value 2 (2*period+1 bars) the DX series has exactly `period` points, so adx()'s outer
+# Wilder-smoothing loop is EMPTY — ADX collapses to a plain mean of `period` DX values,
+# biased ~1pt vs a fully-warmed ADX, which sits right on the `adx_min` entry gate
+# (audit H6 2026-06-22). Raising this to ~5 converges ADX, BUT it changes which signals
+# clear adx_min and therefore the VALIDATED edge — do NOT raise it without re-running the
+# walk-forward and re-tuning adx_min. Pinned at 2 so backtest and live stay byte-identical
+# to the validated configuration. Backtest (run_daily_swing) and live (latest_entry_signal)
+# both read this, so they can never diverge.
+ADX_WARMUP_MULT = 2
+
 
 @dataclass(frozen=True)
 class DailySwingConfig:
@@ -127,7 +138,7 @@ def run_daily_swing(
         if ema_slow[i] <= 0:
             i += 1
             continue
-        adx_v = adx(daily[max(0, i - 2 * cfg.adx_period) : i + 1], cfg.adx_period)
+        adx_v = adx(daily[max(0, i - ADX_WARMUP_MULT * cfg.adx_period) : i + 1], cfg.adx_period)
         atr_v = atr(daily[max(0, i - 2 * cfg.atr_period) : i + 1], cfg.atr_period)
         if adx_v < cfg.adx_min or atr_v <= 0:
             i += 1
@@ -217,7 +228,7 @@ def latest_entry_signal(candles: list[Candle], config: DailySwingConfig | None =
     ema_slow = ema(closes, cfg.ema_slow)[-1]
     if ema_slow <= 0:
         return None
-    adx_v = adx(candles[-(2 * cfg.adx_period + 1) :], cfg.adx_period)
+    adx_v = adx(candles[-(ADX_WARMUP_MULT * cfg.adx_period + 1) :], cfg.adx_period)
     atr_v = atr(candles[-(2 * cfg.atr_period + 1) :], cfg.atr_period)
     if adx_v < cfg.adx_min or atr_v <= 0:
         return None
