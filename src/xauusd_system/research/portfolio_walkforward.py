@@ -72,8 +72,13 @@ def windows(start: datetime, end: datetime, train_m: int = 18, val_m: int = 6,
     return out
 
 
-def _sum_r(trades, lo: datetime, hi: datetime) -> tuple[float, int]:
-    sel = [t for t in trades if t.entry_time and lo <= t.entry_time < hi]
+def _sum_r(trades, lo: datetime, hi: datetime, *, exit_before: datetime | None = None) -> tuple[float, int]:
+    """Sum R of trades entering in [lo, hi). When `exit_before` is set, also require
+    the trade to have EXITED before it — used for validation scoring so a trade that
+    enters in validation but exits inside the test window (its P&L partly realized on
+    test-period bars) cannot leak test information into combo selection (audit MED-1)."""
+    sel = [t for t in trades if t.entry_time and lo <= t.entry_time < hi
+           and (exit_before is None or (t.exit_time and t.exit_time < exit_before))]
     return sum(t.r_multiple for t in sel), len(sel)
 
 
@@ -105,7 +110,8 @@ def run_walkforward(symbols=None, candles_provider=None) -> dict:
     for w in wins:
         best, best_val = None, None
         for combo in combos:
-            val_r, val_n = _sum_r(trades_by_combo[combo], w.val_start, w.test_start)
+            # validation must not see test-period P&L: require exit before test_start
+            val_r, val_n = _sum_r(trades_by_combo[combo], w.val_start, w.test_start, exit_before=w.test_start)
             if val_n < MIN_VAL_TRADES:
                 continue
             if best_val is None or val_r > best_val:
@@ -156,7 +162,8 @@ def run_per_instrument(symbols=None, candles_provider=None) -> dict:
         for s in symbols:
             best, best_val = None, None
             for combo in combos:
-                vr, vn = _sum_r(by_sc[(s, combo)], w.val_start, w.test_start)
+                # validation excludes trades exiting in the test window (no leak, MED-1)
+                vr, vn = _sum_r(by_sc[(s, combo)], w.val_start, w.test_start, exit_before=w.test_start)
                 if vn < MIN_VAL_TRADES_PI:
                     continue
                 if best_val is None or vr > best_val:
