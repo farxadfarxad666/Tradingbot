@@ -27,8 +27,8 @@ from xauusd_system.research.portfolio_breakout_monitor import proximity_report
 
 # live config — sourced from portfolio.py (single source of truth) so the dashboard
 # can never show a budget/size that differs from what the live trader actually runs.
-RISK_BUDGET_PCT = round(TOTAL_RISK_BUDGET * 100, 2)   # 7.2%
-PER_TRADE_PCT = round(PER_TRADE_RISK_PCT * 100, 2)    # 0.4%
+RISK_BUDGET_PCT = round(TOTAL_RISK_BUDGET * 100, 2)   # 14.4% (derived; see portfolio.py)
+PER_TRADE_PCT = round(PER_TRADE_RISK_PCT * 100, 2)    # 0.8% (derived; see portfolio.py)
 MAX_PER_SYMBOL = _MAX_PER_SYMBOL
 DAILY_LIMIT_PCT = 5.0
 TOTAL_LIMIT_PCT = 10.0
@@ -38,11 +38,21 @@ STATE_PATH = "data/runtime/portfolio_trader_state_live.json"
 _TF = {"daily_swing": "D1", "h4_swing": "H4", "h2_swing": "H2", "h1_swing": "H1"}
 
 
+ALERT_PATH = "data/runtime/supervisor_alert.json"
+
+
 def _load(path: str) -> dict:
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def _read_alert() -> dict:
+    """Read the supervisor's crash-loop give-up sentinel (written when a child is
+    abandoned). Surfaced as a red banner so a downed trader is visible on the live
+    page, not just in a console nobody watches. {} when there's no active alert."""
+    return _load(ALERT_PATH)
 
 
 def _mt5_snapshot() -> dict:
@@ -158,6 +168,7 @@ def build_live_dashboard() -> dict:
         "open_risk": open_risk, "open_risk_pct": open_risk / balance * 100.0 if balance else 0.0,
         "positions": positions, "waiting": waiting, "ready": ready, "closed": closed,
         "updated_at": status.get("updated_at"), "mt5_ok": bool(mt5),
+        "alert": _read_alert(),
     }
 
 
@@ -246,6 +257,14 @@ def render_html(d: dict) -> str:
 
     upd = (d["updated_at"] or "")[11:19]
     mt5_badge = "MT5 live" if d["mt5_ok"] else "MT5 нет (данные из state)"
+    al = d.get("alert") or {}
+    alert_banner = ""
+    if al.get("message"):
+        bg = "#7f1d1d" if al.get("severity") == "critical" else "#7c2d12"
+        alert_banner = (f'<div style="background:{bg};border:1px solid #ef4444;border-radius:10px;'
+                        f'padding:12px 15px;margin-bottom:14px;color:#fecaca;font-size:13px;font-weight:700">'
+                        f'🚨 СУПЕРВИЗОР: {al["message"]} '
+                        f'<span style="font-weight:400;color:#fca5a5">({(al.get("at") or "")[:19]} UTC)</span></div>')
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="60">
@@ -269,6 +288,7 @@ nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;co
 nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
 <nav><a class="active" href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест по месяцам</a></nav>
+{alert_banner}
 <h1>📈 Trend Portfolio — живая система</h1>
 <div class="sub">обновлено {upd} UTC · автообновление 60с · {mt5_badge} · {len(DEFAULT_SYMBOLS)} инструмента · D1/H4/H2/H1</div>
 
@@ -277,7 +297,7 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div class="grid">
   <div class="card"><div class="label">Баланс</div><div class="val">${_fmt(d['balance'],0)}</div>{eq_html}</div>
   <div class="card"><div class="label">Просадка</div><div class="val" style="color:{dd_color}">{d['dd_pct']:.2f}%</div><div style="color:#94a3b8;font-size:12px">лимит {TOTAL_LIMIT_PCT:.0f}%</div></div>
-  <div class="card"><div class="label">Дневной P&L{' (плавающий)' if d['day_pnl_floating'] else ''}</div><div class="val" style="color:{day_color}">${d['day_pnl']:+,.0f}</div><div style="color:#94a3b8;font-size:12px">стоп −{DAILY_LIMIT_PCT:.0f}% по equity{f" · реализ. ${d['realized_day_pnl']:+,.0f}" if d['day_pnl_floating'] else ''}</div></div>
+  <div class="card"><div class="label">Дневной P&L{' (плавающий)' if d.get('day_pnl_floating') else ''}</div><div class="val" style="color:{day_color}">${d['day_pnl']:+,.0f}</div><div style="color:#94a3b8;font-size:12px">стоп −{DAILY_LIMIT_PCT:.0f}% по equity{f" · реализ. ${d.get('realized_day_pnl', 0):+,.0f}" if d.get('day_pnl_floating') else ''}</div></div>
   <div class="card"><div class="label">Риск в рынке</div><div class="val" style="color:{risk_color}">{d['open_risk_pct']:.2f}%</div><div style="color:#94a3b8;font-size:12px">бюджет {RISK_BUDGET_PCT:.0f}% · ${_fmt(d['open_risk'],0)}</div></div>
   <div class="card"><div class="label">Открыто</div><div class="val">{len(d['positions'])}</div><div style="color:#94a3b8;font-size:12px">макс {MAX_PER_SYMBOL} ТФ/инстр</div></div>
   <div class="card"><div class="label">P&L бота (всего)</div><div class="val" style="color:{pnl_total_col}">${pnl_total:+,.0f}</div><div style="color:#94a3b8;font-size:12px">magic 770001 · реализ.</div></div>

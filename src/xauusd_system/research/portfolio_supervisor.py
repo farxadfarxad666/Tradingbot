@@ -6,25 +6,70 @@ boot entry point for the system (replaces the retired legacy supervisor):
     python -m xauusd_system.research.portfolio_supervisor
 
 Each child is a normal `python -m ...` process; on death it is relaunched after
-a short backoff. Trading args are sourced from portfolio.py (0.40%/trade -> 7.2%
-budget, max 3 TF/instr, broker-side stops). Edit PER_TRADE_RISK_PCT / the caps
-in portfolio.py to change sizing — the supervisor derives its flags from them.
+a short backoff. Trading args (per-trade size, total budget, max TF/instrument,
+broker-side stops) are DERIVED from portfolio.py — see PER_TRADE_RISK_PCT /
+MAX_CONCURRENT / MAX_PER_SYMBOL / TOTAL_RISK_BUDGET and RISK_SIZING_PROVENANCE
+for the live numbers and the rationale. Edit those constants to change sizing;
+the supervisor reads them, so this file never hardcodes a size (no drift).
 """
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 
 from xauusd_system.research.portfolio import MAX_CONCURRENT, MAX_PER_SYMBOL, TOTAL_RISK_BUDGET
 from xauusd_system.research.portfolio_trader_loop import acquire_singleton_lock
 
+ALERT_PATH = "data/runtime/supervisor_alert.json"
+
+
+def _alert(name: str, message: str) -> None:
+    """Surface a crash-loop give-up OUT OF BAND. A console line nobody is watching is
+    not enough when a give-up on `trader` leaves a LIVE book protected only by broker
+    stops (no floating-equity kill-switch, no trailing). Writes a sentinel file the
+    dashboard can render as a red banner, and best-effort pushes to Telegram if
+    TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are set (stdlib only — silent no-op if not)."""
+    severity = "critical" if name == "trader" else "warning"
+    try:
+        p = Path(ALERT_PATH)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"process": name, "message": message, "severity": severity,
+                                 "at": datetime.now(timezone.utc).isoformat()}, indent=2),
+                     encoding="utf-8")
+    except OSError:
+        pass
+    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if token and chat:
+        try:
+            data = urllib.parse.urlencode({"chat_id": chat, "text": f"⚠ trading-bot: {message}"}).encode()
+            urllib.request.urlopen(  # noqa: S310 - fixed Telegram API host
+                f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=10)
+        except Exception:  # pragma: no cover - alerting must never crash the supervisor
+            pass
+
+
+def _clear_alert() -> None:
+    """Remove a stale give-up sentinel on a fresh supervisor start (give-up state is
+    in-memory, so a new run starts clean)."""
+    try:
+        Path(ALERT_PATH).unlink(missing_ok=True)
+    except OSError:
+        pass
+
 PY = sys.executable
 
 # Live sizing/exposure is sourced from portfolio.py (PER_TRADE_RISK_PCT +
-# RISK_SIZING_PROVENANCE) so the running config can't drift from its rationale:
-# per-trade 0.40% x 18 concurrent = 7.2% total budget. See RISK_SIZING_PROVENANCE.
+# RISK_SIZING_PROVENANCE) so the running config can't drift from its rationale.
+# Current constants: per-trade 0.80% x 18 concurrent = 14.4% nominal total budget
+# (real peak ~12.8% gross at 4 symbols x 4 TF). These numbers live in portfolio.py
+# — the source of truth; if they ever disagree with this comment, trust the code.
 PROCS: dict[str, list[str]] = {
     "data_sync": ["-m", "xauusd_system.research.portfolio_data_sync", "--loop", "300"],
     "trader": ["-m", "xauusd_system.research.portfolio_trader_loop",
@@ -50,6 +95,7 @@ def _now() -> str:
 
 def main() -> None:  # pragma: no cover - operational entry point
     _lock = acquire_singleton_lock("pf_supervisor.lock")  # noqa: F841 - held for process lifetime
+    _clear_alert()  # fresh run starts with no stale give-up sentinel
     procs: dict[str, subprocess.Popen] = {}
 
     def launch(name: str) -> None:
@@ -77,8 +123,11 @@ def main() -> None:  # pragma: no cover - operational entry point
             # poll() that keeps relaunching into immediate exit.
             if len(recent) >= CRASH_MAX:
                 gave_up.add(name)
-                print(f"[{_now()}] *** {name} crash-looped {len(recent)}x in {CRASH_WINDOW}s — GIVING UP, "
-                      f"NOT relaunching. MANUAL ATTENTION NEEDED. ***", flush=True)
+                tail = " — LIVE BOOK NOW ON BROKER STOPS ONLY" if name == "trader" else ""
+                msg = (f"{name} crash-looped {len(recent)}x in {CRASH_WINDOW}s — GIVING UP, NOT "
+                       f"relaunching. MANUAL ATTENTION NEEDED{tail}")
+                print(f"[{_now()}] *** {msg} ***", flush=True)
+                _alert(name, msg)  # sentinel file + best-effort push — don't rely on stdout
                 continue
             backoff = min(RESTART_BACKOFF * (2 ** len(recent)), BACKOFF_CAP)  # exponential
             print(f"[{_now()}] {name} died (code {proc.returncode}) — restart #{len(recent) + 1} in {backoff}s",
