@@ -207,6 +207,66 @@ def test_partial_fill_books_filled_risk(tmp_path) -> None:
     assert abs(pos["risk"] - 60.0) < 1e-6  # $120 * (0.05/0.10) — risk of the FILLED lot
 
 
+class _BrokerPos:
+    """Minimal stand-in for an MT5 position object."""
+    def __init__(self, ticket, symbol, type_, volume, price_open, sl):
+        self.ticket, self.symbol, self.type = ticket, symbol, type_
+        self.volume, self.price_open, self.sl, self.magic = volume, price_open, sl, 770001
+
+
+class _AdoptExec:
+    """Executor stub exposing the orphan-adoption / realized-exit surface."""
+    def __init__(self, broker_positions=(), realized=None):
+        self._pos = {p.ticket: p for p in broker_positions}
+        self._realized = realized or {}
+    def account_balance(self): return 50_000.0
+    def account_equity(self): return 50_000.0
+    def open_tickets(self): return dict(self._pos)
+    def our_symbol(self, ms): return {"JP225Cash": "JP225", "XAUUSD": "GOLD"}.get(ms)
+    def risk_for(self, sym, entry, stop, lot, direction): return abs(entry - stop) * lot
+    def realized_exit(self, ticket): return self._realized.get(ticket)
+    def close(self, *a): return True
+    def close_all(self): return len(self._pos)
+
+
+def test_adopt_orphan_brings_broker_leg_into_state(tmp_path) -> None:
+    bp = _BrokerPos(999, "JP225Cash", 0, 3.5, 70000.0, 69000.0)  # BUY, broker sl 69000
+    ex = _AdoptExec([bp])
+    tr = PortfolioLiveTrader(symbols=["JP225"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.state.positions = {"JP225": {}}
+    tr._adopt_orphans([])
+    a = tr.state.positions["JP225"].get("adopted_999")
+    assert a is not None and a["ticket"] == 999 and a["direction"] == "BUY"
+    assert a["stop_loss"] == 69000.0 and a["lot"] == 3.5 and a["adopted"] is True
+    assert a["risk"] == abs(70000.0 - 69000.0) * 3.5  # risk_for(entry, broker sl, lot)
+    tr._adopt_orphans([])  # idempotent — already known, no duplicate
+    assert sum(1 for k in tr.state.positions["JP225"] if k.startswith("adopted_")) == 1
+
+
+def test_reconcile_books_real_exit_price_not_stop(tmp_path) -> None:
+    # broker closed ticket 5 BELOW the stored stop (a gap); realized_exit gives the real fill
+    ex = _AdoptExec([], realized={5: {"exit_price": 1950.0, "pnl": -250.0}})
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.state.positions = {"GOLD": {"daily_swing": {"direction": "BUY", "entry_price": 2000.0,
+        "stop0": 1980.0, "stop_loss": 1980.0, "ticket": 5, "lot": 0.1}}}
+    tr._reconcile([])
+    assert "daily_swing" not in tr.state.positions["GOLD"]  # booked + popped
+    # R from the REAL exit 1950 ((1950-2000)/20 = -2.5R), NOT the stop 1980 (-1.0R)
+    assert abs(tr.state.closed[-1]["r"] - (-2.5)) < 1e-6
+
+
+def test_open_risk_total_backfills_missing_risk(tmp_path) -> None:
+    ex = _AdoptExec([])  # risk_for = |entry-stop| * lot
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.state.positions = {"GOLD": {
+        "a": {"direction": "BUY", "entry_price": 2000.0, "stop0": 1980.0, "lot": 0.1, "risk": 50.0},
+        "b": {"direction": "BUY", "entry_price": 2000.0, "stop0": 1990.0, "lot": 0.2},  # no risk key
+    }}
+    total = tr._open_risk_total()
+    assert abs(total - 52.0) < 1e-6  # 50 stored + recomputed |2000-1990|*0.2 = 2.0
+    assert tr.state.positions["GOLD"]["b"]["risk"] == 2.0  # cached back
+
+
 def test_kill_reason_upgrades_daily_to_total(tmp_path) -> None:
     ex = _FakeExec(fixed_risk=100.0)
     tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)

@@ -243,6 +243,7 @@ class PortfolioLiveTrader:
         self._rollover()  # keep the daily baseline + latches correct across midnight
         events: list[str] = []
         self._reconcile(events)  # book any leg the broker closed since the last full cycle
+        self._adopt_orphans(events)  # C1: re-track any broker leg missing from state
         # accurate heartbeat: refresh realized day P&L like the full cycle does, so the
         # status file isn't stale between 600s cycles
         self.state.day_pnl = self.state.balance - self.state.day_start_balance
@@ -287,6 +288,7 @@ class PortfolioLiveTrader:
                 self.state.peak = max(self.state.peak, bal)
             self._equity = self.executor.account_equity() or bal or self.state.balance
             self._reconcile(events)
+            self._adopt_orphans(events)  # C1: re-track any broker leg missing from state
         self._rollover(now)
         if self.executor is not None:
             self.state.day_pnl = self.state.balance - self.state.day_start_balance
@@ -298,11 +300,15 @@ class PortfolioLiveTrader:
             self._enforce_kill_switch(events)
         stale = self._data_stale() if self.executor is not None else False
         if stale:
-            events.append("data stale — managing only, no new entries")
+            events.append("data stale — no manage/entry, broker stop + reconcile only")
         if self.catch_up and not self.state.caught_up and not stale:
             self._catch_up(events)
             self.state.caught_up = True
-        for sym in self.symbols:
+        # Manage every symbol that HOLDS a position (incl. ones removed from the active
+        # set while still open — M3), but only OPEN new entries on the active symbols.
+        manage_only = [s for s, b in self.state.positions.items() if b and s not in self.symbols]
+        for sym in list(self.symbols) + manage_only:
+            entries_ok = sym in self.symbols
             # per-symbol freshness: a single dead feed must not trade/trail on frozen
             # prices even when the global heartbeat is green (broker stop + _reconcile,
             # which already ran above, still protect any open leg on this symbol).
@@ -324,7 +330,7 @@ class PortfolioLiveTrader:
                     continue
                 if name in self.state.positions[sym] and not sym_stale:
                     self._manage(sym, name, brick, tf, events)
-                if name not in self.state.positions[sym] and not sym_stale:
+                if entries_ok and name not in self.state.positions[sym] and not sym_stale:
                     sig = latest_entry_signal(tf, brick.config)
                     key = f"{sym}/{name}"
                     if sig and self.state.last_entry.get(key) != sig["bar_time"] \
@@ -367,7 +373,7 @@ class PortfolioLiveTrader:
                 return
             # HARD CAP: total open risk must never exceed total_risk_budget
             actual_risk = self.executor.risk_for(sym, entry, stop0, lot, direction)
-            open_risk = sum(p.get("risk", 0.0) for b in self.state.positions.values() for p in b.values())
+            open_risk = self._open_risk_total()  # backfills any missing risk key (H3)
             if open_risk + actual_risk > self.total_risk_budget * self.state.balance:
                 events.append(f"SKIP {sym}/{name}: would breach {self.total_risk_budget*100:.1f}% total "
                               f"(${open_risk:.0f}+${actual_risk:.0f}>${self.total_risk_budget*self.state.balance:.0f})")
@@ -458,15 +464,63 @@ class PortfolioLiveTrader:
         events.append(f"CLOSE {sym}/{name} {pos['direction']} R={r:+.2f} ${pnl:+.0f}")
 
     def _reconcile(self, events: list[str]) -> None:
-        """Live: book any position the broker already closed (stop hit between cycles)."""
+        """Live: book any position the broker already closed (stop hit between cycles)
+        at its REAL fill price from deal history. The exit can differ a lot from the
+        stored stop on a gap / manual close / margin stop-out, so booking at the stop
+        (the old behaviour) silently corrupts the trade ledger and hides gap risk.
+        Falls back to the stored stop only if the broker history isn't available yet."""
         live = self.executor.open_tickets()
         for sym, bricks in list(self.state.positions.items()):
             for name, pos in list(bricks.items()):
                 tk = pos.get("ticket")
                 if tk and tk not in live:
-                    # broker closed it at/near the trailed stop — record at that level
-                    self._close(sym, name, pos["stop_loss"], datetime.now(timezone.utc), events)
-                    events[-1] += " [broker-closed]"
+                    info = self.executor.realized_exit(tk)
+                    exit_price = info["exit_price"] if info else pos["stop_loss"]
+                    self._close(sym, name, exit_price, datetime.now(timezone.utc), events)
+                    events[-1] += " [broker-closed]" + ("" if info else " (assumed stop — no history)")
+
+    def _adopt_orphans(self, events: list[str]) -> None:
+        """SAFETY NET (audit C1): bring any broker position carrying our magic that is
+        MISSING from state back under tracking. Covers a crash between the broker fill
+        and _save in _open, or a wrong-ticket binding — otherwise that real position is
+        untrailed, uncounted in open-risk/concurrency, and invisible to everything but
+        the magic-based close_all. We file it under a synthetic name at its CURRENT
+        broker stop (risk-counted, reconciled, flattenable by the kill-switch) and ALERT
+        loudly. It is deliberately NOT auto-trailed — the original brick/ATR is unknown
+        and guessing could loosen protection; a human should reconcile it."""
+        live = self.executor.open_tickets()
+        known = {p.get("ticket") for b in self.state.positions.values() for p in b.values() if p.get("ticket")}
+        for tk, bp in live.items():
+            if tk in known:
+                continue
+            sym = self.executor.our_symbol(bp.symbol) or bp.symbol
+            direction = "BUY" if bp.type == 0 else "SELL"
+            entry, sl, lot = float(bp.price_open), float(bp.sl), float(bp.volume)
+            has_sl = sl != 0.0
+            risk = self.executor.risk_for(sym, entry, sl, lot, direction) if has_sl else 0.0
+            self.state.positions.setdefault(sym, {})[f"adopted_{tk}"] = {
+                "direction": direction, "entry_price": entry, "stop0": sl if has_sl else entry,
+                "stop_loss": sl if has_sl else entry, "atr": 0.0, "trail": 0.0, "peak": entry,
+                "last_bar_time": datetime.now(timezone.utc).isoformat(),
+                "ticket": tk, "lot": lot, "risk": risk, "adopted": True,
+            }
+            events.append(f"⚠ ADOPTED ORPHAN {sym}/#{tk} {direction} {lot}lot @ {entry:.2f} sl {sl:.2f} "
+                          f"risk ${risk:.0f}" + ("" if has_sl else " — NO BROKER SL!")
+                          + " — was missing from state (crash/mis-bind); reconcile manually")
+
+    def _open_risk_total(self) -> float:
+        """Sum of $ open risk across all positions. Backfills a missing `risk` key
+        (e.g. a position loaded from a pre-`risk` state file) by recomputing it from
+        the stored entry/stop0/lot, so the HARD-CAP can never be silently under-counted."""
+        total = 0.0
+        for sym, bricks in self.state.positions.items():
+            for pos in bricks.values():
+                r = pos.get("risk")
+                if r is None and pos.get("lot") and self.executor is not None:
+                    r = self.executor.risk_for(sym, pos["entry_price"], pos["stop0"], pos["lot"], pos["direction"])
+                    pos["risk"] = r  # cache it back
+                total += r or 0.0
+        return total
 
     def _synth_signal(self, sym: str, name: str, m15, direction: str) -> dict | None:
         """A catch-up entry at the CURRENT price with a fresh 5xATR stop —

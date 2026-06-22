@@ -60,6 +60,35 @@ class MT5Executor:
     def mt5_symbol(self, symbol: str) -> str:
         return self._sym.get(symbol, symbol)
 
+    def our_symbol(self, mt5_symbol: str) -> str | None:
+        """Reverse of mt5_symbol: broker symbol -> our canonical symbol. Used to
+        adopt an orphaned broker position (known only by its mt5 symbol) back into
+        state. None if the broker symbol isn't one of ours."""
+        self._ensure()  # populate self._sym
+        for s, m in self._sym.items():
+            if m == mt5_symbol:
+                return s
+        return None
+
+    def realized_exit(self, ticket: int) -> dict | None:
+        """Actual close price + net realized PnL for a CLOSED position, from broker
+        deal history. Booking a broker-closed leg at this REAL fill (not the assumed
+        trailed-stop level) keeps the trade ledger honest on gaps / manual closes /
+        margin stop-outs, where the real exit differs from the stop. None if history
+        isn't available yet (caller falls back to the stop level)."""
+        mt5 = self._ensure()
+        try:
+            deals = mt5.history_deals_get(position=int(ticket))
+        except Exception:
+            return None
+        if not deals:
+            return None
+        pnl = sum(float(d.profit) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "commission", 0.0))
+                  for d in deals)
+        outs = [d for d in deals if getattr(d, "entry", 0) == 1]  # DEAL_ENTRY_OUT
+        exit_price = float(outs[-1].price) if outs else float(deals[-1].price)
+        return {"exit_price": exit_price, "pnl": round(pnl, 2)}
+
     def account_balance(self) -> float | None:
         mt5 = self._ensure()
         ai = mt5.account_info()
@@ -154,7 +183,7 @@ class MT5Executor:
             last = mt5.order_send(req)
             if last is not None and last.retcode in done:
                 filled = float(last.volume) if getattr(last, "volume", 0) else float(lot)
-                ticket = self._position_ticket(last, ms)
+                ticket = self._position_ticket(last, ms, expected_volume=filled)
                 tag = " PARTIAL" if last.retcode != mt5.TRADE_RETCODE_DONE else ""
                 self.log.append(f"OPEN{tag} {symbol}/{ms} {direction} {filled}lot @ {last.price:.2f} "
                                 f"sl {stop_price:.2f} #{ticket}")
@@ -215,14 +244,15 @@ class MT5Executor:
                 self.log.append(f"close_all: leg #{tk} raised {type(exc).__name__}: {exc}")
         return closed
 
-    def _position_ticket(self, res, ms: str) -> int | None:
+    def _position_ticket(self, res, ms: str, expected_volume: float | None = None) -> int | None:
         """Resolve the position id from the send result (authoritative), with a
-        newest-magic-position fallback.
+        volume-matched newest-magic fallback.
 
         history_deals_get can lag immediately post-fill, so retry it a few times
-        before falling back. The fallback (newest same-magic ticket on the symbol)
-        is NOT reliable when two same-magic positions open on one symbol in the
-        same cycle — log loudly so a wrong-ticket can be caught in reconcile."""
+        before falling back. The fallback prefers a same-magic position whose volume
+        matches the just-filled lot (so it can't grab a DIFFERENT brick that opened on
+        the same symbol in the same cycle). Still logged loudly; if it ever binds the
+        wrong ticket, the trader's orphan-adoption + reconcile catches the leftover."""
         mt5 = self._ensure()
         for _ in range(3):
             try:
@@ -231,15 +261,19 @@ class MT5Executor:
                     return deals[0].position_id
             except Exception:
                 pass
-        fallback = self._newest_ticket(ms)
+        fallback = self._newest_ticket(ms, expected_volume)
         self.log.append(f"⚠ ticket resolve fell back to newest-magic #{fallback} on {ms} "
                         f"(deal {getattr(res, 'deal', '?')} history lagged) — verify in reconcile")
         return fallback
 
-    def _newest_ticket(self, ms: str) -> int | None:
+    def _newest_ticket(self, ms: str, expected_volume: float | None = None) -> int | None:
         mt5 = self._ensure()
         pos = mt5.positions_get(symbol=ms)
         ours = [p for p in (pos or []) if p.magic == self.magic]
+        if expected_volume is not None:  # disambiguate by the just-filled volume
+            matched = [p for p in ours if abs(float(p.volume) - float(expected_volume)) < 1e-6]
+            if matched:
+                ours = matched
         return max((p.ticket for p in ours), default=None)
 
     def modify_stop(self, symbol: str, ticket: int, new_stop: float) -> bool:
