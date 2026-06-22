@@ -28,7 +28,7 @@ BASE = 50_000.0
 DAILY_STOP = 0.05    # daily loss guard (matches live --daily 5%)
 TOTAL_STOP = 0.10    # total drawdown halt; LATCHES permanently in live
 WITHDRAW_CUSHION = 15_000  # monthly-income buffer kept above $50k base (skim only above
-                           # $65k) — at 0.80%/trade this absorbs the DD so the floor is
+                           # $65k) — at 0.60%/trade this absorbs the DD so the floor is
                            # ~never hit (0 losses vs 11 for full-skim no-cushion)
 
 
@@ -283,9 +283,9 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div class="sub">логика: {d['n_symbols']} инструмента · {d['per_trade_pct']}%/сделку · со swap · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>
 <div class="panel" style="background:#1c2e1c;border:1px solid #16a34a"><h2 style="color:#86efac">🎯 ЧЕСТНОЕ форвард-ожидание (НЕ цифры бэктеста выше)</h2>
 <div class="grid">
-  <div class="card" style="background:#14271a"><div class="label">Доход/год реально</div><div class="val" style="color:#86efac">{d['provenance'].get('honest_forward_cagr_pct','5-12')}</div><div style="color:#94a3b8;font-size:12px">тренд / чоп · бэктест 35.5% = удача золота-BTC 2024-25</div></div>
-  <div class="card" style="background:#14271a"><div class="label">Реальная просадка</div><div class="val" style="color:#f59e0b">~15-20%</div><div style="color:#94a3b8;font-size:12px">peak-to-trough · 8.6% выше = метрика «ниже старта года», занижает</div></div>
-  <div class="card" style="background:#14271a"><div class="label">Шанс &gt;10% DD за год</div><div class="val" style="color:#f59e0b">~30-40%</div><div style="color:#94a3b8;font-size:12px">не «хвост» · в чоп-год может быть ~0 или минус</div></div>
+  <div class="card" style="background:#14271a"><div class="label">Доход/год реально</div><div class="val" style="color:#86efac">{d['provenance'].get('honest_forward_cagr_pct','5-12')}</div><div style="color:#94a3b8;font-size:12px">тренд / чоп · бэктест ~25% = удачное окно 2022-26</div></div>
+  <div class="card" style="background:#14271a"><div class="label">Реальная просадка</div><div class="val" style="color:#f59e0b">~11-15%</div><div style="color:#94a3b8;font-size:12px">peak-to-trough · 10.5% выше = метрика «ниже старта года», занижает</div></div>
+  <div class="card" style="background:#14271a"><div class="label">Шанс &gt;10% DD за год</div><div class="val" style="color:#f59e0b">~15-25%</div><div style="color:#94a3b8;font-size:12px">не «хвост» · в чоп-год может быть ~0 или минус</div></div>
 </div>
 <div style="color:#cbd5e1;font-size:12px;line-height:1.5">{d['provenance'].get('honest_caveat','')}</div></div>
 <div class="panel" style="border-left:3px solid #0f766e"><h2>Откуда {d['per_trade_pct']}%/сделку (провенанс для аудита)</h2>

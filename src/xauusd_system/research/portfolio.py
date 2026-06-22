@@ -41,58 +41,57 @@ from xauusd_system.research.unified_swing_trader import SENSITIVE_LIBRARY
 DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "NATGAS", "JP225"]
 
 # ---------------------------------------------------------------------------
-# RISK SIZING — per-trade risk = 0.80%. PROVENANCE (so any audit knows the WHY):
-# Re-chosen 2026-06-17 AFTER removing SP500/NAS100 (see DEFAULT_SYMBOLS). On the
-# leaner 4-carrier book the full-history drawdown by per-trade size (production
-# instrument_trades + real swap, annual+daily kill) is:
-#     0.40% -> 4.3% DD  (~22.0%/yr)       0.80% -> 8.6% DD  (~35.5%/yr)  <-- CHOSEN
-#     0.60% -> 6.5% DD  (~29.4%/yr)       0.90% -> 9.7% DD  (~38.3%/yr)
-#                                         1.00% -> 10.8% DD (BREACHES -> 2024 kill)
-# Dropping the index drag freed ~6% of the 10% annual DD budget; 0.80% spends it
-# for ~+63% more return (21.8% -> 35.5%/yr) AT A LOWER drawdown (10.2% -> 8.6%)
-# than the old 6-instrument 0.40% book. 0.80% keeps a ~1.4% margin under the 10%
-# limit for slippage/regime drift; 1.0% breaks it. The floating daily kill-switch
-# backstops a correlated day. Machine-readable copy in RISK_SIZING_PROVENANCE.
-PER_TRADE_RISK_PCT = 0.008
+# RISK SIZING — per-trade risk = 0.60%. PROVENANCE (so any audit knows the WHY):
+# Re-chosen 2026-06-22 after the realistic-cost analysis. The 0.80% picked 2026-06-17
+# was sized on an OPTIMISTIC cost model (a single one-way spread). Under realistic
+# round-trip cost (spread + slippage + commission) 0.80% breaches the −10% annual
+# kill-switch in 2022/2024/2025 — forfeiting those years down to ~12%/yr. Sizing DOWN
+# to 0.60% trips the kill only in 2022, recovering to ~25%/yr at ~the same drawdown —
+# MORE money at LOWER risk. Realistic-cost DD by per-trade size (below-baseline metric,
+# annual+daily kill):
+#     0.40% -> 9.7% DD  (~18%/yr, no kill)      0.60% -> 10.5% DD (~25%/yr, 2022 kill) <-- CHOSEN
+#     0.80% -> 10.8% DD (~12%/yr, 3 kill-years)
+# 0.60% is the realistic-optimal: most return for the drawdown. The forward edge is
+# still UNPROVEN (~1 week live) — this is a forward-test size, not a scaled bet.
+# Machine-readable copy in RISK_SIZING_PROVENANCE. Owner confirmed 2026-06-22.
+PER_TRADE_RISK_PCT = 0.006
 DEFAULT_RISK_PCT = PER_TRADE_RISK_PCT  # paper/backtest default == live per-trade size
 
 RISK_SIZING_PROVENANCE = {
     "per_trade_risk_pct": PER_TRADE_RISK_PCT,
-    "chosen_date": "2026-06-17",
-    "basis": "4-carrier book DD sweep on the DB window (2022-2026), prod + real swap",
+    "chosen_date": "2026-06-22",
+    "basis": "realistic-cost risk-size sweep: 0.80% trips the annual kill 3 years; 0.60% is the optimum",
     "data_window": "2022-2026 (DB span — a FAVORABLE gold/BTC trend regime, not full cycle)",
-    "expected_real_dd_pct": 8.6,   # 4-carrier @0.80%, BELOW-BASELINE metric (see dd_metric)
+    "expected_real_dd_pct": 10.5,  # 0.60% realistic-cost BELOW-BASELINE metric (see dd_metric)
     "annual_dd_limit_pct": 10.0,
-    "dd_by_size_pct": {0.40: 4.3, 0.60: 6.5, 0.80: 8.6, 0.90: 9.7, 1.00: 10.8},
-    # Why 0.40%->0.80%: removing the index legs HALVED the (below-baseline) DD 10.2%->4.3%
-    # @0.40%; 0.80% spends the freed budget for ~+63% backtest return. BUT READ THE CAVEAT:
+    "dd_by_size_pct": {0.40: 9.7, 0.60: 10.5, 0.80: 10.8},  # realistic-cost below-baseline DD
     "dd_metric": "below year-start baseline w/ annual reset — NOT trailing peak-to-trough",
     "honest_caveat": (
-        "8.6% is the below-baseline metric, NOT peak-to-trough — the real max swing at "
-        "0.80% is plausibly 15-20%. The DB window (2022-2026) is the single most favorable "
+        "10.5% is the below-baseline metric, NOT peak-to-trough — the real max swing at "
+        "0.60% is plausibly 11-15%. The DB window (2022-2026) is the single most favorable "
         "4-yr slice in 12 years: on the full 11.6yr daily history GOLD makes only ~+1.5R/yr "
-        "and this strategy BLEEDS in a multi-year chop (SILVER -269R, every year negative). "
-        "35.5%/yr is a trend-regime artifact, NOT a forward guarantee — honest forward "
-        "expectation ~5-12%/yr and ~0/negative in a chop year. 0.80% is sized to this lucky "
-        "window and sits one grid-notch (0.2%) from the 1.0% that breaches; >10% DD in 12mo "
-        "is ~30-40% likely, not tail. Owner kept 0.80% understanding all this (2026-06-17)."),
+        "and this strategy BLEEDS in a multi-year chop (every year negative). ~25%/yr is a "
+        "trend-regime artifact, NOT a forward guarantee — honest forward expectation ~5-12%/yr "
+        "and ~0/negative in a chop year. 0.60% beats 0.80% because under realistic costs 0.80% "
+        "trips the −10% kill in 3 years (->12%/yr) while 0.60% trips only 2022 (->25%/yr) at the "
+        "same drawdown. The forward edge is still UNPROVEN (~1 week live). Owner confirmed 0.60% "
+        "as a forward-test size understanding all this (2026-06-22)."),
     "honest_forward_cagr_pct": "5-12 (trend) / ~0 or negative (chop)",
-    "return_cagr_pct": 35.5,   # backtest on the favorable 2022-2026 window — see honest_caveat
-    "owner_confirmed": "2026-06-17",
+    "return_cagr_pct": 24.9,   # realistic-cost backtest @0.60% on the favorable window — see honest_caveat
+    "owner_confirmed": "2026-06-22",
 }
 
 # Live exposure caps (operational) — the single source the supervisor and dashboard
 # both read, so the running config can't drift from what the UI claims. Per-trade
-# 0.80% x 18 = 14.4% nominal budget, but with 4 symbols x 4 timeframes the REAL
-# peak is 16 positions = ~12.8% gross open risk (MAX_CONCURRENT=18 never binds at 4
-# symbols). MAX_PER_SYMBOL=4 keeps all four timeframes per instrument. The 12.8%
-# gross is high, but realized DD is bounded to ~8.6% because the 4 carriers are
-# low-correlation (no equity-beta index stack anymore) AND the annual+daily kill-
-# switch caps a bad year; the floating daily kill-switch (portfolio_trader_loop.
-# _day_blocked) backstops a correlated red day between cycles.
+# 0.60% x 18 = 10.8% nominal budget, but with 4 symbols x 4 timeframes the REAL
+# peak is 16 positions = ~9.6% gross open risk (MAX_CONCURRENT=18 never binds at 4
+# symbols). MAX_PER_SYMBOL=4 keeps all four timeframes per instrument. The realized
+# below-baseline DD is ~10.5% (realistic cost) because the 4 carriers are low-
+# correlation AND the annual+daily kill-switch caps a bad year; the floating daily
+# kill-switch (portfolio_trader_loop._day_blocked) backstops a correlated red day.
 MAX_CONCURRENT = 18
 MAX_PER_SYMBOL = 4
-TOTAL_RISK_BUDGET = round(PER_TRADE_RISK_PCT * MAX_CONCURRENT, 4)  # 0.80% x 18 = 0.144
+TOTAL_RISK_BUDGET = round(PER_TRADE_RISK_PCT * MAX_CONCURRENT, 4)  # 0.60% x 18 = 0.108
 # ONE-WAY spread as a fraction of price, per instrument. (GOLD 0.00015 x ~3300 ≈ 49
 # points — matches the calibrated XM one-way XAUUSD spread in cost_model; the old
 # "round-trip" label was wrong, the magnitude is one-way.)
