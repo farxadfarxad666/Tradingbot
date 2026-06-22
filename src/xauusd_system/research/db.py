@@ -24,13 +24,18 @@ def database_url() -> str | None:
     return None
 
 
-def connect():
+def connect(*, statement_timeout_ms: int = 60_000):
     import psycopg  # lazy: only needed when a DB is actually used
 
     url = database_url()
     if not url:
         raise RuntimeError("DATABASE_URL is not configured (env or .env)")
-    return psycopg.connect(url, connect_timeout=8)
+    # statement_timeout bounds a wedged query (lock wait / stuck COPY) so a hung
+    # connection can't silently freeze the sync heartbeat forever — it raises and
+    # the loop recovers. 60s is generous for both the small per-sync upserts and a
+    # full-history load_ohlc backtest read.
+    return psycopg.connect(url, connect_timeout=8,
+                           options=f"-c statement_timeout={int(statement_timeout_ms)}")
 
 
 def load_ohlc(symbol: str, timeframe: str = "M15") -> list[Candle]:
