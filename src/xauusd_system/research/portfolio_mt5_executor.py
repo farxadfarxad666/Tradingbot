@@ -141,6 +141,9 @@ class MT5Executor:
         last = None
         for attempt in range(4):
             tick = mt5.symbol_info_tick(ms)
+            if tick is None:  # transient feed gap on a retry — don't deref None
+                self.log.append(f"open {symbol}: no tick (attempt {attempt})")
+                continue
             price = tick.ask if direction == "BUY" else tick.bid
             req = {
                 "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": float(lot), "type": otype,
@@ -169,11 +172,17 @@ class MT5Executor:
             self.log.append(f"DRYRUN close {symbol} #{ticket} {volume}lot")
             return True
         info = mt5.symbol_info(ms)
+        if info is None:  # mirror open()'s guard — a None symbol_info would pick the
+            self.log.append(f"close {symbol} #{ticket}: no symbol info")  # wrong filling mode
+            return False
         otype = mt5.ORDER_TYPE_SELL if direction == "BUY" else mt5.ORDER_TYPE_BUY
         done = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1)}
         last = None
         for attempt in range(4):
             tick = mt5.symbol_info_tick(ms)
+            if tick is None:  # transient feed gap — don't deref None; retry this attempt
+                self.log.append(f"close {symbol} #{ticket}: no tick (attempt {attempt})")
+                continue
             price = tick.bid if direction == "BUY" else tick.ask
             req = {
                 "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": float(volume), "type": otype,
@@ -191,25 +200,41 @@ class MT5Executor:
         return False
 
     def close_all(self) -> int:
-        """Market-close every position this strategy holds. Returns count closed."""
+        """Market-close every position this strategy holds. Returns count closed.
+
+        Each leg is isolated: a failure (or an unexpected raise) on one position
+        must NOT abort the flatten of the others — during a kill-switch this runs
+        on a correlated red book and every remaining leg still needs closing."""
         closed = 0
         for tk, p in self.open_tickets().items():
             direction = "BUY" if p.type == 0 else "SELL"
-            if self.close(p.symbol, tk, p.volume, direction):
-                closed += 1
+            try:
+                if self.close(p.symbol, tk, p.volume, direction):
+                    closed += 1
+            except Exception as exc:  # pragma: no cover - defensive; never abort the sweep
+                self.log.append(f"close_all: leg #{tk} raised {type(exc).__name__}: {exc}")
         return closed
 
     def _position_ticket(self, res, ms: str) -> int | None:
         """Resolve the position id from the send result (authoritative), with a
-        newest-magic-position fallback."""
+        newest-magic-position fallback.
+
+        history_deals_get can lag immediately post-fill, so retry it a few times
+        before falling back. The fallback (newest same-magic ticket on the symbol)
+        is NOT reliable when two same-magic positions open on one symbol in the
+        same cycle — log loudly so a wrong-ticket can be caught in reconcile."""
         mt5 = self._ensure()
-        try:
-            deals = mt5.history_deals_get(ticket=res.deal)
-            if deals:
-                return deals[0].position_id
-        except Exception:
-            pass
-        return self._newest_ticket(ms)
+        for _ in range(3):
+            try:
+                deals = mt5.history_deals_get(ticket=res.deal)
+                if deals:
+                    return deals[0].position_id
+            except Exception:
+                pass
+        fallback = self._newest_ticket(ms)
+        self.log.append(f"⚠ ticket resolve fell back to newest-magic #{fallback} on {ms} "
+                        f"(deal {getattr(res, 'deal', '?')} history lagged) — verify in reconcile")
+        return fallback
 
     def _newest_ticket(self, ms: str) -> int | None:
         mt5 = self._ensure()
@@ -218,17 +243,29 @@ class MT5Executor:
         return max((p.ticket for p in ours), default=None)
 
     def modify_stop(self, symbol: str, ticket: int, new_stop: float) -> bool:
+        """Push a tightened broker-side stop, retrying on requote.
+
+        The trail-stop is the position's crash protection; a single-shot send that
+        loses a requote during fast movement would leave the broker stop at its
+        previous, looser level until the next FULL cycle (~600s) — exactly when
+        volatility (the reason to tighten) is highest. Retry like open()/close().
+        TRADE_RETCODE_NO_CHANGES (stop already at this level) counts as success."""
         mt5 = self._ensure()
         ms = self.mt5_symbol(symbol)
         if self.dry_run:
             self.log.append(f"DRYRUN modify {symbol} #{ticket} sl->{new_stop:.2f}")
             return True
+        ok_codes = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_NO_CHANGES", -2)}
         req = {"action": mt5.TRADE_ACTION_SLTP, "symbol": ms, "position": int(ticket), "sl": float(new_stop)}
-        res = mt5.order_send(req)
-        ok = res is not None and res.retcode == mt5.TRADE_RETCODE_DONE
-        if not ok:
-            self.log.append(f"modify {symbol} #{ticket} FAILED retcode={getattr(res,'retcode',None)}")
-        return ok
+        res = None
+        for _ in range(4):
+            res = mt5.order_send(req)
+            if res is not None and res.retcode in ok_codes:
+                return True
+            if res is None or res.retcode not in self._retry_codes(mt5):
+                break  # non-retryable failure
+        self.log.append(f"modify {symbol} #{ticket} FAILED retcode={getattr(res,'retcode',None)}")
+        return False
 
     def open_tickets(self) -> dict[int, object]:
         """Position-id -> position for every position this strategy holds."""
