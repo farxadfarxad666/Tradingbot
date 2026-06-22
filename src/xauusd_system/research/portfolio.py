@@ -101,20 +101,17 @@ DEFAULT_SPREAD_PCT = {
     "NAS100": 0.0002, "NATGAS": 0.0006, "JP225": 0.0002,
 }
 
-# Transaction-cost realism (BACKTEST/PAPER ONLY — live uses real broker fills, so this
-# never touches live order sizing). The realized per-trade cost charges a ROUND TRIP
-# plus expected slippage and commission, as a multiple of the one-way spread above:
-#     entry + exit spread                       = 2.0x
-#     slippage ≈ 0.5x spread each side          = 1.0x
-#     commission (R-model is instrument-agnostic — no lot/contract here — folded in as
-#                 a one-way-spread equivalent)  = 0.5x
-#     ------------------------------------------------
-#     ROUNDTRIP_COST_MULT                       = 3.5x
-# Audit 2026-06-22: the old code charged only 1.0x (a single one-way spread), so the
-# portfolio backtest/paper understated transaction cost ~3.5x. Deliberately conservative
-# (over-charge) so the reported edge is not optimistic. Estimates pending per-instrument
-# calibration. Lowers reported backtest/paper P&L; does NOT change live behavior.
-ROUNDTRIP_COST_MULT = 3.5
+# Per-trade transaction cost as a multiple of the one-way spread above (BACKTEST/PAPER
+# ONLY — live uses real broker fills, so this never touches live order sizing).
+# 1.0 = original model (a single one-way spread charge).
+# Owner reverted to 1.0x on 2026-06-22. CONTEXT for whoever revisits this: a realistic
+# round-trip model (≈3.0-3.5x = 2.0 round-trip spread + ~0.8 slippage + commission) is
+# more honest and drops the capped backtest from ~35.7%/yr to ~12%/yr (the realistic
+# cost trips the −10% annual kill-switch in 2022/2024/2025). That same analysis showed
+# sizing DOWN to ~0.6%/trade RECOVERS it to ~25%/yr (fewer kill-years). Set this to 3.5
+# to re-enable the realistic view. Kept at 1.0 per owner preference for the original
+# (optimistic) dashboard numbers.
+ROUNDTRIP_COST_MULT = 1.0
 
 
 def transaction_cost_r(symbol: str, entry_price: float, stop_dist: float,
