@@ -22,7 +22,8 @@ from pathlib import Path
 from xauusd_system.indicators import ema
 from xauusd_system.research import db
 from xauusd_system.research.daily_swing import latest_entry_signal, resample_daily, resample_timeframe
-from xauusd_system.research.portfolio import DEFAULT_RISK_PCT, DEFAULT_SPREAD_PCT, DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY
+from xauusd_system.research.portfolio import (
+    DEFAULT_RISK_PCT, DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY, transaction_cost_r)
 from xauusd_system.research.swing_ensemble import Brick
 
 _SENIOR = {"daily_swing", "h4_swing", "h2_swing"}
@@ -103,8 +104,11 @@ class PortfolioLiveTrader:
         self.sync_status_path = sync_status_path
         self.stale_seconds = stale_seconds
         self.max_per_symbol = max_per_symbol  # 0 = unlimited; e.g. 2 = max 2 timeframes/instrument
-        # paper mode keeps risk_pct; live mode divides a 0.5% TOTAL budget across
-        # up to max_concurrent positions so aggregate open risk never exceeds it.
+        # paper mode keeps risk_pct; live mode divides the TOTAL risk budget
+        # (passed in via --total-risk-budget, currently 14.4% from
+        # portfolio.TOTAL_RISK_BUDGET) across up to max_concurrent positions so
+        # aggregate open risk never exceeds it. Per-trade size is therefore
+        # total_risk_budget / max_concurrent (= 0.80% at 14.4% / 18).
         self.executor = executor
         self.total_risk_budget = total_risk_budget
         self.max_concurrent = max_concurrent
@@ -134,13 +138,15 @@ class PortfolioLiveTrader:
         tmp.replace(self.state_path)
 
     def _halted(self) -> bool:
+        if self.state.peak <= 0:  # defensive: no valid baseline — fail SAFE (treat as
+            return True           # halted) rather than divide by zero on the kill predicate
         return (self.state.peak - self.state.balance) / self.state.peak >= self.total_stop_pct
 
     def _day_blocked(self) -> bool:
         # FTMO daily 5%: live, measure on EQUITY (balance + floating) vs the
         # day-start balance — an open book bleeding unrealised loss must trip the
         # guard BEFORE it closes. Checking realized day_pnl alone is blind to a
-        # correlated red day (open risk is up to 7.2% — well past the 5% daily).
+        # correlated red day (open risk is up to ~12.8% gross — well past the 5% daily).
         if self.executor is not None and self._equity is not None:
             return (self._equity - self.state.day_start_balance) <= -self.daily_stop_pct * self.state.day_start_balance
         return self.state.day_pnl <= -self.daily_stop_pct * self.state.balance
@@ -152,6 +158,30 @@ class PortfolioLiveTrader:
             return True
         try:
             ts = datetime.fromisoformat(json.loads(p.read_text(encoding="utf-8"))["updated_at"])
+        except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError):
+            return True
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - ts).total_seconds() > self.stale_seconds
+
+    def _symbol_stale(self, sym: str) -> bool:
+        """True if the last MT5 sync did not freshly fetch M15 for THIS symbol within
+        stale_seconds. A single dead feed (one instrument de-selected / subscription
+        lapse) must not trade or trail on frozen prices behind a fresh GLOBAL heartbeat.
+        Back-compat: a sync that doesn't publish `per_symbol_ok` falls back to the
+        global heartbeat only (returns False here)."""
+        p = Path(self.sync_status_path)
+        if not p.exists():
+            return True
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+            per = payload.get("per_symbol_ok")
+            if per is None:
+                return False  # older sync format — rely on the global heartbeat only
+            last_ok = per.get(sym)
+            if last_ok is None:
+                return True   # map present but this symbol absent → its feed failed
+            ts = datetime.fromisoformat(last_ok)
         except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError):
             return True
         if ts.tzinfo is None:
@@ -175,6 +205,12 @@ class PortfolioLiveTrader:
             self.state.kill_latched = True
             self.state.kill_reason = reason
             events.append(f"KILL-SWITCH ({reason}): halting + flattening")
+        elif self.state.kill_reason == "daily" and self._halted():
+            # A daily latch that later deepened past the total −10% must be UPGRADED to
+            # "total", else the midnight daily-clear (_rollover) would unlatch a genuine
+            # total breach. Don't rely on same-tick re-latch to re-establish it.
+            self.state.kill_reason = "total"
+            events.append("KILL-SWITCH upgraded daily→total (drawdown breached 10%)")
         # latched: flatten and verify against the broker, retrying any leg left open
         if not any(p.get("ticket") for b in self.state.positions.values() for p in b.values()):
             return
@@ -206,9 +242,13 @@ class PortfolioLiveTrader:
         prev_day = self.state.day
         self._rollover()  # keep the daily baseline + latches correct across midnight
         events: list[str] = []
+        self._reconcile(events)  # book any leg the broker closed since the last full cycle
+        # accurate heartbeat: refresh realized day P&L like the full cycle does, so the
+        # status file isn't stale between 600s cycles
+        self.state.day_pnl = self.state.balance - self.state.day_start_balance
         if self.state.kill_latched or self._day_blocked() or self._halted():
             self._enforce_kill_switch(events)
-        if events or self.state.day != prev_day:  # persist a kill action or a rollover
+        if events or self.state.day != prev_day:  # persist a kill/reconcile action or a rollover
             self._save()
         return self.status(events)
 
@@ -263,6 +303,10 @@ class PortfolioLiveTrader:
             self._catch_up(events)
             self.state.caught_up = True
         for sym in self.symbols:
+            # per-symbol freshness: a single dead feed must not trade/trail on frozen
+            # prices even when the global heartbeat is green (broker stop + _reconcile,
+            # which already ran above, still protect any open leg on this symbol).
+            sym_stale = stale or (self.executor is not None and self._symbol_stale(sym))
             try:
                 m15 = db.load_ohlc(sym, "M15")
             except Exception as exc:  # pragma: no cover - DB dependent
@@ -270,15 +314,17 @@ class PortfolioLiveTrader:
                 continue
             if len(m15) < 5000:
                 continue
+            if sym_stale and not stale:  # global staleness already announced once above
+                events.append(f"{sym}: feed stale — broker stop only, no manage/entry")
             regime = _regime(m15)
             self.state.positions.setdefault(sym, {})
             for name, brick in self.bricks.items():
                 tf = _closed(resample_timeframe(m15, brick.timeframe_hours))  # CLOSED bars only
                 if not tf:
                     continue
-                if name in self.state.positions[sym]:
+                if name in self.state.positions[sym] and not sym_stale:
                     self._manage(sym, name, brick, tf, events)
-                if name not in self.state.positions[sym] and not stale:
+                if name not in self.state.positions[sym] and not sym_stale:
                     sig = latest_entry_signal(tf, brick.config)
                     key = f"{sym}/{name}"
                     if sig and self.state.last_entry.get(key) != sig["bar_time"] \
@@ -330,8 +376,13 @@ class PortfolioLiveTrader:
             if res is None:
                 events.append(f"SKIP {sym}/{name}: order rejected")
                 return
+            # On a PARTIAL fill the broker books fewer lots than requested; book the
+            # risk of the FILLED lot, not the intended lot (risk is linear in volume),
+            # so the running open-risk sum reflects reality instead of over-counting.
+            filled_lot = res["lot"]
+            filled_risk = actual_risk * (filled_lot / lot) if lot else actual_risk
             pos["ticket"], pos["lot"], pos["entry_price"], pos["risk"] = (
-                res["ticket"], res["lot"], res["price"], actual_risk)
+                res["ticket"], filled_lot, res["price"], filled_risk)
             events.append(f"OPEN {sym}/{name} {sig['direction']} {res['lot']}lot @ {res['price']:.2f} "
                           f"risk ${actual_risk:.0f}" + (" [DRYRUN]" if res.get("dry_run") else ""))
             self.state.positions[sym][name] = pos
@@ -358,16 +409,29 @@ class PortfolioLiveTrader:
                 pos["peak"] = min(pos["peak"], bar.low)
                 new_stop = min(new_stop, pos["peak"] + pos["atr"] * pos["trail"])
                 hit = bar.high >= new_stop
-            pos["last_bar_time"] = bar.time.isoformat()
             if hit:
                 if self.executor is None:  # paper: we own the exit
+                    pos["last_bar_time"] = bar.time.isoformat()
                     pos["stop_loss"] = new_stop
                     self._close(sym, name, new_stop, bar.time, events)
-                else:  # live: our trail is hit — close at market (broker stop may be lower)
-                    if self.executor.close(sym, pos["ticket"], pos["lot"], pos["direction"]):
-                        self._close(sym, name, new_stop, bar.time, events)
-                        self._save()
+                    return
+                # live: our trail is hit — close at market (broker stop may be lower)
+                if self.executor.close(sym, pos["ticket"], pos["lot"], pos["direction"]):
+                    pos["last_bar_time"] = bar.time.isoformat()
+                    self._close(sym, name, new_stop, bar.time, events)
+                    self._save()
+                    return
+                # close FAILED (requote exhausted / market closed / no liquidity): do NOT
+                # advance last_bar_time past this hit bar — leaving it lets the NEXT cycle
+                # re-detect the hit and retry the close (the old code advanced the bar and
+                # silently forgot the exit, stranding the position on a stale stop). Push
+                # the tightened stop to the broker now so it enforces our level meanwhile.
+                events.append(f"CLOSE FAILED {sym}/{name} — retrying next cycle; tightening broker stop")
+                if pos.get("ticket") and new_stop != pos["stop_loss"]:
+                    if self.executor.modify_stop(sym, pos["ticket"], new_stop):
+                        pos["stop_loss"] = new_stop
                 return
+            pos["last_bar_time"] = bar.time.isoformat()  # bar handled, no exit — commit it
         # no exit: push the trailed stop to the broker; only commit locally if it took
         # (else keep the old stop so the next cycle retries the modify)
         if self.executor is None:
@@ -381,8 +445,8 @@ class PortfolioLiveTrader:
         d = 1 if pos["direction"] == "BUY" else -1
         sd = abs(pos["entry_price"] - pos["stop0"])
         r = (exit_price - pos["entry_price"]) * d / sd if sd else 0.0
-        if self.executor is None and sd:  # paper: charge the spread so paper R matches the backtest
-            r -= DEFAULT_SPREAD_PCT.get(sym, 0.0003) * pos["entry_price"] / sd
+        if self.executor is None and sd:  # paper: charge realistic round-trip cost so paper R matches backtest
+            r -= transaction_cost_r(sym, pos["entry_price"], sd)
         pnl = self.state.balance * self.risk_pct * r
         if self.executor is None:  # paper: our sim balance tracks P&L
             self.state.balance += pnl

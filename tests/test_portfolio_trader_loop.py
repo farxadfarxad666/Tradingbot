@@ -13,10 +13,10 @@ def test_close_r_multiple_sizing(tmp_path) -> None:
     tr.state.positions["GOLD"] = {"daily_swing": {"direction": "BUY", "entry_price": 2000.0,
         "stop0": 1980.0, "stop_loss": 1980.0, "atr": 10.0, "trail": 5.0, "peak": 2040.0,
         "last_bar_time": "2026-01-01T00:00:00+00:00"}}
-    # exit at 2040 -> +2R, minus GOLD spread (0.00015*2000/20=0.015R) = 1.985R
-    # pnl = 50000 * 1% * 1.985 = +992.5
+    # exit at 2040 -> +2R, minus GOLD round-trip cost (spread+slippage+commission =
+    # 3.5*0.00015*2000/20 = 0.0525R) = 1.9475R. pnl = 50000 * 1% * 1.9475 = +973.75
     tr._close("GOLD", "daily_swing", 2040.0, datetime(2026, 1, 2, tzinfo=timezone.utc), [])
-    assert abs(tr.state.balance - 50992.5) < 1e-6
+    assert abs(tr.state.balance - 50973.75) < 1e-6
 
 
 def test_hierarchy_blocks_h1_without_senior(tmp_path) -> None:
@@ -145,3 +145,74 @@ def test_data_stale_gate(tmp_path) -> None:
     assert tr._data_stale() is True  # no sync file -> stale
     sync.write_text(json.dumps({"updated_at": datetime.now(timezone.utc).isoformat()}))
     assert tr._data_stale() is False
+
+
+def test_symbol_stale_per_symbol(tmp_path) -> None:
+    import json
+    from datetime import datetime, timedelta, timezone
+    sync = tmp_path / "sync.json"
+    now = datetime.now(timezone.utc)
+    fresh, old = now.isoformat(), (now - timedelta(seconds=2000)).isoformat()
+    sync.write_text(json.dumps({"updated_at": fresh, "per_symbol_ok": {"GOLD": fresh, "NATGAS": old}}))
+    tr = PortfolioLiveTrader(symbols=["GOLD", "NATGAS"], state_path=tmp_path / "s.json",
+                             sync_status_path=str(sync), stale_seconds=900)
+    assert tr._symbol_stale("GOLD") is False    # fresh M15 fetch
+    assert tr._symbol_stale("NATGAS") is True    # last fetch 2000s ago > 900s
+    assert tr._symbol_stale("BTCUSD") is True     # absent from a PRESENT map -> feed failed
+
+
+class _FailCloseExec:
+    """Live executor whose market-close always fails (requote exhausted)."""
+    def __init__(self) -> None:
+        self.modify_called: list = []
+    def account_balance(self): return 50_000.0
+    def account_equity(self): return 50_000.0
+    def open_tickets(self): return {1: object()}  # leg still open at broker
+    def close(self, *a): return False
+    def modify_stop(self, sym, ticket, new_stop):
+        self.modify_called.append((ticket, round(new_stop, 2))); return True
+
+
+def test_manage_close_failure_keeps_position_and_tightens_stop(tmp_path) -> None:
+    from datetime import datetime, timezone
+    from xauusd_system.models import Candle
+    ex = _FailCloseExec()
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    pos = {"direction": "BUY", "entry_price": 2000.0, "stop0": 1980.0, "stop_loss": 1980.0, "atr": 10.0,
+           "trail": 5.0, "peak": 2040.0, "last_bar_time": "2026-01-01T00:00:00+00:00", "ticket": 1, "lot": 0.1}
+    tr.state.positions["GOLD"] = {"daily_swing": pos}
+    bar = Candle(time=datetime(2026, 1, 2, tzinfo=timezone.utc), open=2041, high=2041, low=1985, close=1990, tick_volume=1)
+    tr._manage("GOLD", "daily_swing", tr.bricks["daily_swing"], [bar], [])
+    # close failed -> position must NOT be dropped, the hit bar must NOT be marked
+    # processed (so next cycle retries), and the broker stop must be tightened.
+    assert "daily_swing" in tr.state.positions["GOLD"]
+    assert pos["last_bar_time"] == "2026-01-01T00:00:00+00:00"
+    assert ex.modify_called  # broker stop pushed to the trailed level
+
+
+def test_partial_fill_books_filled_risk(tmp_path) -> None:
+    class _PartialExec(_FakeExec):
+        def open(self, *a):
+            self.opened += 1
+            return {"dry_run": False, "ticket": 9, "price": 2000.0, "lot": 0.05}  # half of requested 0.10
+    ex = _PartialExec(fixed_risk=120.0)  # risk_for(intended 0.10 lot) = $120
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json",
+                             executor=ex, total_risk_budget=0.02, max_concurrent=10)
+    sig = {"direction": "BUY", "entry_price": 2000.0, "stop_loss": 1980.0, "atr": 10.0,
+           "bar_time": "2026-01-01T00:00:00+00:00"}
+    tr.state.positions["GOLD"] = {}
+    tr._open("GOLD", "daily_swing", tr.bricks["daily_swing"], sig, [])
+    pos = tr.state.positions["GOLD"]["daily_swing"]
+    assert pos["lot"] == 0.05
+    assert abs(pos["risk"] - 60.0) < 1e-6  # $120 * (0.05/0.10) — risk of the FILLED lot
+
+
+def test_kill_reason_upgrades_daily_to_total(tmp_path) -> None:
+    ex = _FakeExec(fixed_risk=100.0)
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.state.kill_latched = True
+    tr.state.kill_reason = "daily"       # latched on the daily limit first
+    tr.state.peak = 50_000.0
+    tr.state.balance = 44_000.0          # then drawdown deepened to 12% (> 10% total)
+    tr._enforce_kill_switch([])
+    assert tr.state.kill_reason == "total"  # upgraded so the midnight daily-clear can't unlatch it
