@@ -154,12 +154,25 @@ def _apply_cap(trades: list) -> list:
 
 
 def build_report() -> dict:
-    from xauusd_system.research.portfolio import DEFAULT_SYMBOLS, instrument_trades
+    from xauusd_system.research.portfolio import instrument_trades
+    from xauusd_system.research.portfolio_config import load_config
     from xauusd_system.research.portfolio_costs import load_swap_table
+
+    # Rebind this module's tunables from the operator config so the report always
+    # reflects the live settings (single-threaded regen — no concurrent build_report).
+    global PER_TRADE, BASE, DAILY_STOP, TOTAL_STOP, WITHDRAW_CUSHION, MAX_CONCURRENT, MAX_PER_SYMBOL
+    _cfg = load_config()
+    PER_TRADE = _cfg.per_trade_risk_pct
+    BASE = _cfg.base_capital
+    DAILY_STOP = _cfg.effective_daily_stop_pct
+    TOTAL_STOP = _cfg.effective_total_stop_pct
+    WITHDRAW_CUSHION = _cfg.withdraw_cushion
+    MAX_CONCURRENT = _cfg.max_concurrent
+    MAX_PER_SYMBOL = _cfg.max_per_symbol
 
     tbl = load_swap_table()
     trades = []
-    for s in DEFAULT_SYMBOLS:
+    for s in _cfg.symbols:
         trades += instrument_trades(s, swap_table=tbl)
     trades = [t for t in trades if t.exit_time]
     trades.sort(key=lambda t: t.exit_time)
@@ -277,7 +290,7 @@ nav{{display:flex;gap:8px;margin-bottom:14px}}
 nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
 nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
-<nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a></nav>
+<nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a><a href="/settings">⚙️ Настройки</a></nav>
 <h1>📊 Бэктест по месяцам + просадка</h1>
 <div style="background:#7c2d12;border:1px solid #ea580c;border-radius:10px;padding:11px 14px;margin:6px 0 14px;color:#fed7aa;font-size:13px">⚠ <b>Это БЭКТЕСТ</b> — симуляция нашей стратегии (те же брики/regime/swap, что и в live) на истории <b>2022-2026</b>. Это <b>НЕ реальные деньги</b>: бот реально торгует с 2026-06-14. Реальный P&L бота — на <a href="/" style="color:#fdba74;font-weight:600">живой странице</a>.</div>
 <div class="sub">логика: {d['n_symbols']} инструмента · {d['per_trade_pct']}%/сделку · со swap · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>

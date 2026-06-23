@@ -1,0 +1,56 @@
+"""Operator config — single source of truth, validation, fail-safe, prop overrides."""
+from __future__ import annotations
+
+from xauusd_system.research.portfolio_config import (
+    PortfolioConfig, apply_updates, load_config, save_config)
+
+
+def test_defaults_and_derived() -> None:
+    c = PortfolioConfig()
+    assert c.per_trade_risk_pct == 0.006
+    assert abs(c.total_risk_budget - 0.108) < 1e-9          # 0.006 * 18
+    assert c.effective_daily_stop_pct == 0.05               # own limit (prop off)
+    assert c.effective_total_stop_pct == 0.10
+
+
+def test_save_load_roundtrip(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    save_config(PortfolioConfig(per_trade_risk_pct=0.005, max_concurrent=12,
+                                base_capital=200_000.0, symbols=("GOLD", "BTCUSD")), p)
+    back = load_config(p)
+    assert back.per_trade_risk_pct == 0.005 and back.max_concurrent == 12
+    assert back.base_capital == 200_000.0 and back.symbols == ("GOLD", "BTCUSD")
+    assert abs(back.total_risk_budget - 0.06) < 1e-9        # 0.005 * 12
+
+
+def test_validation_clamps_insane_values(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    c = apply_updates({"per_trade_risk_pct": 9.0, "max_concurrent": 9999,
+                       "total_stop_pct": 5.0, "max_per_symbol": 0}, path=p)
+    assert c.per_trade_risk_pct == 0.02   # <= 2%
+    assert c.max_concurrent == 50          # <= 50
+    assert c.total_stop_pct == 0.90        # <= 90%
+    assert c.max_per_symbol == 1           # >= 1
+
+
+def test_corrupt_file_fails_safe_to_defaults(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    p.write_text("{ not json", encoding="utf-8")
+    assert load_config(p).per_trade_risk_pct == 0.006      # defaults, never raises
+
+
+def test_prop_mode_overrides_kill_limits(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    c = apply_updates({"prop_mode": True, "prop_daily_dd_pct": 4.0, "prop_max_dd_pct": 8.0}, path=p)
+    assert c.effective_daily_stop_pct == 0.04   # prop overrides own 5%
+    assert c.effective_total_stop_pct == 0.08   # prop overrides own 10%
+    c2 = apply_updates({"prop_mode": False}, path=p)
+    assert c2.effective_daily_stop_pct == 0.05 and c2.effective_total_stop_pct == 0.10
+
+
+def test_symbols_dedupe_upper_and_never_empty(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    c = apply_updates({"symbols": ["gold", "GOLD", " btcusd "]}, path=p)
+    assert c.symbols == ("GOLD", "BTCUSD")      # uppercased + deduped
+    c2 = apply_updates({"symbols": []}, path=p)
+    assert len(c2.symbols) >= 1                  # never empty -> defaults

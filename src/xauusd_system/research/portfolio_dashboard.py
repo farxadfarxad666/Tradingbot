@@ -98,6 +98,14 @@ def _mt5_snapshot() -> dict:
 
 
 def build_live_dashboard() -> dict:
+    # rebind the displayed risk values from the operator config (single source of
+    # truth; single-threaded regen so the global rebind is safe)
+    global PER_TRADE_PCT, RISK_BUDGET_PCT, MAX_PER_SYMBOL
+    from xauusd_system.research.portfolio_config import load_config
+    _cfg = load_config()
+    PER_TRADE_PCT = round(_cfg.per_trade_risk_pct * 100, 2)
+    RISK_BUDGET_PCT = round(_cfg.total_risk_budget * 100, 2)
+    MAX_PER_SYMBOL = _cfg.max_per_symbol
     status = _load(STATUS_PATH)
     state = _load(STATE_PATH)
     mt5 = _mt5_snapshot()
@@ -287,7 +295,7 @@ nav{{display:flex;gap:8px;margin-bottom:14px}}
 nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
 nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
-<nav><a class="active" href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест по месяцам</a></nav>
+<nav><a class="active" href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест по месяцам</a><a href="/settings">⚙️ Настройки</a></nav>
 {alert_banner}
 <h1>📈 Trend Portfolio — живая система</h1>
 <div class="sub">обновлено {upd} UTC · автообновление 60с · {mt5_badge} · {len(DEFAULT_SYMBOLS)} инструмента · D1/H4/H2/H1</div>
@@ -345,6 +353,77 @@ def generate(path: str | Path = "data/runtime/portfolio_dashboard.html") -> Path
     return out
 
 
+def _settings_html(cfg, saved: bool = False) -> str:
+    """Operator control panel: edit risk / capital / kill-switch / prop and save.
+    Posts to /settings; the live trader reloads the config next cycle."""
+    chk = "checked" if cfg.prop_mode else ""
+    tr_sel = "selected" if cfg.prop_dd_type == "trailing" else ""
+    st_sel = "selected" if cfg.prop_dd_type == "static" else ""
+    syms = ", ".join(cfg.symbols)
+    banner = ('<div style="background:#14532d;border:1px solid #16a34a;border-radius:8px;'
+              'padding:10px 14px;margin-bottom:14px;color:#86efac">✓ Сохранено — применится к '
+              'боту в течение цикла (≤30с по kill-switch, ≤10мин по новым входам)</div>') if saved else ""
+    eff_d = cfg.effective_daily_stop_pct * 100
+    eff_t = cfg.effective_total_stop_pct * 100
+    prop_note = (f'<div style="color:#fdba74;font-size:12px;margin-top:6px">PROP включён: kill-switch '
+                 f'enforce'f'ит {eff_d:.0f}% дневной / {eff_t:.0f}% общий (от пика, trailing — строже, '
+                 f'безопасно для любой фирмы)</div>') if cfg.prop_mode else ''
+    def row(label, name, value, suffix="", step="any", typ="number", hint=""):
+        h = f'<div style="color:#64748b;font-size:11px">{hint}</div>' if hint else ''
+        return (f'<label style="display:block;margin-bottom:12px"><span style="color:#cbd5e1;font-size:13px">{label}</span>'
+                f'<div style="display:flex;align-items:center;gap:6px;margin-top:3px">'
+                f'<input name="{name}" type="{typ}" step="{step}" value="{value}" '
+                f'style="flex:1;background:#0f172a;border:1px solid #334155;border-radius:6px;padding:8px;color:#e2e8f0">'
+                f'<span style="color:#94a3b8;font-size:12px;width:24px">{suffix}</span></div>{h}</label>')
+    return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Настройки — Trend Portfolio</title><style>
+*{{box-sizing:border-box;font-family:-apple-system,Segoe UI,Roboto,sans-serif}}
+body{{margin:0;background:#0f172a;color:#e2e8f0;padding:22px;max-width:760px;margin:auto}}
+h1{{font-size:19px;margin:0 0 4px}} h2{{font-size:13px;color:#cbd5e1;text-transform:uppercase;letter-spacing:.4px;margin:18px 0 10px}}
+.panel{{background:#1e293b;border-radius:12px;padding:16px;margin-bottom:14px}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}}
+nav{{display:flex;gap:8px;margin-bottom:14px}} nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
+nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
+button{{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 22px;font-size:14px;font-weight:600;cursor:pointer}}
+</style></head><body>
+<nav><a href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест</a><a class="active" href="/settings">⚙️ Настройки</a></nav>
+<h1>⚙️ Управление рисками и капиталом</h1>
+<div class="sub" style="color:#94a3b8;font-size:12px;margin-bottom:14px">Единый конфиг — применяется и к боту, и к дашборду, и к бэктесту. Значения зажаты в безопасные пределы.</div>
+{banner}
+<form method="POST" action="/settings">
+<div class="panel"><h2>Риск / размер</h2><div class="grid">
+{row("Риск на сделку", "per_trade_pct", round(cfg.per_trade_risk_pct*100,3), "%", "0.05", hint="0.05–2.0%")}
+{row("Макс. одновременно позиций", "max_concurrent", cfg.max_concurrent, "", "1", hint="1–50")}
+{row("Макс. таймфреймов / инструмент", "max_per_symbol", cfg.max_per_symbol, "", "1", hint="1–20")}
+{row("Бюджет риска (расчётный)", "_budget_ro", round(cfg.total_risk_budget*100,2), "%", "any", "text")}
+</div><div style="color:#64748b;font-size:11px">Бюджет = риск × макс.позиций (только показ).</div></div>
+<div class="panel"><h2>Kill-switch (свои лимиты)</h2><div class="grid">
+{row("Дневной стоп", "daily_stop_pct", round(cfg.daily_stop_pct*100,2), "%", "0.5", hint="0.5–50%")}
+{row("Общий стоп (просадка)", "total_stop_pct", round(cfg.total_stop_pct*100,2), "%", "0.5", hint="1–90%")}
+</div></div>
+<div class="panel"><h2>Капитал / снятие</h2><div class="grid">
+{row("База капитала (бэктест)", "base_capital", round(cfg.base_capital), "$", "100")}
+{row("Подушка снятия", "withdraw_cushion", round(cfg.withdraw_cushion), "$", "500")}
+</div></div>
+<div class="panel"><h2>Инструменты</h2>
+{row("Список (через запятую)", "symbols", syms, "", "any", "text", "GOLD, BTCUSD, NATGAS, JP225")}
+</div>
+<div class="panel"><h2>Prop-фирма</h2>
+<label style="display:flex;align-items:center;gap:8px;margin-bottom:12px;color:#cbd5e1;font-size:14px">
+<input type="checkbox" name="prop_mode" {chk}> Режим prop-фирмы (kill-switch использует лимиты фирмы)</label>
+<div class="grid">
+{row("Размер счёта фирмы", "prop_account_size", round(cfg.prop_account_size), "$", "1000")}
+<label style="display:block;margin-bottom:12px"><span style="color:#cbd5e1;font-size:13px">Тип просадки</span>
+<select name="prop_dd_type" style="width:100%;margin-top:3px;background:#0f172a;border:1px solid #334155;border-radius:6px;padding:8px;color:#e2e8f0">
+<option value="trailing" {tr_sel}>trailing (от пика)</option><option value="static" {st_sel}>static (от старта)</option></select></label>
+{row("Макс. просадка фирмы", "prop_max_dd_pct", round(cfg.prop_max_dd_pct,2), "%", "0.5")}
+{row("Дневной лимит фирмы", "prop_daily_dd_pct", round(cfg.prop_daily_dd_pct,2), "%", "0.5")}
+</div>{prop_note}
+<div style="color:#64748b;font-size:11px;margin-top:6px">Движок enforce-ит общий стоп как trailing-от-пика (строже static — безопасно для любой фирмы).</div></div>
+<button type="submit">💾 Сохранить и применить</button>
+</form></body></html>"""
+
+
 def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_dashboard.html") -> None:  # pragma: no cover
     """Self-contained dashboard server: a background thread regenerates the HTML
     (the only place that touches MT5/DB) while the HTTP handler only ever reads
@@ -371,18 +450,60 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
 
     threading.Thread(target=_regen_loop, daemon=True).start()
 
+    import urllib.parse
+    from xauusd_system.research.portfolio_config import apply_updates, load_config
+
+    def _send(handler, body: bytes, code: int = 200) -> None:
+        handler.send_response(code)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
+            if self.path.startswith("/settings"):
+                _send(self, _settings_html(load_config(), saved="saved=1" in self.path).encode("utf-8"))
+                return
             target = bt_path if self.path.startswith("/backtest") else html_path
             try:
                 body = target.read_text(encoding="utf-8").encode("utf-8")
             except OSError:
                 body = b"<!doctype html><meta http-equiv=refresh content=3><h1>warming up...</h1>"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            _send(self, body)
+
+        def do_POST(self):  # noqa: N802 - settings form
+            if not self.path.startswith("/settings"):
+                _send(self, b"not found", 404)
+                return
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8"))
+                g = lambda k, d=None: (form.get(k) or [d])[0]  # noqa: E731
+                apply_updates({
+                    "per_trade_risk_pct": float(g("per_trade_pct", 0.6)) / 100.0,
+                    "max_concurrent": int(float(g("max_concurrent", 18))),
+                    "max_per_symbol": int(float(g("max_per_symbol", 4))),
+                    "daily_stop_pct": float(g("daily_stop_pct", 5)) / 100.0,
+                    "total_stop_pct": float(g("total_stop_pct", 10)) / 100.0,
+                    "base_capital": float(g("base_capital", 50000)),
+                    "withdraw_cushion": float(g("withdraw_cushion", 15000)),
+                    "symbols": [s.strip() for s in (g("symbols", "") or "").split(",") if s.strip()],
+                    "prop_mode": g("prop_mode") is not None,  # checkbox absent = off
+                    "prop_account_size": float(g("prop_account_size", 100000)),
+                    "prop_dd_type": g("prop_dd_type", "trailing"),
+                    "prop_max_dd_pct": float(g("prop_max_dd_pct", 10)),
+                    "prop_daily_dd_pct": float(g("prop_daily_dd_pct", 5)),
+                })
+                try:
+                    generate(html_path)  # refresh the live page immediately with new values
+                except Exception:
+                    pass
+                self.send_response(303)
+                self.send_header("Location", "/settings?saved=1")
+                self.end_headers()
+            except Exception as exc:
+                _send(self, f"<h1>ошибка сохранения</h1><pre>{exc}</pre><a href='/settings'>назад</a>".encode("utf-8"), 400)
 
         def log_message(self, *args):  # silence per-request logging
             return
