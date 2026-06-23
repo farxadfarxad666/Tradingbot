@@ -103,7 +103,8 @@ class PortfolioLiveTrader:
                  bricks: list[Brick] | None = None, state_path: str | Path = DEFAULT_STATE,
                  executor=None, total_risk_budget: float = 0.005, max_concurrent: int = 10,
                  catch_up: bool = False, max_per_symbol: int = 0,
-                 sync_status_path: str = DEFAULT_SYNC_STATUS, stale_seconds: int = 900) -> None:
+                 sync_status_path: str = DEFAULT_SYNC_STATUS, stale_seconds: int = 900,
+                 record_trades_db: bool = False) -> None:
         self.symbols = symbols or DEFAULT_SYMBOLS
         self.catch_up = catch_up
         self.sync_status_path = sync_status_path
@@ -125,6 +126,7 @@ class PortfolioLiveTrader:
         self._equity: float | None = None  # live floating equity (transient, refreshed each cycle)
         self.bot_start_capital: float = balance  # live: bot's notional slice (from config)
         self._bot_realized: float = 0.0          # cached bot realized P&L (refreshed full cycle)
+        self.record_trades_db = record_trades_db  # write the bot's OWN closed trades to market.trades
         self.state = self._load(balance)
 
     def _load(self, balance: float) -> PortfolioState:
@@ -422,6 +424,7 @@ class PortfolioLiveTrader:
             "direction": sig["direction"], "entry_price": entry, "stop0": stop0,
             "stop_loss": stop0, "atr": sig["atr"], "trail": brick.config.trail_atr_mult,
             "peak": entry, "last_bar_time": sig["bar_time"], "ticket": None, "lot": None,
+            "entry_ts": datetime.now(timezone.utc).isoformat(),  # for the market.trades record
         }
         if self.executor is not None:  # live: place a real order with broker-side stop
             risk_money = self.state.balance * self.risk_pct
@@ -520,6 +523,16 @@ class PortfolioLiveTrader:
         # live: real account balance (synced in evaluate) is authoritative — don't double-count
         self.state.closed.append({"symbol": sym, "brick": name, "direction": pos["direction"],
                                   "exit_time": exit_time.isoformat(), "r": round(r, 2), "pnl": round(pnl, 2)})
+        # persist the bot's OWN trade to the DB (best-effort; a DB hiccup must never
+        # break the trading cycle). Only the bot's magic-770001 positions reach here.
+        if self.executor is not None and self.record_trades_db:
+            try:
+                db.save_trade("portfolio_swing", sym, direction=pos["direction"],
+                              entry_ts=pos.get("entry_ts"), entry_price=pos["entry_price"],
+                              exit_ts=exit_time.isoformat(), exit_price=exit_price,
+                              lot=pos.get("lot"), pnl=round(pnl, 2), reason=name)
+            except Exception as exc:  # pragma: no cover - DB dependent
+                events.append(f"DB trade-record failed: {type(exc).__name__}")
         events.append(f"CLOSE {sym}/{name} {pos['direction']} R={r:+.2f} ${pnl:+.0f}")
 
     def _reconcile(self, events: list[str]) -> None:
@@ -672,7 +685,8 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     trader = PortfolioLiveTrader(risk_pct=args.risk_pct, balance=args.balance, state_path=args.state_path,
                                  executor=executor, total_risk_budget=args.total_risk_budget,
                                  max_concurrent=args.max_concurrent, catch_up=args.catch_up,
-                                 max_per_symbol=args.max_per_symbol)
+                                 max_per_symbol=args.max_per_symbol,
+                                 record_trades_db=(args.execution == "mt5"))  # only REAL live records to DB
 
     def _cycle() -> None:
         st = trader.evaluate()

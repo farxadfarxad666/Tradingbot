@@ -310,6 +310,27 @@ def test_reload_config_is_noop_in_paper(tmp_path) -> None:
     assert tr.risk_pct == before
 
 
+def test_close_records_only_bot_trade_to_db_when_enabled(tmp_path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from xauusd_system.research import portfolio_trader_loop as TL
+    calls: list = []
+    monkeypatch.setattr(TL.db, "save_trade", lambda *a, **k: calls.append(k))
+    pos = {"direction": "BUY", "entry_price": 2000.0, "stop0": 1980.0, "stop_loss": 1980.0,
+           "ticket": 5, "lot": 0.1, "entry_ts": "2026-06-23T00:00:00+00:00"}
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json",
+                             executor=_AdoptExec(), record_trades_db=True)
+    tr.state.positions["GOLD"] = {"daily_swing": dict(pos)}
+    tr._close("GOLD", "daily_swing", 2040.0, datetime(2026, 6, 23, 1, tzinfo=timezone.utc), [])
+    assert len(calls) == 1 and calls[0]["direction"] == "BUY" and calls[0]["reason"] == "daily_swing"
+    # disabled by default -> no DB write
+    calls.clear()
+    tr2 = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s2.json",
+                              executor=_AdoptExec())
+    tr2.state.positions["GOLD"] = {"daily_swing": dict(pos)}
+    tr2._close("GOLD", "daily_swing", 2040.0, datetime(2026, 6, 23, 1, tzinfo=timezone.utc), [])
+    assert calls == []
+
+
 def test_kill_reason_upgrades_daily_to_total(tmp_path) -> None:
     ex = _FakeExec(fixed_risk=100.0)
     tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)

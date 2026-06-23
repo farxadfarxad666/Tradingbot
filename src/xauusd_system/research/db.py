@@ -59,6 +59,22 @@ def instruments() -> list[dict]:
         ]
 
 
+def save_trade(strategy: str, symbol: str, *, direction: str, entry_ts, entry_price: float,
+               exit_ts, exit_price: float, lot: float, pnl: float, reason: str) -> None:
+    """Persist ONE of the bot's OWN closed trades to market.trades. Called only for
+    the strategy's magic-770001 positions (manual/other account activity is never
+    routed here), so the table is a clean record of the bot's operations for analytics."""
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO market.trades(strategy, instrument_id, direction, entry_ts, entry_price,
+                  exit_ts, exit_price, lot, pnl, reason, created_at)
+               SELECT %s, instrument_id, %s, %s, %s, %s, %s, %s, %s, %s, now()
+               FROM market.instruments WHERE symbol=%s""",
+            (strategy, direction, entry_ts, entry_price, exit_ts, exit_price, lot, pnl, reason, symbol),
+        )
+        conn.commit()
+
+
 def save_backtest(strategy: str, symbol: str, *, net_profit: float, max_drawdown: float,
                   num_trades: int, win_rate: float, risk_pct: float) -> None:
     with connect() as conn:
