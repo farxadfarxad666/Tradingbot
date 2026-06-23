@@ -24,6 +24,7 @@ from xauusd_system.research import db
 from xauusd_system.research.daily_swing import latest_entry_signal, resample_daily, resample_timeframe
 from xauusd_system.research.portfolio import (
     DEFAULT_RISK_PCT, DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY, transaction_cost_r)
+from xauusd_system.research.portfolio_config import load_config
 from xauusd_system.research.swing_ensemble import Brick
 
 _SENIOR = {"daily_swing", "h4_swing", "h2_swing"}
@@ -137,6 +138,22 @@ class PortfolioLiveTrader:
         tmp.write_text(json.dumps(asdict(self.state), indent=2, default=str), encoding="utf-8")
         tmp.replace(self.state_path)
 
+    def _reload_config(self) -> None:
+        """Live: re-read the operator config (dashboard-editable) every cycle so a
+        change to risk / caps / kill-switch / prop applies to the RUNNING book without
+        a restart. Paper/backtest keep the values they were constructed with. All
+        values are already clamped to sane ranges by load_config (fail-safe)."""
+        if self.executor is None:
+            return
+        cfg = load_config()
+        self.risk_pct = cfg.per_trade_risk_pct
+        self.total_risk_budget = cfg.total_risk_budget
+        self.max_concurrent = cfg.max_concurrent
+        self.max_per_symbol = cfg.max_per_symbol
+        self.daily_stop_pct = cfg.effective_daily_stop_pct   # prop limits override when prop_mode
+        self.total_stop_pct = cfg.effective_total_stop_pct
+        self.symbols = list(cfg.symbols)
+
     def _halted(self) -> bool:
         if self.state.peak <= 0:  # defensive: no valid baseline — fail SAFE (treat as
             return True           # halted) rather than divide by zero on the kill predicate
@@ -234,6 +251,7 @@ class PortfolioLiveTrader:
         status file's updated_at stays fresh between full cycles)."""
         if self.executor is None:
             return self.status()
+        self._reload_config()  # kill-switch limits stay fresh between full cycles too
         bal = self.executor.account_balance()
         if bal:
             self.state.balance = bal
@@ -280,6 +298,7 @@ class PortfolioLiveTrader:
 
     def evaluate(self, *, now: datetime | None = None) -> dict:
         events: list[str] = []
+        self._reload_config()  # apply any dashboard edit to risk/caps/kill/prop this cycle
         # live: real account balance is the source of truth for sizing + kill-switch
         if self.executor is not None:
             bal = self.executor.account_balance()

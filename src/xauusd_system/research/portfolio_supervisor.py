@@ -24,8 +24,13 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from xauusd_system.research.portfolio import MAX_CONCURRENT, MAX_PER_SYMBOL, TOTAL_RISK_BUDGET
+from xauusd_system.research.portfolio_config import load_config
 from xauusd_system.research.portfolio_trader_loop import acquire_singleton_lock
+
+# Cold-start sizing args come from the operator config (single source of truth); the
+# trader ALSO reloads the config every cycle, so a dashboard edit applies live without
+# a restart — these CLI values just seed the first cycle.
+_CFG = load_config()
 
 ALERT_PATH = "data/runtime/supervisor_alert.json"
 
@@ -74,8 +79,8 @@ PROCS: dict[str, list[str]] = {
     "data_sync": ["-m", "xauusd_system.research.portfolio_data_sync", "--loop", "300"],
     "trader": ["-m", "xauusd_system.research.portfolio_trader_loop",
                "--execution", "mt5", "--balance", "49500", "--interval-seconds", "600",
-               "--total-risk-budget", str(TOTAL_RISK_BUDGET),
-               "--max-concurrent", str(MAX_CONCURRENT), "--max-per-symbol", str(MAX_PER_SYMBOL),
+               "--total-risk-budget", str(_CFG.total_risk_budget),
+               "--max-concurrent", str(_CFG.max_concurrent), "--max-per-symbol", str(_CFG.max_per_symbol),
                "--state-path", "data/runtime/portfolio_trader_state_live.json",
                "--status-path", "data/runtime/portfolio_trader_status_live.json"],
     "monitor": ["-m", "xauusd_system.research.portfolio_breakout_monitor", "--loop", "300"],
