@@ -267,6 +267,28 @@ def test_open_risk_total_backfills_missing_risk(tmp_path) -> None:
     assert tr.state.positions["GOLD"]["b"]["risk"] == 2.0  # cached back
 
 
+def test_reload_config_applies_risk_caps_and_prop(tmp_path, monkeypatch) -> None:
+    from xauusd_system.research import portfolio_trader_loop as TL
+    from xauusd_system.research.portfolio_config import PortfolioConfig
+    ex = _AdoptExec()  # executor not None -> _reload_config runs (live path)
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    monkeypatch.setattr(TL, "load_config", lambda *a, **k: PortfolioConfig(
+        per_trade_risk_pct=0.012, max_concurrent=10, max_per_symbol=2,
+        prop_mode=True, prop_daily_dd_pct=4.0, prop_max_dd_pct=8.0, symbols=("GOLD", "BTCUSD")))
+    tr._reload_config()
+    assert tr.risk_pct == 0.012 and tr.max_concurrent == 10 and tr.max_per_symbol == 2
+    assert tr.daily_stop_pct == 0.04 and tr.total_stop_pct == 0.08   # prop limits override
+    assert tr.symbols == ["GOLD", "BTCUSD"]
+
+
+def test_reload_config_is_noop_in_paper(tmp_path) -> None:
+    # paper (executor=None) keeps its constructed values — config must not touch it
+    tr = PortfolioLiveTrader(symbols=["GOLD"], risk_pct=0.01, balance=50_000.0, state_path=tmp_path / "s.json")
+    before = tr.risk_pct
+    tr._reload_config()
+    assert tr.risk_pct == before
+
+
 def test_kill_reason_upgrades_daily_to_total(tmp_path) -> None:
     ex = _FakeExec(fixed_risk=100.0)
     tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)

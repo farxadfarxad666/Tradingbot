@@ -267,6 +267,10 @@ def render_html(d: dict) -> str:
         f'{"⚠ СЧЁТ ПОТЕРЯН" if r["breach"] else "жив"}</td></tr>'
         for r in d["per_year"])
     wd = d["withdraw"]
+    # guard against an empty withdrawal track (no month ever exceeded the cushion —
+    # happens on a tiny/flat dataset); production has many months so these are >0
+    _wd_permo = round(wd["total"] / wd["n_months"]) if wd["n_months"] else 0
+    _wd_pct = round(100 * wd["income_months"] / wd["n_months"]) if wd["n_months"] else 0
     loss_months = {ld[:7] for ld in wd["loss_dates"]}
     wrows = "".join(
         f'<tr><td>{m}{" <span style=color:#dc2626;font-weight:700>⚠ потеря счёта</span>" if m in loss_months else ""}</td>'
@@ -320,11 +324,11 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол $45k). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол $45k отодвигается. <b style="color:#f59e0b">Таблица БЕЗ кэпа</b>; с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} kill-switch срабатывает в годы: <b style="color:#dc2626">{', '.join(str(y) for y in d['capped_halt_years']) or 'ни один'}</b> (под лимитом подушка копится медленнее → стоп чаще).</div></div>
 <div class="panel" style="border-left:3px solid #16a34a"><h2>🧪 БЭКТЕСТ · 💸 Снятие прибыли С ПОДУШКОЙ (держим ${wd['keep']:,}, снимаешь только выше)</h2>
 <div class="grid">
-  <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${round(wd['total']/wd['n_months']):,}/мес среднее</div></div>
-  <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*wd['income_months']/wd['n_months'])}% · остальные оставляют подушку</div></div>
+  <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${_wd_permo:,}/мес среднее</div></div>
+  <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{_wd_pct}% · остальные оставляют подушку</div></div>
   <div class="card"><div class="label">Счёт потерян</div><div class="val" style="color:{'#16a34a' if not wd['loss_dates'] else '#dc2626'}">{len(wd['loss_dates'])} раз</div><div style="color:#94a3b8;font-size:12px">{'буфера хватает — пол $45k не достаётся' if not wd['loss_dates'] else 'буфер мал, увеличь'}</div></div>
 </div>
-<div style="color:#94a3b8;font-size:12px;margin-bottom:10px">💡 Держа буфер <b>${d['withdraw_cushion']:,}</b> над капиталом (баланс ${wd['keep']:,}, снимаешь только прибыль выше) при {d['per_trade_pct']}%/сделку: ~<b style="color:#16a34a">${round(wd['total']/wd['n_months']):,}/мес</b> и счёт теряется <b>{len(wd['loss_dates'])} раз</b>.<br>⚠️ Если снимать ВСЮ прибыль ПОДЧИСТУЮ (без подушки, до $50k) — счёт теряется <b style="color:#dc2626">{d['withdraw_nocushion_losses']} раз</b> (свинги ×2 при {d['per_trade_pct']}%, пол всегда в 10%). Подчистую снимать НЕЛЬЗЯ.</div>
+<div style="color:#94a3b8;font-size:12px;margin-bottom:10px">💡 Держа буфер <b>${d['withdraw_cushion']:,}</b> над капиталом (баланс ${wd['keep']:,}, снимаешь только прибыль выше) при {d['per_trade_pct']}%/сделку: ~<b style="color:#16a34a">${_wd_permo:,}/мес</b> и счёт теряется <b>{len(wd['loss_dates'])} раз</b>.<br>⚠️ Если снимать ВСЮ прибыль ПОДЧИСТУЮ (без подушки, до $50k) — счёт теряется <b style="color:#dc2626">{d['withdraw_nocushion_losses']} раз</b> (свинги ×2 при {d['per_trade_pct']}%, пол всегда в 10%). Подчистую снимать НЕЛЬЗЯ.</div>
 <table><tr><th>Месяц</th><th style="text-align:right">снял бы ($)</th></tr>{wrows}</table></div>
 <div class="panel"><h2>По месяцам: прибыль (зелёный/красный) + просадка НИЖЕ старта года (жёлтый; 0% = месяц был в плюсе)</h2>
 <table><tr><th>Месяц</th><th style="text-align:right">P&L</th><th>прибыль</th><th style="text-align:right">DD</th><th>просадка</th></tr>
