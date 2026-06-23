@@ -402,7 +402,8 @@ button{{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 22
 {row("Общий стоп (просадка)", "total_stop_pct", round(cfg.total_stop_pct*100,2), "%", "0.5", hint="1–90%")}
 </div></div>
 <div class="panel"><h2>Капитал / снятие</h2><div class="grid">
-{row("База капитала (бэктест)", "base_capital", round(cfg.base_capital), "$", "100")}
+{row("Капитал бота (ЖИВОЙ нотионал)", "bot_start_capital", round(cfg.bot_start_capital), "$", "100", hint="живой риск от него; ручные/чужие сделки игнорируются")}
+{row("База капитала (только бэктест)", "base_capital", round(cfg.base_capital), "$", "100", hint="стартовый капитал в симуляции, на live не влияет")}
 {row("Подушка снятия", "withdraw_cushion", round(cfg.withdraw_cushion), "$", "500")}
 </div></div>
 <div class="panel"><h2>Инструменты</h2>
@@ -487,6 +488,7 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
                     "daily_stop_pct": float(g("daily_stop_pct", 5)) / 100.0,
                     "total_stop_pct": float(g("total_stop_pct", 10)) / 100.0,
                     "base_capital": float(g("base_capital", 50000)),
+                    "bot_start_capital": float(g("bot_start_capital", 50000)),
                     "withdraw_cushion": float(g("withdraw_cushion", 15000)),
                     "symbols": [s.strip() for s in (g("symbols", "") or "").split(",") if s.strip()],
                     "prop_mode": g("prop_mode") is not None,  # checkbox absent = off
