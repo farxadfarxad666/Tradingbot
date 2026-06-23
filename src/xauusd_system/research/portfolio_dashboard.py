@@ -109,7 +109,9 @@ def build_live_dashboard() -> dict:
     status = _load(STATUS_PATH)
     state = _load(STATE_PATH)
     mt5 = _mt5_snapshot()
-    balance = mt5.get("balance") or status.get("balance") or state.get("balance") or 0.0
+    # BOT's own balance (bot-scoped notional, magic 770001) — NOT the shared account
+    # balance, so analytics/drawdown reflect only the bot's operations, not manual trades.
+    balance = status.get("balance") or state.get("balance") or 0.0
     peak = state.get("peak") or balance
     equity = mt5.get("equity")
 
