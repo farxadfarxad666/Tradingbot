@@ -233,7 +233,7 @@ def build_report() -> dict:
         "capped_daily_hits": capped["daily_hits"], "capped_trades": len(capped_trades),
         "cap_concurrent": MAX_CONCURRENT, "cap_per_symbol": MAX_PER_SYMBOL,
         "halt_years": kill["halt_years"], "daily_hits": kill["daily_hits"],
-        "trades": len(trades), "base": BASE, "n_symbols": len(DEFAULT_SYMBOLS),
+        "trades": len(trades), "base": BASE, "n_symbols": len(_cfg.symbols),
         "per_trade_pct": round(PER_TRADE * 100, 2), "provenance": RISK_SIZING_PROVENANCE,
         "per_symbol": {k: round(v) for k, v in sorted(per_symbol.items(), key=lambda kv: -kv[1])},
     }

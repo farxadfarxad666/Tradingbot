@@ -497,6 +497,15 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
                 })
                 try:
                     generate(html_path)  # refresh the live page immediately with new values
+                    # the backtest report is heavy (~15s) — regenerate it off-thread so the
+                    # form returns at once but /backtest reflects the new config shortly
+                    def _bt_regen() -> None:
+                        try:
+                            from xauusd_system.research import portfolio_backtest_report as _bt
+                            _bt.generate(bt_path)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_bt_regen, daemon=True).start()
                 except Exception:
                     pass
                 self.send_response(303)
