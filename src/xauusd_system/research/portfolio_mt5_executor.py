@@ -70,6 +70,22 @@ class MT5Executor:
                 return s
         return None
 
+    def bot_realized_pnl(self, since) -> float:
+        """Sum of THIS strategy's realized P&L (magic) for deals after `since` (a
+        tz-aware datetime). The bot's own contribution only — manual / other-strategy
+        trading on the same account is excluded, so the bot's notional equity tracks
+        only its own results."""
+        mt5 = self._ensure()
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        deals = mt5.history_deals_get(since, now + timedelta(days=1))
+        return sum(float(d.profit) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "commission", 0.0))
+                   for d in (deals or []) if d.magic == self.magic)
+
+    def bot_floating_pnl(self) -> float:
+        """Floating P&L of THIS strategy's OPEN positions only (magic-filtered)."""
+        return sum(float(p.profit) for p in self.open_tickets().values())
+
     def realized_exit(self, ticket: int) -> dict | None:
         """Actual close price + net realized PnL for a CLOSED position, from broker
         deal history. Booking a broker-closed leg at this REAL fill (not the assumed

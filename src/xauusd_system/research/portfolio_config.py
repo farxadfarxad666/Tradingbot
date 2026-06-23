@@ -39,6 +39,11 @@ class PortfolioConfig:
     # --- capital / withdrawal (backtest + income modelling) ---
     base_capital: float = 50_000.0
     withdraw_cushion: float = 15_000.0
+    # --- LIVE bot notional: the slice of the account the bot manages. Sizing and the
+    # kill-switch run off (bot_start_capital + the bot's OWN realized+floating P&L,
+    # magic 770001), so manual/other trading on the same account never moves the bot's
+    # risk. Separate from base_capital (which is only the backtest display base). ---
+    bot_start_capital: float = 50_000.0
     # --- instrument set ---
     symbols: tuple[str, ...] = _DEFAULT_SYMBOLS
     # --- prop-firm mode: when on, the kill-switch enforces the PROP limits instead ---
@@ -88,6 +93,8 @@ def _sanitize(raw: dict) -> dict:
         out["total_stop_pct"] = _clamp(float(out["total_stop_pct"]), 0.01, 0.90)
     if "base_capital" in out:
         out["base_capital"] = _clamp(float(out["base_capital"]), 100.0, 100_000_000.0)
+    if "bot_start_capital" in out:
+        out["bot_start_capital"] = _clamp(float(out["bot_start_capital"]), 100.0, 100_000_000.0)
     if "withdraw_cushion" in out:
         out["withdraw_cushion"] = _clamp(float(out["withdraw_cushion"]), 0.0, 100_000_000.0)
     if "prop_account_size" in out:

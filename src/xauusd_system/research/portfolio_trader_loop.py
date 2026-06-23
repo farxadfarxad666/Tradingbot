@@ -46,6 +46,10 @@ class PortfolioState:
     last_entry: dict = field(default_factory=dict)  # "sym/brick" -> bar_time (no same-bar re-entry)
     kill_latched: bool = False  # kill-switch tripped + flattened; blocks new entries
     kill_reason: str = ""       # "daily" (resets next day) | "total" (permanent)
+    # Bot-scoped tracking anchor: when set (ISO), balance/equity/kill measure only the
+    # bot's OWN P&L (magic 770001) since this moment — base capital + realized + floating
+    # — so manual/other trading on the same account never moves the bot's risk engine.
+    bot_track_since: str = ""
 
 
 def _regime(m15) -> int:
@@ -119,6 +123,8 @@ class PortfolioLiveTrader:
         self.bricks = {b.name: b for b in (bricks or PORTFOLIO_LIBRARY)}
         self.state_path = Path(state_path)
         self._equity: float | None = None  # live floating equity (transient, refreshed each cycle)
+        self.bot_start_capital: float = balance  # live: bot's notional slice (from config)
+        self._bot_realized: float = 0.0          # cached bot realized P&L (refreshed full cycle)
         self.state = self._load(balance)
 
     def _load(self, balance: float) -> PortfolioState:
@@ -153,6 +159,42 @@ class PortfolioLiveTrader:
         self.daily_stop_pct = cfg.effective_daily_stop_pct   # prop limits override when prop_mode
         self.total_stop_pct = cfg.effective_total_stop_pct
         self.symbols = list(cfg.symbols)
+        self.bot_start_capital = cfg.bot_start_capital
+
+    def _bot_transition(self, now: datetime, events: list[str]) -> None:
+        """One-time switch to BOT-SCOPED capital. Anchors tracking at `now`, reseeds
+        balance/peak/day baseline to the bot notional, and clears any latch that was
+        set by ACCOUNT-level (manual/other) activity the bot no longer measures. Does
+        NOT touch entries/exits/trailing/sizing-% — only the capital base the risk
+        engine measures against."""
+        self.state.bot_track_since = now.isoformat()
+        self.state.balance = self.bot_start_capital
+        self.state.peak = self.bot_start_capital
+        self.state.day_start_balance = self.bot_start_capital
+        self.state.day_pnl = 0.0
+        self.state.kill_latched = False
+        self.state.kill_reason = ""
+        events.append(f"BOT-SCOPED tracking on: notional ${self.bot_start_capital:,.0f}; "
+                      f"manual/other trades on this account now IGNORED by the risk engine")
+
+    def _refresh_bot_equity(self, *, full: bool) -> None:
+        """Set state.balance / self._equity from the BOT's OWN P&L only (magic-scoped),
+        never the shared account. ``full`` re-queries realized P&L from the broker; the
+        fast guard reuses the cached realized and refreshes only floating. Fail-safe:
+        a transient MT5 error keeps the last good values (never zeroes the base)."""
+        since = datetime.fromisoformat(self.state.bot_track_since)
+        if full:
+            try:
+                self._bot_realized = self.executor.bot_realized_pnl(since)
+            except Exception:  # pragma: no cover - MT5 dependent; keep last good
+                pass
+        self.state.balance = self.bot_start_capital + self._bot_realized
+        self.state.peak = max(self.state.peak, self.state.balance)
+        try:
+            floating = self.executor.bot_floating_pnl()
+        except Exception:  # pragma: no cover
+            floating = 0.0
+        self._equity = self.state.balance + floating
 
     def _halted(self) -> bool:
         if self.state.peak <= 0:  # defensive: no valid baseline — fail SAFE (treat as
@@ -252,14 +294,12 @@ class PortfolioLiveTrader:
         if self.executor is None:
             return self.status()
         self._reload_config()  # kill-switch limits stay fresh between full cycles too
-        bal = self.executor.account_balance()
-        if bal:
-            self.state.balance = bal
-            self.state.peak = max(self.state.peak, bal)
-        self._equity = self.executor.account_equity() or bal or self.state.balance
+        events: list[str] = []
+        if not self.state.bot_track_since:
+            self._bot_transition(datetime.now(timezone.utc), events)
+        self._refresh_bot_equity(full=False)  # bot-scoped; reuse cached realized, fresh floating
         prev_day = self.state.day
         self._rollover()  # keep the daily baseline + latches correct across midnight
-        events: list[str] = []
         self._reconcile(events)  # book any leg the broker closed since the last full cycle
         self._adopt_orphans(events)  # C1: re-track any broker leg missing from state
         # accurate heartbeat: refresh realized day P&L like the full cycle does, so the
@@ -299,13 +339,13 @@ class PortfolioLiveTrader:
     def evaluate(self, *, now: datetime | None = None) -> dict:
         events: list[str] = []
         self._reload_config()  # apply any dashboard edit to risk/caps/kill/prop this cycle
-        # live: real account balance is the source of truth for sizing + kill-switch
+        # live: the bot sizes + measures kill-switch off ITS OWN notional (base + magic-
+        # 770001 realized + floating), NOT the shared account balance — so manual / other
+        # trading on the same account never moves the bot's risk.
         if self.executor is not None:
-            bal = self.executor.account_balance()
-            if bal:
-                self.state.balance = bal
-                self.state.peak = max(self.state.peak, bal)
-            self._equity = self.executor.account_equity() or bal or self.state.balance
+            if not self.state.bot_track_since:
+                self._bot_transition(now or datetime.now(timezone.utc), events)
+            self._refresh_bot_equity(full=True)
             self._reconcile(events)
             self._adopt_orphans(events)  # C1: re-track any broker leg missing from state
         self._rollover(now)

@@ -215,18 +215,39 @@ class _BrokerPos:
 
 
 class _AdoptExec:
-    """Executor stub exposing the orphan-adoption / realized-exit surface."""
+    """Executor stub exposing the orphan-adoption / realized-exit / bot-scoped surface."""
     def __init__(self, broker_positions=(), realized=None):
         self._pos = {p.ticket: p for p in broker_positions}
         self._realized = realized or {}
+        self._bot_realized = 0.0
+        self._bot_floating = 0.0
     def account_balance(self): return 50_000.0
     def account_equity(self): return 50_000.0
+    def bot_realized_pnl(self, since): return self._bot_realized   # only the bot's own P&L
+    def bot_floating_pnl(self): return self._bot_floating
     def open_tickets(self): return dict(self._pos)
     def our_symbol(self, ms): return {"JP225Cash": "JP225", "XAUUSD": "GOLD"}.get(ms)
     def risk_for(self, sym, entry, stop, lot, direction): return abs(entry - stop) * lot
     def realized_exit(self, ticket): return self._realized.get(ticket)
     def close(self, *a): return True
     def close_all(self): return len(self._pos)
+
+
+def test_bot_scoped_equity_ignores_account(tmp_path) -> None:
+    from datetime import datetime, timezone
+    ex = _AdoptExec()
+    ex._bot_realized = 200.0   # bot's OWN realized +$200 (account may be anything)
+    ex._bot_floating = -50.0   # bot's OWN open floating -$50
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.bot_start_capital = 50_000.0
+    tr.state.kill_latched = True  # a stale account-derived latch
+    events: list = []
+    tr._bot_transition(datetime(2026, 6, 23, tzinfo=timezone.utc), events)
+    assert tr.state.bot_track_since and not tr.state.kill_latched   # latch cleared
+    assert tr.state.balance == 50_000.0 and tr.state.day_start_balance == 50_000.0
+    tr._refresh_bot_equity(full=True)
+    assert tr.state.balance == 50_200.0   # base + bot realized (NOT account_balance 50k)
+    assert tr._equity == 50_150.0          # balance + bot floating (-50)
 
 
 def test_adopt_orphan_brings_broker_leg_into_state(tmp_path) -> None:
