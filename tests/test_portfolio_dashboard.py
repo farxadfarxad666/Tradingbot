@@ -28,6 +28,15 @@ def test_render_html_shows_halted() -> None:
     assert "ОСТАНОВЛЕНА" in html
 
 
+def test_settings_form_renders() -> None:
+    from xauusd_system.research.portfolio_config import PortfolioConfig
+    h = pd._settings_html(PortfolioConfig(prop_mode=True), saved=True)
+    assert "<form" in h and 'name="per_trade_pct"' in h and 'name="prop_mode"' in h
+    assert 'name="base_capital"' in h and 'name="symbols"' in h
+    assert "Сохранено" in h          # saved banner shown
+    assert "https://" not in h        # self-contained, no external assets
+
+
 def test_build_live_dashboard_parses_state(tmp_path, monkeypatch) -> None:
     state = {"balance": 49500.0, "peak": 50000.0, "positions": {
         "JP225": {"daily_swing": {"direction": "BUY", "entry_price": 69142.0, "stop_loss": 64678.0,
