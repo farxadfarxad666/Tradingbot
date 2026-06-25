@@ -126,6 +126,7 @@ class PortfolioLiveTrader:
         self._equity: float | None = None  # live floating equity (transient, refreshed each cycle)
         self.bot_start_capital: float = balance  # live: bot's notional slice (from config)
         self._bot_realized: float = 0.0          # cached bot realized P&L (refreshed full cycle)
+        self._bot_floating: float = 0.0          # cached bot floating P&L (last-good on MT5 error)
         self.record_trades_db = record_trades_db  # write the bot's OWN closed trades to market.trades
         self.state = self._load(balance)
 
@@ -162,22 +163,47 @@ class PortfolioLiveTrader:
         self.total_stop_pct = cfg.effective_total_stop_pct
         self.symbols = list(cfg.symbols)
         self.bot_start_capital = cfg.bot_start_capital
+        # (F6) the bot's notional can't exceed the REAL account it trades in — cap a
+        # fat-finger (e.g. $4M typed on a $64k account) so sizing can't blow past margin.
+        # This account read is ONLY a sanity bound, never used for sizing (which stays
+        # bot_start_capital + the bot's own P&L), so manual money still can't move risk.
+        try:
+            acct = self.executor.account_balance()
+            if acct and self.bot_start_capital > acct:
+                self.bot_start_capital = acct
+        except Exception:  # pragma: no cover - MT5 dependent
+            pass
 
     def _bot_transition(self, now: datetime, events: list[str]) -> None:
-        """One-time switch to BOT-SCOPED capital. Anchors tracking at `now`, reseeds
-        balance/peak/day baseline to the bot notional, and clears any latch that was
-        set by ACCOUNT-level (manual/other) activity the bot no longer measures. Does
-        NOT touch entries/exits/trailing/sizing-% — only the capital base the risk
-        engine measures against."""
-        self.state.bot_track_since = now.isoformat()
+        """Switch to BOT-SCOPED capital. Reseeds balance/peak/day baseline to the bot
+        notional and clears any account-derived latch. Does NOT touch entries/exits/
+        trailing/sizing-% — only the capital base the risk engine measures against.
+
+        SAFETY (audit C1): if the bot has ALREADY traded (broker shows prior magic
+        deals), this is a re-transition after a lost/reset state file — anchor at the
+        FIRST real deal so the bot's accumulated realized P&L (its drawdown) is
+        recovered from the broker, instead of silently resetting to full notional and
+        resuming into a possibly-blown account. True first start (no deals) anchors now."""
+        since, recovered = now, False
+        if self.executor is not None:
+            try:
+                first = self.executor.first_bot_deal_time()
+                if first is not None:
+                    since, recovered = first, True
+            except Exception:  # pragma: no cover - MT5 dependent
+                pass
+        self.state.bot_track_since = since.isoformat()
         self.state.balance = self.bot_start_capital
         self.state.peak = self.bot_start_capital
         self.state.day_start_balance = self.bot_start_capital
         self.state.day_pnl = 0.0
         self.state.kill_latched = False
         self.state.kill_reason = ""
-        events.append(f"BOT-SCOPED tracking on: notional ${self.bot_start_capital:,.0f}; "
-                      f"manual/other trades on this account now IGNORED by the risk engine")
+        msg = (f"BOT-SCOPED tracking on: notional ${self.bot_start_capital:,.0f}; "
+               f"manual/other trades on this account now IGNORED by the risk engine")
+        if recovered:
+            msg += f" (state reset detected — recovered bot history from {since:%Y-%m-%d})"
+        events.append(msg)
 
     def _refresh_bot_equity(self, *, full: bool) -> None:
         """Set state.balance / self._equity from the BOT's OWN P&L only (magic-scoped),
@@ -193,10 +219,10 @@ class PortfolioLiveTrader:
         self.state.balance = self.bot_start_capital + self._bot_realized
         self.state.peak = max(self.state.peak, self.state.balance)
         try:
-            floating = self.executor.bot_floating_pnl()
-        except Exception:  # pragma: no cover
-            floating = 0.0
-        self._equity = self.state.balance + floating
+            self._bot_floating = self.executor.bot_floating_pnl()
+        except Exception:  # pragma: no cover - keep LAST-GOOD floating; a transient MT5
+            pass           # error must not wipe a bleeding floating loss to 0 and un-trip
+        self._equity = self.state.balance + self._bot_floating  # the daily guard mid-drawdown
 
     def _halted(self) -> bool:
         if self.state.peak <= 0:  # defensive: no valid baseline — fail SAFE (treat as
@@ -300,10 +326,19 @@ class PortfolioLiveTrader:
         if not self.state.bot_track_since:
             self._bot_transition(datetime.now(timezone.utc), events)
         self._refresh_bot_equity(full=False)  # bot-scoped; reuse cached realized, fresh floating
+        # (F2) at a day boundary in a guard tick, re-query realized BEFORE rebaselining so
+        # the new day-start baseline isn't anchored to a stale (pre-close) balance
+        if datetime.now(timezone.utc).strftime("%Y-%m-%d") != self.state.day:
+            self._refresh_bot_equity(full=True)
         prev_day = self.state.day
         self._rollover()  # keep the daily baseline + latches correct across midnight
+        n_closed = len(self.state.closed)
         self._reconcile(events)  # book any leg the broker closed since the last full cycle
         self._adopt_orphans(events)  # C1: re-track any broker leg missing from state
+        # (C2) if a bot leg just closed, its realized isn't in the cached balance yet —
+        # re-query so the kill-switch sees the realized loss now, not 600s later
+        if len(self.state.closed) > n_closed:
+            self._refresh_bot_equity(full=True)
         # accurate heartbeat: refresh realized day P&L like the full cycle does, so the
         # status file isn't stale between 600s cycles
         self.state.day_pnl = self.state.balance - self.state.day_start_balance

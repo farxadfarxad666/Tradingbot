@@ -221,10 +221,12 @@ class _AdoptExec:
         self._realized = realized or {}
         self._bot_realized = 0.0
         self._bot_floating = 0.0
+        self._first_deal = None
     def account_balance(self): return 50_000.0
     def account_equity(self): return 50_000.0
     def bot_realized_pnl(self, since): return self._bot_realized   # only the bot's own P&L
     def bot_floating_pnl(self): return self._bot_floating
+    def first_bot_deal_time(self, lookback_days=365): return self._first_deal
     def open_tickets(self): return dict(self._pos)
     def our_symbol(self, ms): return {"JP225Cash": "JP225", "XAUUSD": "GOLD"}.get(ms)
     def risk_for(self, sym, entry, stop, lot, direction): return abs(entry - stop) * lot
@@ -286,6 +288,49 @@ def test_open_risk_total_backfills_missing_risk(tmp_path) -> None:
     total = tr._open_risk_total()
     assert abs(total - 52.0) < 1e-6  # 50 stored + recomputed |2000-1990|*0.2 = 2.0
     assert tr.state.positions["GOLD"]["b"]["risk"] == 2.0  # cached back
+
+
+def test_bot_transition_recovers_history_on_state_loss(tmp_path) -> None:
+    # audit C1: a re-transition (lost state file) must recover the bot's real drawdown
+    # from the broker, not reset to full notional.
+    from datetime import datetime, timezone
+    ex = _AdoptExec()
+    ex._first_deal = datetime(2026, 6, 14, tzinfo=timezone.utc)  # bot has prior history
+    ex._bot_realized = -2000.0                                   # all-time realized loss
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.bot_start_capital = 50_000.0
+    events: list = []
+    tr._bot_transition(datetime(2026, 6, 24, tzinfo=timezone.utc), events)
+    assert tr.state.bot_track_since.startswith("2026-06-14")     # anchored at first deal, not now
+    tr._refresh_bot_equity(full=True)
+    assert tr.state.balance == 48_000.0                          # 50k + (-2000) recovered drawdown
+    assert "recovered" in events[0]
+
+
+def test_bot_start_capital_capped_at_account(tmp_path, monkeypatch) -> None:
+    # audit F6: a fat-finger ($4M on a $50k account) must be capped to the account
+    from xauusd_system.research import portfolio_trader_loop as TL
+    from xauusd_system.research.portfolio_config import PortfolioConfig
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=_AdoptExec())
+    monkeypatch.setattr(TL, "load_config", lambda *a, **k: PortfolioConfig(bot_start_capital=4_000_000.0))
+    tr._reload_config()
+    assert tr.bot_start_capital == 50_000.0   # account_balance, not $4M
+
+
+def test_floating_last_good_on_mt5_error(tmp_path) -> None:
+    # audit F5: a transient floating-fetch error must keep last-good floating, not zero it
+    ex = _AdoptExec()
+    ex._bot_floating = -300.0
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.bot_start_capital = 50_000.0
+    tr.state.bot_track_since = "2026-06-23T00:00:00+00:00"
+    tr._refresh_bot_equity(full=True)
+    assert tr._equity == 49_700.0             # 50k + (-300) floating
+    def boom():
+        raise RuntimeError("mt5 down")
+    ex.bot_floating_pnl = boom
+    tr._refresh_bot_equity(full=False)
+    assert tr._equity == 49_700.0             # last-good floating kept, NOT reset to 50k
 
 
 def test_reload_config_applies_risk_caps_and_prop(tmp_path, monkeypatch) -> None:

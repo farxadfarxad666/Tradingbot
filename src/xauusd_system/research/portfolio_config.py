@@ -15,6 +15,7 @@ falls back to the conservative defaults rather than refusing to trade.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -73,6 +74,11 @@ class PortfolioConfig:
 # ----------------------------------------------------------------- validation
 
 def _clamp(v: float, lo: float, hi: float) -> float:
+    # NaN/inf would otherwise clamp to the UPPER bound (max(lo, min(hi, NaN)) == hi),
+    # which for a risk/stop field silently arms maximum risk + loosens the kill-switch.
+    # A non-finite input is a fat-finger/garbage POST → fall to the SAFE low end.
+    if not math.isfinite(v):
+        return lo
     return max(lo, min(hi, v))
 
 

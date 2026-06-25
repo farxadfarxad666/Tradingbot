@@ -86,6 +86,20 @@ class MT5Executor:
         """Floating P&L of THIS strategy's OPEN positions only (magic-filtered)."""
         return sum(float(p.profit) for p in self.open_tickets().values())
 
+    def first_bot_deal_time(self, lookback_days: int = 365):
+        """UTC datetime of the EARLIEST magic-770001 deal in the lookback, or None if
+        the bot has never traded. Used on a (re-)transition to anchor bot-scoped
+        tracking at the bot's real history — so a lost/reset state file can't make the
+        bot forget its drawdown and resume into a blown notional."""
+        mt5 = self._ensure()
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        deals = mt5.history_deals_get(now - timedelta(days=lookback_days), now + timedelta(days=1))
+        ours = [d for d in (deals or []) if d.magic == self.magic]
+        if not ours:
+            return None
+        return datetime.fromtimestamp(min(d.time for d in ours), timezone.utc)
+
     def realized_exit(self, ticket: int) -> dict | None:
         """Actual close price + net realized PnL for a CLOSED position, from broker
         deal history. Booking a broker-closed leg at this REAL fill (not the assumed
