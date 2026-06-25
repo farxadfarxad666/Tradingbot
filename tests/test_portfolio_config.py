@@ -33,6 +33,17 @@ def test_validation_clamps_insane_values(tmp_path) -> None:
     assert c.max_per_symbol == 1           # >= 1
 
 
+def test_nan_inf_clamp_to_safe_low_not_ceiling(tmp_path) -> None:
+    # audit H1: NaN/inf would otherwise clamp to the UPPER bound (max risk + loosest
+    # kill-switch). Must fall to the SAFE low end instead.
+    p = tmp_path / "cfg.json"
+    c = apply_updates({"per_trade_risk_pct": float("nan"), "total_stop_pct": float("inf"),
+                       "daily_stop_pct": float("nan")}, path=p)
+    assert c.per_trade_risk_pct == 0.0005   # low end, NOT the 0.02 ceiling
+    assert c.total_stop_pct == 0.01
+    assert c.daily_stop_pct == 0.005
+
+
 def test_corrupt_file_fails_safe_to_defaults(tmp_path) -> None:
     p = tmp_path / "cfg.json"
     p.write_text("{ not json", encoding="utf-8")

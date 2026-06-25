@@ -24,17 +24,17 @@ def database_url() -> str | None:
     return None
 
 
-def connect(*, statement_timeout_ms: int = 60_000):
+def connect(*, statement_timeout_ms: int = 60_000, connect_timeout: int = 8):
     import psycopg  # lazy: only needed when a DB is actually used
 
     url = database_url()
     if not url:
         raise RuntimeError("DATABASE_URL is not configured (env or .env)")
     # statement_timeout bounds a wedged query (lock wait / stuck COPY) so a hung
-    # connection can't silently freeze the sync heartbeat forever — it raises and
-    # the loop recovers. 60s is generous for both the small per-sync upserts and a
-    # full-history load_ohlc backtest read.
-    return psycopg.connect(url, connect_timeout=8,
+    # connection can't silently freeze the caller forever — it raises and the loop
+    # recovers. 60s is generous for sync upserts / full-history reads; a hot-path
+    # best-effort write (save_trade) passes a much shorter budget.
+    return psycopg.connect(url, connect_timeout=connect_timeout,
                            options=f"-c statement_timeout={int(statement_timeout_ms)}")
 
 
@@ -63,8 +63,12 @@ def save_trade(strategy: str, symbol: str, *, direction: str, entry_ts, entry_pr
                exit_ts, exit_price: float, lot: float, pnl: float, reason: str) -> None:
     """Persist ONE of the bot's OWN closed trades to market.trades. Called only for
     the strategy's magic-770001 positions (manual/other account activity is never
-    routed here), so the table is a clean record of the bot's operations for analytics."""
-    with connect() as conn:
+    routed here), so the table is a clean record of the bot's operations for analytics.
+
+    Runs in the trader's hot path (inside _close), so it uses a SHORT timeout budget
+    (~3s connect + 3s statement) instead of the default 60s — a wedged DB must never
+    stall the trading / kill-switch thread for a best-effort analytics insert."""
+    with connect(statement_timeout_ms=3000, connect_timeout=3) as conn:
         conn.execute(
             """INSERT INTO market.trades(strategy, instrument_id, direction, entry_ts, entry_price,
                   exit_ts, exit_price, lot, pnl, reason, created_at)
