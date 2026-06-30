@@ -81,6 +81,12 @@ def test_conviction_config_clamps_and_toggles(tmp_path) -> None:
     assert c2.conviction_cap == 2
 
 
+def test_model_swap_toggle(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    assert PortfolioConfig().model_swap is True              # default: model swap
+    assert apply_updates({"model_swap": False}, path=p).model_swap is False
+
+
 def test_conviction_mult_is_risk_neutralish() -> None:
     from xauusd_system.research.portfolio import conviction_mult
     # cap<=1 disables; higher alignment => bigger; div keeps avg ~1 (1->down, 3->up)

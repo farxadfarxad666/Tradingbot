@@ -56,6 +56,9 @@ class PortfolioConfig:
     # --- conviction sizing: size by multi-TF alignment, risk-neutral (off by default) ---
     conviction_sizing: bool = False
     conviction_cap: int = 3                  # alignment level at which size tops out (2-4)
+    # --- model overnight SWAP in the backtest/dashboard. Off for a swap-free (Islamic)
+    # account so the displayed numbers match reality. Display-only — live uses real fills. ---
+    model_swap: bool = True
     # --- prop-firm mode: when on, the kill-switch enforces the PROP limits instead ---
     prop_mode: bool = False
     prop_account_size: float = 100_000.0
@@ -124,6 +127,8 @@ def _sanitize(raw: dict) -> dict:
         out["prop_mode"] = bool(out["prop_mode"])
     if "conviction_sizing" in out:
         out["conviction_sizing"] = bool(out["conviction_sizing"])
+    if "model_swap" in out:
+        out["model_swap"] = bool(out["model_swap"])
     if "conviction_cap" in out:
         out["conviction_cap"] = int(_clamp(int(out["conviction_cap"]), 2, 4))
     if "symbols" in out:

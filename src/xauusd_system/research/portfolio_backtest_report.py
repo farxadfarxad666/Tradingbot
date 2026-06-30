@@ -170,7 +170,9 @@ def build_report() -> dict:
     MAX_CONCURRENT = _cfg.max_concurrent
     MAX_PER_SYMBOL = _cfg.max_per_symbol
 
-    tbl = load_swap_table()
+    # swap modelled only if the account actually pays it (off for a swap-free account so
+    # the displayed numbers match reality) — display-only, live uses real fills.
+    tbl = load_swap_table() if _cfg.model_swap else None
     trades = []
     for s in _cfg.symbols:
         trades += instrument_trades(s, swap_table=tbl)
