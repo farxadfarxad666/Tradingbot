@@ -27,10 +27,23 @@ def test_validation_clamps_insane_values(tmp_path) -> None:
     p = tmp_path / "cfg.json"
     c = apply_updates({"per_trade_risk_pct": 9.0, "max_concurrent": 9999,
                        "total_stop_pct": 5.0, "max_per_symbol": 0}, path=p)
-    assert c.per_trade_risk_pct == 0.02   # <= 2%
+    assert c.per_trade_risk_pct <= 0.02    # <= 2% per-field
     assert c.max_concurrent == 50          # <= 50
     assert c.total_stop_pct == 0.90        # <= 90%
     assert c.max_per_symbol == 1           # >= 1
+    assert c.total_risk_budget <= 0.20     # H3: derived budget product is capped
+
+
+def test_total_risk_budget_product_capped(tmp_path) -> None:
+    # audit H3: per_trade 2% and max_concurrent 50 each pass the per-field clamp, but
+    # their PRODUCT (100% of balance) must be capped — per_trade is scaled DOWN so the
+    # aggregate open-risk budget can never exceed MAX_TOTAL_RISK_BUDGET (20%).
+    p = tmp_path / "cfg.json"
+    c = apply_updates({"per_trade_risk_pct": 0.02, "max_concurrent": 50}, path=p)
+    assert c.total_risk_budget <= 0.20
+    assert abs(c.per_trade_risk_pct - 0.004) < 1e-9       # 0.20 / 50
+    c2 = apply_updates({"per_trade_risk_pct": 0.006, "max_concurrent": 18}, path=p)
+    assert abs(c2.per_trade_risk_pct - 0.006) < 1e-9      # a safe combo is untouched
 
 
 def test_nan_inf_clamp_to_safe_low_not_ceiling(tmp_path) -> None:

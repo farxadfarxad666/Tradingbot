@@ -179,15 +179,35 @@ def test_manage_close_failure_keeps_position_and_tightens_stop(tmp_path) -> None
     ex = _FailCloseExec()
     tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
     pos = {"direction": "BUY", "entry_price": 2000.0, "stop0": 1980.0, "stop_loss": 1980.0, "atr": 10.0,
-           "trail": 5.0, "peak": 2040.0, "last_bar_time": "2026-01-01T00:00:00+00:00", "ticket": 1, "lot": 0.1}
+           "trail": 5.0, "peak": 2000.0, "last_bar_time": "2026-01-01T00:00:00+00:00", "ticket": 1, "lot": 0.1}
     tr.state.positions["GOLD"] = {"daily_swing": pos}
-    bar = Candle(time=datetime(2026, 1, 2, tzinfo=timezone.utc), open=2041, high=2041, low=1985, close=1990, tick_volume=1)
-    tr._manage("GOLD", "daily_swing", tr.bricks["daily_swing"], [bar], [])
-    # close failed -> position must NOT be dropped, the hit bar must NOT be marked
-    # processed (so next cycle retries), and the broker stop must be tightened.
+    # NO intrabar look-ahead (H8): bar1 trails the stop UP (no hit, 2050-5*10=2000);
+    # bar2 breaches that trailed stop and the close fails.
+    bar1 = Candle(time=datetime(2026, 1, 2, tzinfo=timezone.utc), open=2000, high=2050, low=2010, close=2045, tick_volume=1)
+    bar2 = Candle(time=datetime(2026, 1, 3, tzinfo=timezone.utc), open=2045, high=2045, low=1995, close=2000, tick_volume=1)
+    tr._manage("GOLD", "daily_swing", tr.bricks["daily_swing"], [bar1, bar2], [])
+    # close failed -> position kept; the HIT bar (bar2) must NOT be committed (next cycle
+    # retries); broker stop tightened to the trailed level (2000).
     assert "daily_swing" in tr.state.positions["GOLD"]
-    assert pos["last_bar_time"] == "2026-01-01T00:00:00+00:00"
-    assert ex.modify_called  # broker stop pushed to the trailed level
+    assert pos["last_bar_time"] == "2026-01-02T00:00:00+00:00"   # bar1 committed, hit bar2 NOT
+    assert ex.modify_called and ex.modify_called[-1] == (1, 2000.0)
+
+
+def test_manage_no_intrabar_lookahead_on_exit(tmp_path) -> None:
+    # H8: a single bar whose HIGH would raise the trail above its own LOW must NOT book an
+    # exit at the raised level — the stop that can be hit is the one from PRIOR bars.
+    from datetime import datetime, timezone
+    from xauusd_system.models import Candle
+    tr = _tr(tmp_path)  # paper
+    pos = {"direction": "BUY", "entry_price": 2000.0, "stop0": 1980.0, "stop_loss": 1980.0, "atr": 10.0,
+           "trail": 5.0, "peak": 2000.0, "last_bar_time": "2026-01-01T00:00:00+00:00"}
+    tr.state.positions["GOLD"] = {"daily_swing": pos}
+    # high 2050 -> a look-ahead model would raise the stop to 2000 then exit on low 1995;
+    # the correct model trails up (no exit) because low 1995 > the PRIOR stop 1980.
+    bar = Candle(time=datetime(2026, 1, 2, tzinfo=timezone.utc), open=2000, high=2050, low=1995, close=2040, tick_volume=1)
+    tr._manage("GOLD", "daily_swing", tr.bricks["daily_swing"], [bar], [])
+    assert "daily_swing" in tr.state.positions["GOLD"]   # NOT exited
+    assert pos["stop_loss"] == 2000.0                    # trailed up for FUTURE bars
 
 
 def test_partial_fill_books_filled_risk(tmp_path) -> None:
@@ -385,3 +405,120 @@ def test_kill_reason_upgrades_daily_to_total(tmp_path) -> None:
     tr.state.balance = 44_000.0          # then drawdown deepened to 12% (> 10% total)
     tr._enforce_kill_switch([])
     assert tr.state.kill_reason == "total"  # upgraded so the midnight daily-clear can't unlatch it
+
+
+class _DownExec(_AdoptExec):
+    """Executor whose broker reads fail (MT5 disconnected)."""
+    def open_tickets(self):
+        raise RuntimeError("MT5 down")
+
+
+def test_reconcile_skips_when_broker_unreachable(tmp_path) -> None:
+    # audit C1/C2: open_tickets() raises on a disconnect (not {}), so _reconcile must
+    # SKIP — NOT false-close every leg as 'broker-closed at stop'.
+    ex = _DownExec()
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.state.positions = {"GOLD": {"daily_swing": {"direction": "BUY", "entry_price": 2000.0,
+        "stop0": 1980.0, "stop_loss": 1980.0, "ticket": 5, "lot": 0.1}}}
+    events: list = []
+    tr._reconcile(events)
+    assert "daily_swing" in tr.state.positions["GOLD"]          # NOT booked closed
+    assert any("broker unreachable" in e for e in events)
+
+
+def test_adopt_skips_when_broker_unreachable(tmp_path) -> None:
+    ex = _DownExec()
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.state.positions = {"GOLD": {}}
+    tr._adopt_orphans([])  # must not raise / must no-op
+    assert tr.state.positions["GOLD"] == {}
+
+
+def test_daily_guard_baseline_is_start_of_day_equity(tmp_path) -> None:
+    # audit H2: the daily-5% baseline must be START-OF-DAY EQUITY (incl. floating), not
+    # realized balance — else carried floating PROFIT masks the real intraday loss.
+    from datetime import datetime, timezone
+    ex = _AdoptExec()
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.bot_start_capital = 50_000.0
+    tr.state.balance = 50_000.0
+    tr.state.day = "2026-06-29"
+    tr._equity = 52_000.0          # carrying +2000 floating into the new day
+    tr.daily_stop_pct = 0.05
+    tr._rollover(now=datetime(2026, 6, 30, tzinfo=timezone.utc))
+    assert tr.state.day_start_equity == 52_000.0   # baseline = start-of-day EQUITY
+    tr._equity = 49_000.0          # -3000 from day-start equity (-5.8%); only -1k from balance
+    assert tr._day_blocked() is True               # blocked on the REAL intraday equity drop
+
+
+def test_prop_annual_reset_does_not_clear_total_halt(tmp_path) -> None:
+    # audit H4: a prop firm's max-drawdown is ABSOLUTE — the Jan-1 annual reset must NOT
+    # clear a prop total halt or rebaseline the peak (that would resume into a blown account).
+    from datetime import datetime, timezone
+    ex = _FakeExec(fixed_risk=100.0)
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.state.day = "2025-12-31"
+    tr.state.peak = 50_000.0
+    tr.state.balance = 44_000.0
+    tr.state.kill_latched = True
+    tr.state.kill_reason = "total"
+    tr.prop_mode = True
+    tr._rollover(now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    assert tr.state.kill_latched and tr.state.kill_reason == "total"  # NOT cleared in prop mode
+    assert tr.state.peak == 50_000.0                                  # peak NOT rebaselined
+    # non-prop: the annual reset DOES clear it (the bot's own per-year convention)
+    tr2 = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s2.json", executor=ex)
+    tr2.state.day = "2025-12-31"; tr2.state.peak = 50_000.0; tr2.state.balance = 44_000.0
+    tr2.state.kill_latched = True; tr2.state.kill_reason = "total"; tr2.prop_mode = False
+    tr2._rollover(now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    assert not tr2.state.kill_latched and tr2.state.peak == 44_000.0
+
+
+def test_prop_static_halt_uses_fixed_start(tmp_path) -> None:
+    # audit M1: prop_dd_type 'static' must measure DD from the fixed start (bot notional),
+    # not the trailing peak — previously the knob was stored/shown but never consumed.
+    ex = _FakeExec(fixed_risk=100.0)
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.bot_start_capital = 50_000.0
+    tr.total_stop_pct = 0.10
+    tr.state.peak = 44_000.0; tr.state.balance = 44_000.0   # trailing DD == 0 (peak==balance)
+    tr.prop_mode = True; tr.prop_dd_type = "trailing"
+    assert tr._halted() is False                            # trailing sees no drawdown
+    tr.prop_dd_type = "static"
+    assert tr._halted() is True                             # static: (50k-44k)/50k = 12% >= 10%
+
+
+def test_adopt_orphan_no_sl_counts_worstcase_risk(tmp_path) -> None:
+    # audit B-M3: an orphan with NO broker stop has unbounded loss — it must count a
+    # worst-case (one per-trade slice) toward the cap, not $0.
+    bp = _BrokerPos(888, "XAUUSD", 1, 0.5, 2000.0, 0.0)  # SELL, sl=0 -> no broker stop
+    ex = _AdoptExec([bp])
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.risk_pct = 0.006
+    tr.state.balance = 50_000.0
+    tr.state.positions = {"GOLD": {}}
+    tr._adopt_orphans([])
+    a = tr.state.positions["GOLD"]["adopted_888"]
+    assert a["risk"] == 0.006 * 50_000.0   # one per-trade slice, NOT 0
+
+
+def test_corrupt_state_quarantined(tmp_path) -> None:
+    import pytest
+    sp = tmp_path / "s.json"
+    sp.write_text("{ broken json", encoding="utf-8")
+    with pytest.raises(Exception):
+        PortfolioLiveTrader(symbols=["GOLD"], state_path=sp)
+    assert not sp.exists()                                  # bad file moved aside
+    assert (tmp_path / "s.json.corrupt").exists()           # quarantined for inspection
+
+
+def test_floating_persistent_failure_blocks_new_entries(tmp_path) -> None:
+    # audit D-M3: after several consecutive floating-refresh failures the bot is blind to
+    # a fresh floating loss — it must stop adding risk until floating refreshes.
+    tr = _tr(tmp_path)
+    tr.state.positions["GOLD"] = {}
+    sig = {"direction": "BUY"}
+    tr._floating_fail = 3
+    assert tr._allow("GOLD", "daily_swing", sig, regime=1) is False
+    tr._floating_fail = 0
+    assert tr._allow("GOLD", "daily_swing", sig, regime=1) is True

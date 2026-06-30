@@ -57,18 +57,19 @@ def _triple_weekday(roll3: int) -> int:
 
 
 def count_nights(entry: datetime, exit_t: datetime, roll3: int) -> int:
-    """Nights held, with the triple-swap weekday counted x3."""
-    base = max(0, (exit_t.date() - entry.date()).days)
-    if base == 0:
-        return 0
+    """Swap nights held. Brokers charge swap only on WEEKDAY rollovers — there is no
+    Sat/Sun rollover; the triple-swap weekday (usually Wed/Fri) is charged x3 to cover
+    the weekend. So count weekday nights, the triple weekday x3, and SKIP Sat/Sun —
+    counting every calendar day PLUS a triple double-charged the weekend (audit M6)."""
     triple_wd = _triple_weekday(roll3)
-    extra = 0
+    nights = 0
     d = entry.date() + timedelta(days=1)
     while d <= exit_t.date():
-        if d.weekday() == triple_wd:
-            extra += 2  # triple = 2 extra nights
+        wd = d.weekday()
+        if wd not in (5, 6):  # no Sat/Sun rollover
+            nights += 3 if wd == triple_wd else 1
         d += timedelta(days=1)
-    return base + extra
+    return nights
 
 
 def swap_r(entry: dict, direction: str, entry_time: datetime, exit_time: datetime, stop_dist: float) -> float:

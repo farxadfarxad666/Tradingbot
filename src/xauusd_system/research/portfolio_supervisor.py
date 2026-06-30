@@ -98,6 +98,33 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%H:%M:%S")
 
 
+def _wait_for_mt5(timeout_s: int = 180) -> bool:
+    """Block until the MT5 terminal is initialized AND connected to the trade server
+    (or timeout). The autostart launches this whole stack at boot, often BEFORE the
+    terminal finishes logging in — without this gate the trader's first cycle ran
+    against a not-yet-connected terminal, cached a dead session, and went blind to its
+    own open position (audit C2/H1, observed live 2026-06-30). Best-effort: on timeout
+    we launch anyway (the executor now self-heals a dead session) but the gate avoids
+    the race in the first place. Holds no session (shuts down after the probe)."""
+    try:
+        import MetaTrader5 as mt5  # lazy: absent in dev/test
+    except Exception:
+        return False
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if mt5.initialize():
+                ti, ai = mt5.terminal_info(), mt5.account_info()
+                if ti and getattr(ti, "connected", False) and ai is not None:
+                    mt5.shutdown()
+                    return True
+            mt5.shutdown()
+        except Exception:
+            pass
+        time.sleep(3)
+    return False
+
+
 def main() -> None:  # pragma: no cover - operational entry point
     _lock = acquire_singleton_lock("pf_supervisor.lock")  # noqa: F841 - held for process lifetime
     _clear_alert()  # fresh run starts with no stale give-up sentinel
@@ -106,6 +133,12 @@ def main() -> None:  # pragma: no cover - operational entry point
     def launch(name: str) -> None:
         procs[name] = subprocess.Popen([PY, *PROCS[name]])
         print(f"[{_now()}] launched {name} pid={procs[name].pid}", flush=True)
+
+    print(f"[{_now()}] waiting for MT5 terminal to connect before launching...", flush=True)
+    if _wait_for_mt5():
+        print(f"[{_now()}] MT5 connected — launching stack", flush=True)
+    else:
+        print(f"[{_now()}] MT5 not ready (timeout) — launching anyway; executor will self-heal", flush=True)
 
     for name in PROCS:
         launch(name)
@@ -127,10 +160,23 @@ def main() -> None:  # pragma: no cover - operational entry point
             # shout so a human looks, instead of leaving the bot down behind a healthy
             # poll() that keeps relaunching into immediate exit.
             if len(recent) >= CRASH_MAX:
+                if name == "trader":
+                    # NEVER permanently give up on the LIVE trader (audit H6): a gave-up
+                    # trader leaves the book unmanaged (no trailing, no equity kill-switch),
+                    # and the external watchdog only relaunches a GONE supervisor — not a
+                    # gave-up child. Keep relaunching at the capped backoff and alert so a
+                    # human investigates while the bot stays self-managing.
+                    msg = (f"trader crash-looped {len(recent)}x in {CRASH_WINDOW}s — STILL "
+                           f"relaunching at {BACKOFF_CAP}s backoff. INVESTIGATE (book unmanaged between restarts)")
+                    print(f"[{_now()}] *** {msg} ***", flush=True)
+                    _alert(name, msg)  # ≤ once / BACKOFF_CAP — sentinel + best-effort push
+                    time.sleep(BACKOFF_CAP)
+                    recent.append(time.monotonic())
+                    launch(name)
+                    continue
                 gave_up.add(name)
-                tail = " — LIVE BOOK NOW ON BROKER STOPS ONLY" if name == "trader" else ""
                 msg = (f"{name} crash-looped {len(recent)}x in {CRASH_WINDOW}s — GIVING UP, NOT "
-                       f"relaunching. MANUAL ATTENTION NEEDED{tail}")
+                       f"relaunching. MANUAL ATTENTION NEEDED")
                 print(f"[{_now()}] *** {msg} ***", flush=True)
                 _alert(name, msg)  # sentinel file + best-effort push — don't rely on stdout
                 continue

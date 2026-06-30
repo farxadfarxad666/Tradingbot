@@ -42,6 +42,12 @@ class PortfolioState:
     day: str = ""
     day_pnl: float = 0.0
     day_start_balance: float = 50_000.0
+    # start-of-day EQUITY (balance + floating) baseline for the daily-5% guard. The
+    # FTMO daily limit is measured on equity vs day-START equity; using realized
+    # balance as the baseline (day_start_balance) under-measures the day's loss by any
+    # floating PROFIT carried over midnight (audit H2). Kept separate so the realized
+    # day_pnl display (balance - day_start_balance) stays meaningful.
+    day_start_equity: float = 50_000.0
     caught_up: bool = False  # one-shot: entered already-running trends on launch
     last_entry: dict = field(default_factory=dict)  # "sym/brick" -> bar_time (no same-bar re-entry)
     kill_latched: bool = False  # kill-switch tripped + flattened; blocks new entries
@@ -121,6 +127,11 @@ class PortfolioLiveTrader:
         self.risk_pct = (total_risk_budget / max_concurrent) if executor is not None else risk_pct
         self.daily_stop_pct = daily_stop_pct
         self.total_stop_pct = total_stop_pct
+        # prop-firm enforcement (live, from config) — off by default; gates the
+        # annual kill-switch reset (H4) and selects static-vs-trailing total DD (M1)
+        self.prop_mode = False
+        self.prop_dd_type = "trailing"
+        self._floating_fail = 0  # consecutive floating-refresh failures (D-M3 fail-safe)
         self.bricks = {b.name: b for b in (bricks or PORTFOLIO_LIBRARY)}
         self.state_path = Path(state_path)
         self._equity: float | None = None  # live floating equity (transient, refreshed each cycle)
@@ -134,10 +145,28 @@ class PortfolioLiveTrader:
         if not self.state_path.exists():
             return PortfolioState(balance=balance, peak=balance)  # cold start
         # A corrupt state file must NOT silently reset (that would erase the day's
-        # drawdown and unblock the daily kill-switch). Refuse to trade instead.
-        raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        # drawdown and unblock the daily kill-switch). Refuse to trade instead — but
+        # QUARANTINE the unparseable file first (D-M1) so the supervisor's restart
+        # doesn't crash-loop forever on the SAME bad file: the next start finds no file,
+        # cold-starts, and the live path recovers the bot's real drawdown from the
+        # broker (_bot_transition → first_bot_deal_time). Still RAISES this run.
+        text = self.state_path.read_text(encoding="utf-8")
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError:
+            try:
+                self.state_path.replace(self.state_path.with_name(self.state_path.name + ".corrupt"))
+            except OSError:  # pragma: no cover - defensive
+                pass
+            raise
         known = {f for f in PortfolioState.__dataclass_fields__}
-        return PortfolioState(**{k: v for k, v in raw.items() if k in known})
+        st = PortfolioState(**{k: v for k, v in raw.items() if k in known})
+        # back-compat: an older state file has no day_start_equity (H2 field). Seed it from
+        # the realized day-start baseline so the daily guard is sane on the deploy day until
+        # the next midnight rollover anchors it to true start-of-day equity.
+        if "day_start_equity" not in raw:
+            st.day_start_equity = st.day_start_balance
+        return st
 
     def _save(self) -> None:
         # atomic write: a crash mid-write must not leave a truncated/corrupt state
@@ -161,6 +190,8 @@ class PortfolioLiveTrader:
         self.max_per_symbol = cfg.max_per_symbol
         self.daily_stop_pct = cfg.effective_daily_stop_pct   # prop limits override when prop_mode
         self.total_stop_pct = cfg.effective_total_stop_pct
+        self.prop_mode = cfg.prop_mode
+        self.prop_dd_type = cfg.prop_dd_type
         self.symbols = list(cfg.symbols)
         self.bot_start_capital = cfg.bot_start_capital
         # (F6) the bot's notional can't exceed the REAL account it trades in — cap a
@@ -196,6 +227,7 @@ class PortfolioLiveTrader:
         self.state.balance = self.bot_start_capital
         self.state.peak = self.bot_start_capital
         self.state.day_start_balance = self.bot_start_capital
+        self.state.day_start_equity = self.bot_start_capital
         self.state.day_pnl = 0.0
         self.state.kill_latched = False
         self.state.kill_reason = ""
@@ -220,22 +252,33 @@ class PortfolioLiveTrader:
         self.state.peak = max(self.state.peak, self.state.balance)
         try:
             self._bot_floating = self.executor.bot_floating_pnl()
-        except Exception:  # pragma: no cover - keep LAST-GOOD floating; a transient MT5
-            pass           # error must not wipe a bleeding floating loss to 0 and un-trip
+            self._floating_fail = 0
+        except Exception:  # keep LAST-GOOD floating; a transient MT5 error must not wipe a
+            self._floating_fail += 1  # bleeding floating loss to 0 and un-trip the daily guard.
+            # but a PERSISTENT failure freezes floating at a stale value — count it so
+            # _allow can fail-safe (block new entries) rather than trust stale floating (D-M3)
         self._equity = self.state.balance + self._bot_floating  # the daily guard mid-drawdown
 
     def _halted(self) -> bool:
+        # prop STATIC drawdown (M1): measured from a fixed start (bot notional), not the
+        # trailing peak. prop_dd_type is operator-selectable and was previously stored +
+        # shown but never consumed — _halted always used trailing.
+        if self.prop_mode and self.prop_dd_type == "static" and self.bot_start_capital > 0:
+            return (self.bot_start_capital - self.state.balance) / self.bot_start_capital >= self.total_stop_pct
         if self.state.peak <= 0:  # defensive: no valid baseline — fail SAFE (treat as
             return True           # halted) rather than divide by zero on the kill predicate
         return (self.state.peak - self.state.balance) / self.state.peak >= self.total_stop_pct
 
     def _day_blocked(self) -> bool:
-        # FTMO daily 5%: live, measure on EQUITY (balance + floating) vs the
-        # day-start balance — an open book bleeding unrealised loss must trip the
-        # guard BEFORE it closes. Checking realized day_pnl alone is blind to a
-        # correlated red day (open risk is up to ~12.8% gross — well past the 5% daily).
+        # FTMO daily 5%: live, measure on EQUITY (balance + floating) vs the day-START
+        # EQUITY — an open book bleeding unrealised loss must trip the guard BEFORE it
+        # closes. The baseline is start-of-day EQUITY (day_start_equity), NOT realized
+        # balance: using realized balance under-measures the day's loss by any floating
+        # PROFIT carried over midnight (audit H2). Checking realized day_pnl alone is
+        # blind to a correlated red day (open risk up to ~12.8% gross — past the 5%).
         if self.executor is not None and self._equity is not None:
-            return (self._equity - self.state.day_start_balance) <= -self.daily_stop_pct * self.state.day_start_balance
+            base = self.state.day_start_equity or self.state.day_start_balance
+            return (self._equity - base) <= -self.daily_stop_pct * base
         return self.state.day_pnl <= -self.daily_stop_pct * self.state.balance
 
     def _data_stale(self) -> bool:
@@ -301,8 +344,13 @@ class PortfolioLiveTrader:
         # latched: flatten and verify against the broker, retrying any leg left open
         if not any(p.get("ticket") for b in self.state.positions.values() for p in b.values()):
             return
-        self.executor.close_all()
-        live = self.executor.open_tickets()
+        try:
+            self.executor.close_all()
+        except Exception as exc:  # close_all reads open_tickets — may raise on disconnect
+            events.append(f"KILL-SWITCH: close_all failed ({type(exc).__name__}) — retrying next cycle")
+        live = self._live_tickets(events)
+        if live is None:  # broker unreachable — DON'T book legs flat on an unconfirmed read;
+            return        # latch stays set, real positions stay protected by broker stops, retry
         for sym, bricks in list(self.state.positions.items()):
             for name, pos in list(bricks.items()):
                 if pos.get("ticket") and pos["ticket"] not in live:
@@ -361,13 +409,18 @@ class PortfolioLiveTrader:
         self.state.day = today
         self.state.day_pnl = 0.0
         self.state.day_start_balance = self.state.balance
+        # start-of-day EQUITY baseline (incl. floating) for the daily-5% guard (H2)
+        self.state.day_start_equity = self._equity if self._equity is not None else self.state.balance
         if self.state.kill_reason == "daily":  # daily latch clears on a new day
             self.state.kill_latched = False
             self.state.kill_reason = ""
         # ANNUAL reset: the total-10% halt is a per-YEAR limit — Jan 1 rebaselines the
         # peak to current balance and clears a total halt (a chop year that tripped it
         # resumes next year). Most profitable handling; matches portfolio_backtest_report.
-        if new_year:
+        # GATED on NOT prop_mode (H4): a prop firm's max-drawdown is absolute and does
+        # NOT reset at the year boundary — clearing a prop total halt on Jan 1 would
+        # resume trading into an already-blown account and is an instant rule violation.
+        if new_year and not self.prop_mode:
             self.state.peak = self.state.balance
             if self.state.kill_reason == "total":
                 self.state.kill_latched = False
@@ -389,10 +442,11 @@ class PortfolioLiveTrader:
         if self.executor is not None:
             self.state.day_pnl = self.state.balance - self.state.day_start_balance
             if self._equity is not None:  # warn once floating day-loss passes half the 5% guard
-                day_eq_pnl = self._equity - self.state.day_start_balance
-                if day_eq_pnl <= -0.5 * self.daily_stop_pct * self.state.day_start_balance:
+                base = self.state.day_start_equity or self.state.day_start_balance
+                day_eq_pnl = self._equity - base
+                if day_eq_pnl <= -0.5 * self.daily_stop_pct * base:
                     events.append(f"⚠ floating дневной P&L ${day_eq_pnl:+.0f} (equity ${self._equity:.0f}) — "
-                                  f"guard −{self.daily_stop_pct*100:.0f}% при ${-self.daily_stop_pct*self.state.day_start_balance:.0f}")
+                                  f"guard −{self.daily_stop_pct*100:.0f}% при ${-self.daily_stop_pct*base:.0f}")
             self._enforce_kill_switch(events)
         stale = self._data_stale() if self.executor is not None else False
         if stale:
@@ -441,6 +495,8 @@ class PortfolioLiveTrader:
     def _allow(self, sym: str, name: str, sig: dict, regime: int) -> bool:
         if self.state.kill_latched or self._halted() or self._day_blocked():
             return False
+        if self._floating_fail >= 3:  # blind to floating for ≥3 cycles — don't add risk
+            return False              # while the daily-equity guard can't see a fresh loss (D-M3)
         if self.executor is not None and self._open_count() >= self.max_concurrent:
             return False  # cap concurrent positions so total risk stays within budget
         if self.max_per_symbol > 0 and len(self.state.positions.get(sym, {})) >= self.max_per_symbol:
@@ -504,24 +560,21 @@ class PortfolioLiveTrader:
         for bar in tf:
             if bar.time <= last:
                 continue
-            if d == 1:
-                pos["peak"] = max(pos["peak"], bar.high)
-                new_stop = max(new_stop, pos["peak"] - pos["atr"] * pos["trail"])
-                hit = bar.low <= new_stop
-            else:
-                pos["peak"] = min(pos["peak"], bar.low)
-                new_stop = min(new_stop, pos["peak"] + pos["atr"] * pos["trail"])
-                hit = bar.high >= new_stop
+            # NO intrabar look-ahead (audit H8): test the bar against the stop from PRIOR
+            # bars FIRST; only ratchet with THIS bar's extreme if it did not exit. Matches
+            # the corrected backtest (daily_swing) so paper R == backtest R.
+            hit = (bar.low <= new_stop) if d == 1 else (bar.high >= new_stop)
             if hit:
+                exit_stop = new_stop  # the (pre-ratchet) level that was actually hit
                 if self.executor is None:  # paper: we own the exit
                     pos["last_bar_time"] = bar.time.isoformat()
-                    pos["stop_loss"] = new_stop
-                    self._close(sym, name, new_stop, bar.time, events)
+                    pos["stop_loss"] = exit_stop
+                    self._close(sym, name, exit_stop, bar.time, events)
                     return
                 # live: our trail is hit — close at market (broker stop may be lower)
                 if self.executor.close(sym, pos["ticket"], pos["lot"], pos["direction"]):
                     pos["last_bar_time"] = bar.time.isoformat()
-                    self._close(sym, name, new_stop, bar.time, events)
+                    self._close(sym, name, exit_stop, bar.time, events)
                     self._save()
                     return
                 # close FAILED (requote exhausted / market closed / no liquidity): do NOT
@@ -530,10 +583,17 @@ class PortfolioLiveTrader:
                 # silently forgot the exit, stranding the position on a stale stop). Push
                 # the tightened stop to the broker now so it enforces our level meanwhile.
                 events.append(f"CLOSE FAILED {sym}/{name} — retrying next cycle; tightening broker stop")
-                if pos.get("ticket") and new_stop != pos["stop_loss"]:
-                    if self.executor.modify_stop(sym, pos["ticket"], new_stop):
-                        pos["stop_loss"] = new_stop
+                if pos.get("ticket") and exit_stop != pos["stop_loss"]:
+                    if self.executor.modify_stop(sym, pos["ticket"], exit_stop):
+                        pos["stop_loss"] = exit_stop
                 return
+            # not hit: ratchet the trail with THIS bar's extreme for FUTURE bars
+            if d == 1:
+                pos["peak"] = max(pos["peak"], bar.high)
+                new_stop = max(new_stop, pos["peak"] - pos["atr"] * pos["trail"])
+            else:
+                pos["peak"] = min(pos["peak"], bar.low)
+                new_stop = min(new_stop, pos["peak"] + pos["atr"] * pos["trail"])
             pos["last_bar_time"] = bar.time.isoformat()  # bar handled, no exit — commit it
         # no exit: push the trailed stop to the broker; only commit locally if it took
         # (else keep the old stop so the next cycle retries the modify)
@@ -560,7 +620,9 @@ class PortfolioLiveTrader:
                                   "exit_time": exit_time.isoformat(), "r": round(r, 2), "pnl": round(pnl, 2)})
         # persist the bot's OWN trade to the DB (best-effort; a DB hiccup must never
         # break the trading cycle). Only the bot's magic-770001 positions reach here.
-        if self.executor is not None and self.record_trades_db:
+        # Skipped during a kill-switch flatten (D-M2): a multi-leg emergency close must
+        # not stall the loop on per-leg DB inserts — the ledger is rebuilt from the broker.
+        if self.executor is not None and self.record_trades_db and not self.state.kill_latched:
             try:
                 db.save_trade("portfolio_swing", sym, direction=pos["direction"],
                               entry_ts=pos.get("entry_ts"), entry_price=pos["entry_price"],
@@ -570,13 +632,27 @@ class PortfolioLiveTrader:
                 events.append(f"DB trade-record failed: {type(exc).__name__}")
         events.append(f"CLOSE {sym}/{name} {pos['direction']} R={r:+.2f} ${pnl:+.0f}")
 
+    def _live_tickets(self, events: list[str]) -> dict | None:
+        """Broker open positions, or None if the broker is UNREACHABLE. open_tickets()
+        now raises MT5Down on a disconnect (a flat account returns {}); returning None
+        here lets reconcile/adopt/flatten SKIP this cycle instead of treating a
+        disconnect as 'flat book' and false-closing every leg (audit C1/C2)."""
+        try:
+            return self.executor.open_tickets()
+        except Exception as exc:
+            if not any("broker unreachable" in e for e in events):
+                events.append(f"broker unreachable ({type(exc).__name__}) — skip reconcile/adopt/flatten")
+            return None
+
     def _reconcile(self, events: list[str]) -> None:
         """Live: book any position the broker already closed (stop hit between cycles)
         at its REAL fill price from deal history. The exit can differ a lot from the
         stored stop on a gap / manual close / margin stop-out, so booking at the stop
         (the old behaviour) silently corrupts the trade ledger and hides gap risk.
         Falls back to the stored stop only if the broker history isn't available yet."""
-        live = self.executor.open_tickets()
+        live = self._live_tickets(events)
+        if live is None:  # broker unreachable — do NOT book every leg closed (false-flat)
+            return
         for sym, bricks in list(self.state.positions.items()):
             for name, pos in list(bricks.items()):
                 tk = pos.get("ticket")
@@ -595,7 +671,9 @@ class PortfolioLiveTrader:
         broker stop (risk-counted, reconciled, flattenable by the kill-switch) and ALERT
         loudly. It is deliberately NOT auto-trailed — the original brick/ATR is unknown
         and guessing could loosen protection; a human should reconcile it."""
-        live = self.executor.open_tickets()
+        live = self._live_tickets(events)
+        if live is None:  # broker unreachable — can't enumerate; skip (retry next cycle)
+            return
         known = {p.get("ticket") for b in self.state.positions.values() for p in b.values() if p.get("ticket")}
         for tk, bp in live.items():
             if tk in known:
@@ -604,7 +682,11 @@ class PortfolioLiveTrader:
             direction = "BUY" if bp.type == 0 else "SELL"
             entry, sl, lot = float(bp.price_open), float(bp.sl), float(bp.volume)
             has_sl = sl != 0.0
-            risk = self.executor.risk_for(sym, entry, sl, lot, direction) if has_sl else 0.0
+            # an orphan with NO broker stop has effectively unbounded loss — counting it
+            # as $0 open risk would let the hard-cap keep opening on top of it (B-M3).
+            # Charge a worst-case one per-trade slice until a human reconciles it.
+            risk = (self.executor.risk_for(sym, entry, sl, lot, direction) if has_sl
+                    else self.risk_pct * self.state.balance)
             self.state.positions.setdefault(sym, {})[f"adopted_{tk}"] = {
                 "direction": direction, "entry_price": entry, "stop0": sl if has_sl else entry,
                 "stop_loss": sl if has_sl else entry, "atr": 0.0, "trail": 0.0, "peak": entry,
@@ -623,9 +705,15 @@ class PortfolioLiveTrader:
         for sym, bricks in self.state.positions.items():
             for pos in bricks.values():
                 r = pos.get("risk")
-                if r is None and pos.get("lot") and self.executor is not None:
+                # recompute a MISSING or ZERO risk — a transient order_calc_profit failure
+                # returns 0.0; the old guard (`r is None`) cached that 0.0 permanently,
+                # under-counting open risk forever and silently bypassing the cap (A-H2).
+                if (r is None or not r) and pos.get("lot") and self.executor is not None:
                     r = self.executor.risk_for(sym, pos["entry_price"], pos["stop0"], pos["lot"], pos["direction"])
-                    pos["risk"] = r  # cache it back
+                    if r and r > 0:
+                        pos["risk"] = r            # cache only a VALID positive risk
+                    else:                          # computation still failing — count a
+                        r = self.risk_pct * self.state.balance  # worst-case, retry next cycle
                 total += r or 0.0
         return total
 
@@ -680,7 +768,7 @@ class PortfolioLiveTrader:
         return {
             "status": "portfolio-live-trader", "balance": round(self.state.balance, 2),
             "equity": round(self._equity, 2) if self._equity is not None else None,
-            "day_equity_pnl": round(self._equity - self.state.day_start_balance, 2) if self._equity is not None else None,
+            "day_equity_pnl": round(self._equity - (self.state.day_start_equity or self.state.day_start_balance), 2) if self._equity is not None else None,
             "open_positions": opens, "closed_count": len(self.state.closed),
             "drawdown_pct": round(dd, 2), "day_pnl": round(self.state.day_pnl, 2),
             "halted": self._halted(), "kill_latched": self.state.kill_latched,
@@ -707,7 +795,12 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     args = p.parse_args(argv)
 
     _lock = None  # noqa: F841 - held for the process lifetime to block a 2nd live trader
-    if args.execution != "paper":
+    if args.execution == "mt5":
+        # REAL orders: key the lock on the LIVE IDENTITY (the magic), NOT the state-path
+        # stem — two real traders launched with different --state-path share magic 770001
+        # and would BOTH place orders at 2x risk (audit M1). A fixed name makes them contend.
+        _lock = acquire_singleton_lock("pf_trader_live.lock")
+    elif args.execution == "mt5_dryrun":
         _lock = acquire_singleton_lock(f"pf_trader_{Path(args.state_path).stem}.lock")
 
     executor = None

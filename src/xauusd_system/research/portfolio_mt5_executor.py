@@ -26,6 +26,17 @@ from xauusd_system.research import db
 MAGIC = 770_001
 
 
+class MT5Down(RuntimeError):
+    """An MT5 read returned None / the terminal isn't connected — a FAULT, distinct
+    from a genuinely empty result (a flat account returns an empty tuple, not None).
+
+    Raising this instead of coalescing None->[] is load-bearing: it lets the trader's
+    keep-last-good (`_refresh_bot_equity`) and skip-on-disconnect (`_reconcile`,
+    `_adopt_orphans`, kill-switch verify) paths engage, instead of a transient
+    disconnect masquerading as 'flat book, no floating, no drawdown' — which would
+    un-trip the kill-switch mid-drawdown and false-close the ledger (audit C1/C2)."""
+
+
 @dataclass
 class MT5Executor:
     dry_run: bool = True
@@ -38,18 +49,44 @@ class MT5Executor:
         self._sym: dict[str, str] = {}
 
     # ------------------------------------------------------------------ infra
-    def _ensure(self):
-        if self._mt5 is None:
-            import MetaTrader5 as mt5  # lazy: only when actually executing
+    def _connect(self, mt5) -> None:
+        if not mt5.initialize():
+            raise MT5Down(f"MT5 initialize failed: {mt5.last_error()}")
+        self._mt5 = mt5
+        with db.connect() as conn:
+            rows = conn.execute(
+                "SELECT symbol, mt5_symbol FROM market.instruments WHERE mt5_symbol IS NOT NULL"
+            ).fetchall()
+        self._sym = {s: m for s, m in rows}
 
-            if not mt5.initialize():
-                raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
-            self._mt5 = mt5
-            with db.connect() as conn:
-                rows = conn.execute(
-                    "SELECT symbol, mt5_symbol FROM market.instruments WHERE mt5_symbol IS NOT NULL"
-                ).fetchall()
-            self._sym = {s: m for s, m in rows}
+    def _alive(self, mt5) -> bool:
+        """True only if the cached session is up AND logged in to the trade server.
+        A bare `initialize()` can succeed against a terminal that is not yet broker-
+        connected (the startup race that blinded the bot), so check `terminal_info()
+        .connected` + a non-None `account_info()`, not just that the handle exists."""
+        try:
+            ti = mt5.terminal_info()
+            return bool(ti and getattr(ti, "connected", False) and mt5.account_info() is not None)
+        except Exception:
+            return False
+
+    def _ensure(self):
+        import MetaTrader5 as mt5  # lazy: only when actually executing
+
+        # heal a dead/disconnected session instead of caching it forever (audit C3):
+        # a terminal restart or IPC drop would otherwise make every read return None
+        # silently for the rest of the process lifetime.
+        if self._mt5 is not None and not self._alive(self._mt5):
+            self.log.append("MT5 session not connected — re-initializing")
+            try:
+                self._mt5.shutdown()
+            except Exception:  # pragma: no cover - defensive
+                pass
+            self._mt5 = None
+        if self._mt5 is None:
+            self._connect(mt5)
+            if not self._alive(mt5):
+                raise MT5Down(f"MT5 connected=false after initialize: {mt5.last_error()}")
         return self._mt5
 
     def shutdown(self) -> None:
@@ -79,8 +116,10 @@ class MT5Executor:
         from datetime import datetime, timedelta, timezone
         now = datetime.now(timezone.utc)
         deals = mt5.history_deals_get(since, now + timedelta(days=1))
+        if deals is None:  # FAULT, not 'no deals' — must not zero the realized base (audit C1)
+            raise MT5Down(f"history_deals_get returned None: {mt5.last_error()}")
         return sum(float(d.profit) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "commission", 0.0))
-                   for d in (deals or []) if d.magic == self.magic)
+                   for d in deals if d.magic == self.magic)
 
     def bot_floating_pnl(self) -> float:
         """Floating P&L of THIS strategy's OPEN positions only (magic-filtered)."""
@@ -95,7 +134,9 @@ class MT5Executor:
         from datetime import datetime, timedelta, timezone
         now = datetime.now(timezone.utc)
         deals = mt5.history_deals_get(now - timedelta(days=lookback_days), now + timedelta(days=1))
-        ours = [d for d in (deals or []) if d.magic == self.magic]
+        if deals is None:  # FAULT vs 'never traded' — let the caller keep last-good / retry
+            raise MT5Down(f"history_deals_get returned None: {mt5.last_error()}")
+        ours = [d for d in deals if d.magic == self.magic]
         if not ours:
             return None
         return datetime.fromtimestamp(min(d.time for d in ours), timezone.utc)
@@ -178,6 +219,28 @@ class MT5Executor:
     def _retry_codes(self, mt5) -> set:
         return {mt5.TRADE_RETCODE_REQUOTE, mt5.TRADE_RETCODE_PRICE_CHANGED, mt5.TRADE_RETCODE_PRICE_OFF}
 
+    def _normalize_stop(self, mt5, ms, info, sl: float, direction: str) -> float:
+        """Round the SL to the symbol's digits and push it to at least the broker's
+        minimum stop distance (`trade_stops_level`) from the current market on the
+        protective side. A raw/too-close stop returns TRADE_RETCODE_INVALID_STOPS,
+        which is NOT a retryable code (audit M1) — so an entry would be silently
+        skipped and, worse, a tightened TRAIL would fail to register, leaving the
+        broker stop at its previous looser level during exactly the volatility that
+        triggered the tighten. Can only move the stop FURTHER from price (looser to
+        satisfy the broker minimum), never closer — so it never tightens risk past
+        what was requested."""
+        point = getattr(info, "point", 0.0) or 0.0
+        level = getattr(info, "trade_stops_level", 0) or 0
+        tick = mt5.symbol_info_tick(ms)
+        if tick is not None and point > 0 and level > 0:
+            min_dist = level * point
+            if direction == "BUY":   # protective stop sits BELOW the bid
+                sl = min(float(sl), float(tick.bid) - min_dist)
+            else:                    # protective stop sits ABOVE the ask
+                sl = max(float(sl), float(tick.ask) + min_dist)
+        digits = getattr(info, "digits", None)
+        return round(float(sl), int(digits)) if digits is not None else float(sl)
+
     # ---------------------------------------------------------------- orders
     def open(self, symbol: str, direction: str, lot: float, stop_price: float) -> dict | None:
         """Send a market order with an attached stop, retrying on requote.
@@ -204,9 +267,10 @@ class MT5Executor:
                 self.log.append(f"open {symbol}: no tick (attempt {attempt})")
                 continue
             price = tick.ask if direction == "BUY" else tick.bid
+            sl = self._normalize_stop(mt5, ms, info, stop_price, direction)  # digits + stops_level (M1)
             req = {
                 "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": float(lot), "type": otype,
-                "price": float(price), "sl": float(stop_price), "deviation": self.deviation + attempt * 10,
+                "price": float(price), "sl": sl, "deviation": self.deviation + attempt * 10,
                 "magic": self.magic, "comment": "portfolio", "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": self._filling(mt5, info),
             }
@@ -223,8 +287,23 @@ class MT5Executor:
         self.log.append(f"open {symbol} FAILED retcode={getattr(last,'retcode',None)} {mt5.last_error()}")
         return None
 
+    def _position_by_ticket(self, ms: str, ticket: int):
+        """The live broker position for `ticket`, or None if it is gone. Used to
+        VERIFY a close actually flattened the position (a PARTIAL fill leaves a
+        residual under the same ticket)."""
+        pos = self._mt5.positions_get(ticket=int(ticket))
+        if pos is None:
+            raise MT5Down(f"positions_get(ticket) returned None: {self._mt5.last_error()}")
+        return pos[0] if pos else None
+
     def close(self, symbol: str, ticket: int, volume: float, direction: str) -> bool:
-        """Market-close a position by ticket (opposite side), retrying on requote."""
+        """Market-close a position by ticket (opposite side), retrying on requote.
+
+        Loops until the broker confirms the ticket is GONE: a partial fill
+        (TRADE_RETCODE_DONE_PARTIAL — thin liquidity / news) only closes part of the
+        lot, so a single 'done' is NOT proof of a flat position. We re-read the real
+        remaining volume each pass and keep sending until `_position_by_ticket` is
+        None. Returns True only when the position is fully closed."""
         mt5 = self._ensure()
         ms = self.mt5_symbol(symbol)
         if self.dry_run:
@@ -237,24 +316,32 @@ class MT5Executor:
         otype = mt5.ORDER_TYPE_SELL if direction == "BUY" else mt5.ORDER_TYPE_BUY
         done = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1)}
         last = None
-        for attempt in range(4):
+        for attempt in range(6):  # extra passes so a partial can be finished, not just retried
+            live = self._position_by_ticket(ms, ticket)
+            if live is None:
+                return True  # confirmed flat (closed, or finished by a prior partial pass)
+            remaining = float(live.volume)
             tick = mt5.symbol_info_tick(ms)
             if tick is None:  # transient feed gap — don't deref None; retry this attempt
                 self.log.append(f"close {symbol} #{ticket}: no tick (attempt {attempt})")
                 continue
             price = tick.bid if direction == "BUY" else tick.ask
             req = {
-                "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": float(volume), "type": otype,
+                "action": mt5.TRADE_ACTION_DEAL, "symbol": ms, "volume": remaining, "type": otype,
                 "position": int(ticket), "price": float(price), "deviation": self.deviation + attempt * 10,
                 "magic": self.magic, "comment": "portfolio-close", "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": self._filling(mt5, info),
             }
             last = mt5.order_send(req)
             if last is not None and last.retcode in done:
-                self.log.append(f"CLOSE {symbol} #{ticket} {volume}lot @ {last.price:.2f}")
-                return True
+                tag = " PARTIAL" if last.retcode != mt5.TRADE_RETCODE_DONE else ""
+                self.log.append(f"CLOSE{tag} {symbol} #{ticket} {remaining}lot @ {last.price:.2f}")
+                continue  # verify fully flat next pass (finishes a partial residual)
             if last is None or last.retcode not in self._retry_codes(mt5):
                 break
+        # final authoritative check: only report success if the position is truly gone
+        if self._position_by_ticket(ms, ticket) is None:
+            return True
         self.log.append(f"close {symbol} #{ticket} FAILED retcode={getattr(last,'retcode',None)} {mt5.last_error()}")
         return False
 
@@ -319,6 +406,18 @@ class MT5Executor:
         if self.dry_run:
             self.log.append(f"DRYRUN modify {symbol} #{ticket} sl->{new_stop:.2f}")
             return True
+        # normalize to digits + broker min-distance so a tightened trail isn't rejected
+        # with INVALID_STOPS (not retryable) and silently left at the looser level (M1)
+        info = mt5.symbol_info(ms)
+        if info is not None:
+            try:
+                live = self._position_by_ticket(ms, ticket)
+                direction = "BUY" if (live is not None and live.type == 0) else "SELL"
+                new_stop = self._normalize_stop(mt5, ms, info, new_stop, direction)
+            except Exception:  # position read hiccup — fall back to digits-only rounding
+                digits = getattr(info, "digits", None)
+                if digits is not None:
+                    new_stop = round(float(new_stop), int(digits))
         ok_codes = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_NO_CHANGES", -2)}
         req = {"action": mt5.TRADE_ACTION_SLTP, "symbol": ms, "position": int(ticket), "sl": float(new_stop)}
         res = None
@@ -332,7 +431,13 @@ class MT5Executor:
         return False
 
     def open_tickets(self) -> dict[int, object]:
-        """Position-id -> position for every position this strategy holds."""
+        """Position-id -> position for every position this strategy holds.
+
+        Raises MT5Down on a None return (terminal disconnected): a flat account
+        returns an empty tuple, None is a fault. Callers (reconcile / adopt / kill-
+        switch verify) MUST NOT treat a disconnect as 'no open positions' (audit C1/C2)."""
         mt5 = self._ensure()
         pos = mt5.positions_get()
-        return {p.ticket: p for p in (pos or []) if p.magic == self.magic}
+        if pos is None:
+            raise MT5Down(f"positions_get returned None: {mt5.last_error()}")
+        return {p.ticket: p for p in pos if p.magic == self.magic}

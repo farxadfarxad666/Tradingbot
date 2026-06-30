@@ -172,18 +172,23 @@ def run_daily_swing(
         exit_reason = "trailing_stop"
         for j in range(i + 1, n):
             cj = daily[j]
+            # NO intrabar look-ahead (audit H8): test the bar against the stop established
+            # by PRIOR bars FIRST, then ratchet the stop with THIS bar's extreme for future
+            # bars. The old order raised the stop using this bar's high and then tested this
+            # bar's low against the just-raised level — booking an exit that only existed
+            # because of a high we can't prove came before the low → optimistic R.
             if direction == 1:
-                peak = max(peak, cj.high)
-                stop = max(stop, peak - atr_v * cfg.trail_atr_mult)
                 if cj.low <= stop:
                     exit_price, exit_i = stop, j
                     break
+                peak = max(peak, cj.high)
+                stop = max(stop, peak - atr_v * cfg.trail_atr_mult)
             else:
-                peak = min(peak, cj.low)
-                stop = min(stop, peak + atr_v * cfg.trail_atr_mult)
                 if cj.high >= stop:
                     exit_price, exit_i = stop, j
                     break
+                peak = min(peak, cj.low)
+                stop = min(stop, peak + atr_v * cfg.trail_atr_mult)
         if exit_price is None:
             exit_i = n - 1
             exit_price = daily[exit_i].close
