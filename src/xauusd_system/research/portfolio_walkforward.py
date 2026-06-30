@@ -99,6 +99,12 @@ def run_walkforward(symbols=None, candles_provider=None) -> dict:
             if t.entry_time:
                 span_lo = t.entry_time if span_lo is None or t.entry_time < span_lo else span_lo
                 span_hi = t.entry_time if span_hi is None or t.entry_time > span_hi else span_hi
+    # the EXACT deployed config (PORTFOLIO_LIBRARY: heterogeneous adx 18/18/25/25 + the
+    # per-brick lookbacks) — NOT a uniform (5.0, 18) grid point (audit M1). Benchmarked on
+    # the same OOS test slices so the headline compares re-optimization vs what live runs.
+    deployed_trades = []
+    for s in symbols:
+        deployed_trades += instrument_trades(s, **kw)  # bricks=None -> PORTFOLIO_LIBRARY
     if span_lo is None:
         return {"windows": [], "error": "no trades"}
 
@@ -106,7 +112,7 @@ def run_walkforward(symbols=None, candles_provider=None) -> dict:
     wins = windows(span_lo, span_hi)
     rows = []
     oos_total = 0.0
-    fixed_total = 0.0  # the live config (trail 5.0, adx as in library ~ use 18) for comparison
+    deployed_total = 0.0  # the EXACT live PORTFOLIO_LIBRARY on the same OOS test slices
     for w in wins:
         best, best_val = None, None
         for combo in combos:
@@ -119,16 +125,17 @@ def run_walkforward(symbols=None, candles_provider=None) -> dict:
         if best is None:
             continue
         test_r, test_n = _sum_r(trades_by_combo[best], w.test_start, w.test_end)
-        fixed_r, _ = _sum_r(trades_by_combo[(5.0, 18)], w.test_start, w.test_end)
+        deployed_r, _ = _sum_r(deployed_trades, w.test_start, w.test_end)
         oos_total += test_r
-        fixed_total += fixed_r
+        deployed_total += deployed_r
         rows.append({
             "test_period": f"{w.test_start:%Y-%m}->{w.test_end:%Y-%m}",
             "chosen_trail": best[0], "chosen_adx": best[1],
             "val_r": round(best_val, 1), "test_r": round(test_r, 1), "test_trades": test_n,
+            "deployed_test_r": round(deployed_r, 1),
         })
     return {"windows": rows, "oos_total_r": round(oos_total, 1),
-            "fixed_config_test_r": round(fixed_total, 1), "n_windows": len(rows)}
+            "deployed_config_test_r": round(deployed_total, 1), "n_windows": len(rows)}
 
 
 MIN_VAL_TRADES_PI = 8  # per-instrument windows have fewer trades than the portfolio
@@ -187,8 +194,8 @@ def main() -> None:  # pragma: no cover - CLI
     for r in res["windows"]:
         print(f"{r['test_period']:16} {r['chosen_trail']:>6} {r['chosen_adx']:>4} "
               f"{r['val_r']:>8} {r['test_r']:>8} {r['test_trades']:>7}", flush=True)
-    print(f"\nOOS total R (re-optimized each window): {res['oos_total_r']}", flush=True)
-    print(f"Fixed live config (trail5) test R:      {res['fixed_config_test_r']}", flush=True)
+    print(f"\nOOS total R (re-optimized each window):     {res['oos_total_r']}", flush=True)
+    print(f"Deployed PORTFOLIO_LIBRARY test R (live cfg): {res['deployed_config_test_r']}", flush=True)
 
 
 if __name__ == "__main__":  # pragma: no cover

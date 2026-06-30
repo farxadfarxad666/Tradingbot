@@ -141,6 +141,24 @@ class MT5Executor:
             return None
         return datetime.fromtimestamp(min(d.time for d in ours), timezone.utc)
 
+    def bot_equity_peak(self, since, base: float) -> float:
+        """Running MAX of (base + cumulative bot realized P&L) over the bot's deals after
+        `since`, chronologically. Reconstructs the drawdown PEAK after a state-file loss
+        (audit B-M2): recovering only realized P&L (not the peak) would reset the trailing
+        baseline to the drawn-down balance and silently LOOSEN the total kill-switch."""
+        mt5 = self._ensure()
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        deals = mt5.history_deals_get(since, now + timedelta(days=1))
+        if deals is None:
+            raise MT5Down(f"history_deals_get returned None: {mt5.last_error()}")
+        ours = sorted((d for d in deals if d.magic == self.magic), key=lambda d: d.time)
+        peak, cum = float(base), 0.0
+        for d in ours:
+            cum += float(d.profit) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "commission", 0.0))
+            peak = max(peak, float(base) + cum)
+        return peak
+
     def realized_exit(self, ticket: int) -> dict | None:
         """Actual close price + net realized PnL for a CLOSED position, from broker
         deal history. Booking a broker-closed leg at this REAL fill (not the assumed
@@ -370,15 +388,17 @@ class MT5Executor:
         matches the just-filled lot (so it can't grab a DIFFERENT brick that opened on
         the same symbol in the same cycle). Still logged loudly; if it ever binds the
         wrong ticket, the trader's orphan-adoption + reconcile catches the leftover."""
+        import time
         mt5 = self._ensure()
-        for _ in range(3):
+        for attempt in range(3):
             try:
                 deals = mt5.history_deals_get(ticket=res.deal)
                 if deals:
                     return deals[0].position_id
             except Exception:
                 pass
-        fallback = self._newest_ticket(ms, expected_volume)
+            time.sleep(0.15 * (attempt + 1))  # let deal history settle before the volume-matched
+        fallback = self._newest_ticket(ms, expected_volume)   # fallback (audit M3: no backoff before)
         self.log.append(f"⚠ ticket resolve fell back to newest-magic #{fallback} on {ms} "
                         f"(deal {getattr(res, 'deal', '?')} history lagged) — verify in reconcile")
         return fallback
@@ -414,6 +434,16 @@ class MT5Executor:
                 live = self._position_by_ticket(ms, ticket)
                 direction = "BUY" if (live is not None and live.type == 0) else "SELL"
                 new_stop = self._normalize_stop(mt5, ms, info, new_stop, direction)
+                # MONOTONIC guard (audit L2): never LOOSEN the broker stop. The trail only
+                # tightens, but normalize (or a future caller) could push the level the wrong
+                # way; a stop that moves away from price would weaken crash protection. If the
+                # new level is looser than the live broker sl, no-op (already protected).
+                cur = float(live.sl) if (live is not None and live.sl) else 0.0
+                if cur:
+                    loosens = (new_stop < cur) if direction == "BUY" else (new_stop > cur)
+                    if loosens:
+                        self.log.append(f"modify {symbol} #{ticket}: refused to loosen sl {cur}->{new_stop}")
+                        return True  # current (tighter) stop stands — protection intact
             except Exception:  # position read hiccup — fall back to digits-only rounding
                 digits = getattr(info, "digits", None)
                 if digits is not None:

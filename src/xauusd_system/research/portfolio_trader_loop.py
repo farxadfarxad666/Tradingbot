@@ -225,7 +225,16 @@ class PortfolioLiveTrader:
                 pass
         self.state.bot_track_since = since.isoformat()
         self.state.balance = self.bot_start_capital
+        # peak: on a RECOVERY (lost state file) reconstruct the true drawdown peak from the
+        # broker's realized-equity curve — seeding peak=notional would reset the trailing
+        # total kill-switch baseline to the drawn-down value and loosen it (audit B-M2).
         self.state.peak = self.bot_start_capital
+        if recovered:
+            try:
+                self.state.peak = max(self.bot_start_capital,
+                                      self.executor.bot_equity_peak(since, self.bot_start_capital))
+            except Exception:  # pragma: no cover - MT5 dependent; fall back to notional
+                pass
         self.state.day_start_balance = self.bot_start_capital
         self.state.day_start_equity = self.bot_start_capital
         self.state.day_pnl = 0.0

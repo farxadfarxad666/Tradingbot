@@ -242,10 +242,12 @@ class _AdoptExec:
         self._bot_realized = 0.0
         self._bot_floating = 0.0
         self._first_deal = None
+        self._peak_gain = 0.0   # high-water realized gain reconstructed from broker (B-M2)
     def account_balance(self): return 50_000.0
     def account_equity(self): return 50_000.0
     def bot_realized_pnl(self, since): return self._bot_realized   # only the bot's own P&L
     def bot_floating_pnl(self): return self._bot_floating
+    def bot_equity_peak(self, since, base): return base + self._peak_gain
     def first_bot_deal_time(self, lookback_days=365): return self._first_deal
     def open_tickets(self): return dict(self._pos)
     def our_symbol(self, ms): return {"JP225Cash": "JP225", "XAUUSD": "GOLD"}.get(ms)
@@ -325,6 +327,25 @@ def test_bot_transition_recovers_history_on_state_loss(tmp_path) -> None:
     tr._refresh_bot_equity(full=True)
     assert tr.state.balance == 48_000.0                          # 50k + (-2000) recovered drawdown
     assert "recovered" in events[0]
+
+
+def test_bot_transition_reconstructs_peak_on_recovery(tmp_path) -> None:
+    # audit B-M2: on a state-file loss the drawdown PEAK must be reconstructed from the
+    # broker (the bot peaked at +1500 before drawing down), not reset to notional — else
+    # the total kill-switch baseline is loosened.
+    from datetime import datetime, timezone
+    ex = _AdoptExec()
+    ex._first_deal = datetime(2026, 6, 14, tzinfo=timezone.utc)
+    ex._bot_realized = -2000.0     # currently -2000 (drawdown)
+    ex._peak_gain = 1500.0         # but it had peaked at +1500 earlier
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json", executor=ex)
+    tr.bot_start_capital = 50_000.0
+    tr._bot_transition(datetime(2026, 6, 24, tzinfo=timezone.utc), [])
+    assert tr.state.peak == 51_500.0      # reconstructed high-water, NOT 50_000 notional
+    tr._refresh_bot_equity(full=True)
+    assert tr.state.balance == 48_000.0   # 50k - 2000 realized
+    # total halt now measured from the REAL peak 51_500 (3.4k DD = 6.8%), not a loose 50k base
+    assert tr._halted() is False          # 6.8% < 10% (would be different off a 50k peak)
 
 
 def test_bot_start_capital_capped_at_account(tmp_path, monkeypatch) -> None:
