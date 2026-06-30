@@ -360,6 +360,7 @@ def _settings_html(cfg, saved: bool = False) -> str:
     Posts to /settings; the live trader reloads the config next cycle."""
     chk = "checked" if cfg.prop_mode else ""
     conv_chk = "checked" if cfg.conviction_sizing else ""
+    swap_chk = "checked" if cfg.model_swap else ""
     tr_sel = "selected" if cfg.prop_dd_type == "trailing" else ""
     st_sel = "selected" if cfg.prop_dd_type == "static" else ""
     syms = ", ".join(cfg.symbols)
@@ -416,7 +417,10 @@ button{{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 22
 <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;color:#cbd5e1;font-size:14px">
 <input type="checkbox" name="conviction_sizing" {conv_chk}> Размер по выравниванию таймфреймов (риск-нейтрально)</label>
 {row("Потолок выравнивания (cap)", "conviction_cap", cfg.conviction_cap, "", "1", hint="2–4; больше = сильнее перевес на согласованные сигналы (рекоменд. 3)")}
-<div style="color:#64748b;font-size:11px;margin-top:4px">Ставит БОЛЬШЕ когда D1+H4+H2+H1 в одну сторону, МЕНЬШЕ на одиночных сигналах. Средний риск тот же; hard-cap держит. OOS ≈ +15–20% доход/просадку.</div></div>
+<div style="color:#64748b;font-size:11px;margin-top:4px">Ставит БОЛЬШЕ когда D1+H4+H2+H1 в одну сторону, МЕНЬШЕ на одиночных сигналах. Средний риск тот же; hard-cap держит. OOS ≈ +15–20% доход/просадку.</div>
+<label style="display:flex;align-items:center;gap:8px;margin-top:12px;color:#cbd5e1;font-size:14px">
+<input type="checkbox" name="model_swap" {swap_chk}> Учитывать overnight swap в бэктесте</label>
+<div style="color:#64748b;font-size:11px;margin-top:4px">Выключи на своп-фри счёте — цифры дашборда станут твоими реальными (swap съедает ~28% эджа на многодневных трендах). На живую торговлю не влияет.</div></div>
 <div class="panel"><h2>Prop-фирма</h2>
 <label style="display:flex;align-items:center;gap:8px;margin-bottom:12px;color:#cbd5e1;font-size:14px">
 <input type="checkbox" name="prop_mode" {chk}> Режим prop-фирмы (kill-switch использует лимиты фирмы)</label>
@@ -501,6 +505,7 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
                     "symbols": [s.strip() for s in (g("symbols", "") or "").split(",") if s.strip()],
                     "conviction_sizing": g("conviction_sizing") is not None,  # checkbox absent = off
                     "conviction_cap": int(float(g("conviction_cap", 3))),
+                    "model_swap": g("model_swap") is not None,  # checkbox absent = swap-free
                     "prop_mode": g("prop_mode") is not None,  # checkbox absent = off
                     "prop_account_size": float(g("prop_account_size", 100000)),
                     "prop_dd_type": g("prop_dd_type", "trailing"),
