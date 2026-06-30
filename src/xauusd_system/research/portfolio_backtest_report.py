@@ -176,6 +176,14 @@ def build_report() -> dict:
         trades += instrument_trades(s, swap_table=tbl)
     trades = [t for t in trades if t.exit_time]
     trades.sort(key=lambda t: t.exit_time)
+    # conviction sizing (operator-toggled): scale each trade's R by the multi-TF-alignment
+    # weight so every curve below reflects what the live bot actually sizes (single source:
+    # portfolio._conviction_weights, the same causal rule _open uses).
+    if _cfg.conviction_sizing:
+        from xauusd_system.research.portfolio import _conviction_weights
+        cw = _conviction_weights(trades, _cfg.conviction_cap)
+        for t in trades:
+            t.r_multiple *= cw.get(id(t), 1.0)
 
     r_per_dollar = PER_TRADE * BASE  # $ per 1R, fixed base (non-compounded)
     raw = _walk(trades, r_per_dollar, kill=False)

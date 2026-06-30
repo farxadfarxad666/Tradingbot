@@ -72,6 +72,23 @@ def test_prop_mode_overrides_kill_limits(tmp_path) -> None:
     assert c2.effective_daily_stop_pct == 0.05 and c2.effective_total_stop_pct == 0.10
 
 
+def test_conviction_config_clamps_and_toggles(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    assert PortfolioConfig().conviction_sizing is False and PortfolioConfig().conviction_cap == 3
+    c = apply_updates({"conviction_sizing": True, "conviction_cap": 9}, path=p)
+    assert c.conviction_sizing is True and c.conviction_cap == 4   # clamped to 2-4
+    c2 = apply_updates({"conviction_cap": 1}, path=p)
+    assert c2.conviction_cap == 2
+
+
+def test_conviction_mult_is_risk_neutralish() -> None:
+    from xauusd_system.research.portfolio import conviction_mult
+    # cap<=1 disables; higher alignment => bigger; div keeps avg ~1 (1->down, 3->up)
+    assert conviction_mult(2, 1) == 1.0
+    assert conviction_mult(1, 3) < 1.0 < conviction_mult(3, 3)
+    assert conviction_mult(4, 3) == conviction_mult(3, 3)   # capped at 3
+
+
 def test_symbols_dedupe_upper_and_never_empty(tmp_path) -> None:
     p = tmp_path / "cfg.json"
     c = apply_updates({"symbols": ["gold", "GOLD", " btcusd "]}, path=p)
