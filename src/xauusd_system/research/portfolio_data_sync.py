@@ -156,7 +156,12 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
         _once()
         return
     while True:
-        _once()
+        try:
+            _once()
+        except Exception as exc:  # a transient DB/MT5 error must not kill the sync process
+            # (it fails SAFE for staleness — the heartbeat freezes and the trader gates
+            # after stale_seconds — but a hard outage from a soft blip is avoidable).
+            print(f"[sync] cycle error={type(exc).__name__}: {exc}", flush=True)
         time.sleep(args.loop)
 
 
