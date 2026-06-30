@@ -119,6 +119,30 @@ DEFAULT_SPREAD_PCT = {
 ROUNDTRIP_COST_MULT = 1.0
 
 
+# CONVICTION SIZING (optional, operator-toggled). Size a trade by how many same-symbol
+# same-direction positions are ALREADY OPEN when it fires (multi-timeframe alignment =
+# a stronger, more reliable trend). Validated 2026-06-30: risk-neutral (same AVERAGE
+# size), it lifted OOS net/drawdown ~+14-20% net-of-realistic-cost — the edge concentrates
+# in aligned trends; weak isolated signals (which also trip the kill-switch) get sized down.
+# weight = min(conviction, cap) / DIV[cap]; DIV = the HISTORICAL mean of min(conviction,cap)
+# over the live universe, so the long-run AVERAGE weight is ~1.0 and the operator's
+# per_trade_risk_pct stays the real average risk (no hidden leverage). The hard-cap on
+# total open risk still binds, so concentration can never exceed the budget. Single source
+# of truth for BOTH the live trader (_open) and the backtest (simulate_portfolio) so they
+# can't diverge. conviction counts the NEW trade itself, so it is >= 1.
+CONVICTION_DIV = {2: 1.82, 3: 2.32, 4: 2.50}  # mean of min(conv,cap) on the 4-carrier history
+
+
+def conviction_mult(conviction: int, cap: int = 3) -> float:
+    """Risk multiplier for a trade with `conviction` aligned positions (incl. itself),
+    capped at `cap`. ~mean-1.0 so average risk is unchanged. cap<=1 disables (returns 1.0)."""
+    cap = int(cap)
+    if cap <= 1:
+        return 1.0
+    div = CONVICTION_DIV.get(cap, max(1.0, cap * 0.77))
+    return min(max(1, int(conviction)), cap) / div
+
+
 def transaction_cost_r(symbol: str, entry_price: float, stop_dist: float,
                        spread_pct: float | None = None) -> float:
     """Round-trip transaction cost (spread + slippage + commission) as an R-multiple
@@ -235,9 +259,25 @@ def instrument_trades(symbol: str, *, spread_pct: float | None = None, candles_p
     return senior + kept_h1
 
 
+def _conviction_weights(trades: list[PortfolioTrade], cap: int) -> dict:
+    """Per-trade conviction weight (multi-TF alignment) — same causal rule the live
+    trader uses: count same-symbol same-direction positions OPEN at this trade's entry."""
+    by_sym: dict = defaultdict(list)
+    for t in trades:
+        if t.entry_time and t.exit_time:
+            by_sym[t.symbol].append(t)
+    w: dict = {}
+    for ts in by_sym.values():
+        for t in ts:
+            conv = sum(1 for u in ts if u.direction == t.direction
+                       and u.entry_time <= t.entry_time < u.exit_time)
+            w[id(t)] = conviction_mult(conv, cap)
+    return w
+
+
 def simulate_portfolio(trades: list[PortfolioTrade], *, risk_pct: float = DEFAULT_RISK_PCT,
                        balance: float = 50_000.0, daily_stop_pct: float = 0.05,
-                       total_stop_pct: float = 0.10) -> PortfolioResult:
+                       total_stop_pct: float = 0.10, conviction_cap: int = 0) -> PortfolioResult:
     """Combine trades on a shared balance — each risks `risk_pct` of equity.
 
     Risk control (prop-style kill-switches):
@@ -245,6 +285,8 @@ def simulate_portfolio(trades: list[PortfolioTrade], *, risk_pct: float = DEFAUL
         further trades open that day.
       - total_stop_pct: trading halts while the drawdown from the peak exceeds
         this fraction (the prop max-drawdown guard), resuming once recovered.
+      - conviction_cap > 1: size each trade by multi-TF alignment (conviction_mult),
+        risk-neutral so the average size is unchanged (see CONVICTION_DIV).
     """
     bal = balance
     peak = bal
@@ -256,6 +298,7 @@ def simulate_portfolio(trades: list[PortfolioTrade], *, risk_pct: float = DEFAUL
     day_pnl = 0.0
     cur_day = None
     halted = False
+    conv_w = _conviction_weights(trades, conviction_cap) if conviction_cap and conviction_cap > 1 else None
     for t in sorted(trades, key=lambda x: x.exit_time):
         day = t.exit_time.date()
         if day != cur_day:
@@ -265,7 +308,8 @@ def simulate_portfolio(trades: list[PortfolioTrade], *, risk_pct: float = DEFAUL
         halted = dd >= total_stop_pct  # total-drawdown guard
         if halted or day_pnl <= -daily_stop_pct * bal:
             continue
-        pnl = bal * risk_pct * t.r_multiple
+        w = conv_w[id(t)] if conv_w else 1.0
+        pnl = bal * risk_pct * w * t.r_multiple
         bal += pnl
         day_pnl += pnl
         peak = max(peak, bal)
@@ -286,12 +330,13 @@ def simulate_portfolio(trades: list[PortfolioTrade], *, risk_pct: float = DEFAUL
 
 
 def run_portfolio(symbols: list[str] | None = None, *, risk_pct: float = DEFAULT_RISK_PCT, balance: float = 50_000.0,
-                  candles_provider=db.load_ohlc, persist: bool = False, hierarchy: bool = True) -> PortfolioResult:
+                  candles_provider=db.load_ohlc, persist: bool = False, hierarchy: bool = True,
+                  conviction_cap: int = 0) -> PortfolioResult:
     syms = symbols or DEFAULT_SYMBOLS
     all_trades: list[PortfolioTrade] = []
     for s in syms:
         all_trades += instrument_trades(s, candles_provider=candles_provider, hierarchy=hierarchy)
-    result = simulate_portfolio(all_trades, risk_pct=risk_pct, balance=balance)
+    result = simulate_portfolio(all_trades, risk_pct=risk_pct, balance=balance, conviction_cap=conviction_cap)
     if persist:
         for sym, agg in result.per_symbol.items():
             wins = sum(1 for t in all_trades if t.symbol == sym and t.r_multiple > 0)

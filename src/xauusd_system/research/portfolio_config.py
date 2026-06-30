@@ -53,6 +53,9 @@ class PortfolioConfig:
     bot_start_capital: float = 50_000.0
     # --- instrument set ---
     symbols: tuple[str, ...] = _DEFAULT_SYMBOLS
+    # --- conviction sizing: size by multi-TF alignment, risk-neutral (off by default) ---
+    conviction_sizing: bool = False
+    conviction_cap: int = 3                  # alignment level at which size tops out (2-4)
     # --- prop-firm mode: when on, the kill-switch enforces the PROP limits instead ---
     prop_mode: bool = False
     prop_account_size: float = 100_000.0
@@ -119,6 +122,10 @@ def _sanitize(raw: dict) -> dict:
         out["prop_dd_type"] = out["prop_dd_type"] if out["prop_dd_type"] in ("trailing", "static") else "trailing"
     if "prop_mode" in out:
         out["prop_mode"] = bool(out["prop_mode"])
+    if "conviction_sizing" in out:
+        out["conviction_sizing"] = bool(out["conviction_sizing"])
+    if "conviction_cap" in out:
+        out["conviction_cap"] = int(_clamp(int(out["conviction_cap"]), 2, 4))
     if "symbols" in out:
         syms = [str(s).strip().upper() for s in out["symbols"] if str(s).strip()]
         out["symbols"] = tuple(dict.fromkeys(syms)) or _DEFAULT_SYMBOLS  # dedupe, never empty

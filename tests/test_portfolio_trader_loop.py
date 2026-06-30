@@ -533,6 +533,28 @@ def test_corrupt_state_quarantined(tmp_path) -> None:
     assert (tmp_path / "s.json.corrupt").exists()           # quarantined for inspection
 
 
+def test_conviction_sizing_scales_risk_by_alignment(tmp_path) -> None:
+    from xauusd_system.research.portfolio import conviction_mult
+    class _CaptureExec(_FakeExec):
+        def __init__(self, fixed_risk):
+            super().__init__(fixed_risk); self.risk_moneys = []
+        def lot_for(self, sym, entry, stop, risk_money, direction):
+            self.risk_moneys.append(risk_money); return 0.10
+    ex = _CaptureExec(fixed_risk=50.0)
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=50_000.0, state_path=tmp_path / "s.json",
+                             executor=ex, total_risk_budget=0.5, max_concurrent=10)
+    tr.conviction_sizing = True; tr.conviction_cap = 3; tr.risk_pct = 0.006
+    base = 50_000.0 * 0.006  # $300 per-trade before conviction
+    sig = {"direction": "BUY", "entry_price": 2000.0, "stop_loss": 1980.0, "atr": 10.0,
+           "bar_time": "2026-01-01T00:00:00+00:00"}
+    tr.state.positions["GOLD"] = {}
+    tr._open("GOLD", "daily_swing", tr.bricks["daily_swing"], sig, [])           # conviction=1 (alone)
+    tr._open("GOLD", "h4_swing", tr.bricks["h4_swing"], dict(sig), [])           # conviction=2 (aligned)
+    assert abs(ex.risk_moneys[0] - base * conviction_mult(1, 3)) < 1e-6          # sized DOWN when alone
+    assert abs(ex.risk_moneys[1] - base * conviction_mult(2, 3)) < 1e-6          # sized UP when aligned
+    assert ex.risk_moneys[1] > ex.risk_moneys[0]                                 # alignment => bigger
+
+
 def test_floating_persistent_failure_blocks_new_entries(tmp_path) -> None:
     # audit D-M3: after several consecutive floating-refresh failures the bot is blind to
     # a fresh floating loss — it must stop adding risk until floating refreshes.

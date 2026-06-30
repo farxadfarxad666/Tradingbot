@@ -23,7 +23,7 @@ from xauusd_system.indicators import ema
 from xauusd_system.research import db
 from xauusd_system.research.daily_swing import latest_entry_signal, resample_daily, resample_timeframe
 from xauusd_system.research.portfolio import (
-    DEFAULT_RISK_PCT, DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY, transaction_cost_r)
+    DEFAULT_RISK_PCT, DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY, conviction_mult, transaction_cost_r)
 from xauusd_system.research.portfolio_config import load_config
 from xauusd_system.research.swing_ensemble import Brick
 
@@ -131,6 +131,8 @@ class PortfolioLiveTrader:
         # annual kill-switch reset (H4) and selects static-vs-trailing total DD (M1)
         self.prop_mode = False
         self.prop_dd_type = "trailing"
+        self.conviction_sizing = False  # size by multi-TF alignment (operator-toggled)
+        self.conviction_cap = 3
         self._floating_fail = 0  # consecutive floating-refresh failures (D-M3 fail-safe)
         self.bricks = {b.name: b for b in (bricks or PORTFOLIO_LIBRARY)}
         self.state_path = Path(state_path)
@@ -192,6 +194,8 @@ class PortfolioLiveTrader:
         self.total_stop_pct = cfg.effective_total_stop_pct
         self.prop_mode = cfg.prop_mode
         self.prop_dd_type = cfg.prop_dd_type
+        self.conviction_sizing = cfg.conviction_sizing
+        self.conviction_cap = cfg.conviction_cap
         self.symbols = list(cfg.symbols)
         self.bot_start_capital = cfg.bot_start_capital
         # (F6) the bot's notional can't exceed the REAL account it trades in — cap a
@@ -529,6 +533,16 @@ class PortfolioLiveTrader:
         if self.executor is not None:  # live: place a real order with broker-side stop
             risk_money = self.state.balance * self.risk_pct
             direction = sig["direction"]
+            conv_note = ""
+            if self.conviction_sizing:
+                # size by multi-TF alignment: count same-direction same-symbol positions
+                # ALREADY open + this one (causal). risk-neutral mult (avg ~1); the hard-cap
+                # below still bounds total open risk, so concentration can't exceed budget.
+                opens = self.state.positions.get(sym, {})
+                conv = 1 + sum(1 for p in opens.values() if p.get("direction") == direction)
+                mult = conviction_mult(conv, self.conviction_cap)
+                risk_money *= mult
+                conv_note = f" conv={conv}x{mult:.2f}"
             lot = self.executor.lot_for(sym, entry, stop0, risk_money, direction)
             if not lot:
                 events.append(f"SKIP {sym}/{name}: lot sizing failed")
@@ -552,7 +566,7 @@ class PortfolioLiveTrader:
             pos["ticket"], pos["lot"], pos["entry_price"], pos["risk"] = (
                 res["ticket"], filled_lot, res["price"], filled_risk)
             events.append(f"OPEN {sym}/{name} {sig['direction']} {res['lot']}lot @ {res['price']:.2f} "
-                          f"risk ${actual_risk:.0f}" + (" [DRYRUN]" if res.get("dry_run") else ""))
+                          f"risk ${actual_risk:.0f}{conv_note}" + (" [DRYRUN]" if res.get("dry_run") else ""))
             self.state.positions[sym][name] = pos
             self.state.last_entry[f"{sym}/{name}"] = sig["bar_time"]
             self._save()  # persist the ticket immediately — a crash now must not orphan it
