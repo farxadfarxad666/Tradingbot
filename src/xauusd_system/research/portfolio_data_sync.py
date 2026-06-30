@@ -30,11 +30,12 @@ def sync_all(timeframes=("M15", "D1"), recent_bars: int = _RECENT_BARS) -> tuple
 
     Returns (report, freshness):
       report    = {symbol: {tf: rows_added}}
-      freshness = {symbol: last_ok_iso} — the sync wall-clock time we LAST
-                  successfully fetched M15 bars for that symbol. A symbol whose
-                  feed went quiet is simply absent from this map, so the trader
-                  can detect a single dead feed instead of trusting the global
-                  heartbeat (which stays green as long as ANY symbol synced).
+      freshness = {symbol: "time|close|volume"} — a liveness FINGERPRINT of the
+                  newest M15 bar. The caller marks a symbol fresh only when this
+                  fingerprint CHANGES vs the prior sync (a live feed always does;
+                  a frozen-but-still-returning feed repeats it), so a stuck quote
+                  is detected instead of trusted (audit H5). A symbol the terminal
+                  can't serve at all is simply absent from this map.
     Skips instruments without an mt5_symbol or that the terminal can't serve."""
     import MetaTrader5 as mt5  # lazy: only needed when syncing live
 
@@ -55,8 +56,15 @@ def sync_all(timeframes=("M15", "D1"), recent_bars: int = _RECENT_BARS) -> tuple
                     if rows is None or len(rows) == 0:
                         report[symbol][tf] = 0
                         continue
-                    if tf == "M15":  # M15 is what the live trader runs on — mark it fresh
-                        freshness[symbol] = datetime.now(timezone.utc).isoformat()
+                    if tf == "M15":
+                        # liveness FINGERPRINT of the newest M15 bar (time|close|volume).
+                        # A live feed changes it every sync (the forming bar's volume ticks
+                        # up / close moves); a FROZEN feed (stuck quote / lapsed subscription
+                        # still serving cached bars) REPEATS it. The trader stamps a symbol
+                        # fresh only when this CHANGES — not merely when rows come back, which
+                        # a stuck feed also does, defeating the per-symbol stale gate (H5).
+                        nb = rows[-1]
+                        freshness[symbol] = f"{int(nb['time'])}|{nb['close']}|{int(nb['tick_volume'])}"
                     before = conn.execute(
                         "SELECT count(*) FROM market.ohlc WHERE instrument_id=%s AND timeframe=%s", (iid, tf)
                     ).fetchone()[0]
@@ -107,27 +115,42 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - CLI
     args = p.parse_args(argv)
 
     def _once() -> None:
-        rep, fresh = sync_all()
+        rep, fresh = sync_all()  # fresh = {symbol: newest-bar fingerprint}
         now = datetime.now(timezone.utc)
+        nowiso = now.isoformat()
         added = sum(v for tfs in rep.values() for v in tfs.values())
         # heartbeat the trader reads to gate live entries on data freshness.
-        # per_symbol_ok carries each symbol's last successful M15 fetch so the trader
-        # can stale-gate ONE dead feed; carry forward prior entries so a symbol that
-        # fails a single sync ages out gradually rather than vanishing instantly.
+        # per_symbol_ok carries each symbol's last time its newest M15 bar ADVANCED (the
+        # fingerprint changed) — NOT merely that a fetch returned rows (a frozen feed also
+        # returns rows). A symbol whose bar didn't advance keeps its old timestamp so it
+        # ages out of the trader's stale gate; a single live feed no longer masks a frozen one.
         sp = Path(SYNC_STATUS_PATH)
         prior: dict = {}
         if sp.exists():
             try:
-                prior = (json.loads(sp.read_text(encoding="utf-8")) or {}).get("per_symbol_ok") or {}
+                prior = json.loads(sp.read_text(encoding="utf-8")) or {}
             except (OSError, json.JSONDecodeError):
                 prior = {}
-        per_symbol_ok = {**prior, **fresh}  # fresh fetches overwrite; stale ones keep their old ts
+        prior_fp = prior.get("last_fingerprint") or {}
+        per_symbol_ok = dict(prior.get("per_symbol_ok") or {})
+        last_fingerprint = dict(prior_fp)
+        advanced = []
+        for sym, fp in fresh.items():
+            if prior_fp.get(sym) != fp:  # newest bar changed -> feed is live -> mark fresh now
+                per_symbol_ok[sym] = nowiso
+                advanced.append(sym)
+            last_fingerprint[sym] = fp
+        # global heartbeat: only refresh updated_at when SOME feed advanced, so a TOTAL
+        # freeze (every feed stuck / all markets closed) ages the global gate out too,
+        # instead of a zero-fetch sync bumping the heartbeat green forever (M4).
+        updated_at = nowiso if advanced else (prior.get("updated_at") or nowiso)
         sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(json.dumps({"updated_at": now.isoformat(), "instruments": len(rep),
-                                  "bars_added": added, "per_symbol_ok": per_symbol_ok}, indent=2),
+        sp.write_text(json.dumps({"updated_at": updated_at, "instruments": len(rep),
+                                  "bars_added": added, "per_symbol_ok": per_symbol_ok,
+                                  "last_fingerprint": last_fingerprint}, indent=2),
                       encoding="utf-8")
         print(f"[{now.strftime('%H:%M:%S')}] synced {len(rep)} instruments, +{added} new bars "
-              f"(fresh M15: {sorted(fresh)})", flush=True)
+              f"(advanced M15: {sorted(advanced)})", flush=True)
 
     if args.loop <= 0:
         _once()

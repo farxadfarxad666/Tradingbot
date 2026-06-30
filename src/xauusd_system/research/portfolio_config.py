@@ -23,6 +23,12 @@ from pathlib import Path
 
 CONFIG_PATH = Path("data/runtime/portfolio_config.json")
 
+# Hard ceiling on the DERIVED total open-risk budget (per_trade x max_concurrent). The
+# per-field clamps below are safe in isolation, but their PRODUCT was unbounded — e.g.
+# 2% x 50 = 100% of balance in simultaneous open risk would pass validation (audit H3).
+# A combination exceeding this is scaled down (per_trade reduced) rather than accepted.
+MAX_TOTAL_RISK_BUDGET = 0.20
+
 # Defaults == the values the system shipped with (so behaviour is identical until the
 # operator changes something). These are the ONLY place the numbers live.
 _DEFAULT_SYMBOLS = ("GOLD", "BTCUSD", "NATGAS", "JP225")
@@ -116,6 +122,13 @@ def _sanitize(raw: dict) -> dict:
     if "symbols" in out:
         syms = [str(s).strip().upper() for s in out["symbols"] if str(s).strip()]
         out["symbols"] = tuple(dict.fromkeys(syms)) or _DEFAULT_SYMBOLS  # dedupe, never empty
+    # cross-field guard (H3): cap the DERIVED budget = per_trade x max_concurrent. When
+    # both are present and their product exceeds the ceiling, scale per_trade DOWN so the
+    # aggregate open-risk budget can never exceed MAX_TOTAL_RISK_BUDGET, whatever the combo.
+    if "per_trade_risk_pct" in out and "max_concurrent" in out:
+        mc = int(out["max_concurrent"]) or 1
+        if out["per_trade_risk_pct"] * mc > MAX_TOTAL_RISK_BUDGET:
+            out["per_trade_risk_pct"] = _clamp(MAX_TOTAL_RISK_BUDGET / mc, 0.0005, 0.02)
     return out
 
 

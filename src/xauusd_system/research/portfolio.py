@@ -79,6 +79,12 @@ RISK_SIZING_PROVENANCE = {
     "honest_forward_cagr_pct": "5-12 (trend) / ~0 or negative (chop)",
     "return_cagr_pct": 24.9,   # realistic-cost backtest @0.60% on the favorable window — see honest_caveat
     "owner_confirmed": "2026-06-22",
+    # audit 2026-06-30: the backtest trailing exit was corrected to remove intrabar
+    # look-ahead (the stop is now tested against PRIOR bars before being ratcheted by the
+    # current bar's extreme — see daily_swing.run_daily_swing). On the deployed 5xATR-trail
+    # config this changed the result by $0 (verified: identical net/DD/trades), so these
+    # numbers stand — but exits are now honest (no high-then-test-low optimism).
+    "exit_model": "no intrabar look-ahead (audit H8, 2026-06-30); numbers unchanged on 5xATR trail",
 }
 
 # Live exposure caps (operational) — the single source the supervisor and dashboard

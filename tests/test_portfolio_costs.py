@@ -14,6 +14,13 @@ def test_count_nights_triple_weekday() -> None:
     assert n == 4
 
 
+def test_count_nights_skips_weekend(tmp_path=None) -> None:
+    # audit M6: Mon 2026-01-05 -> next Mon 2026-01-12 must NOT charge Sat/Sun. Weekday
+    # nights Tue,Wed(x3),Thu,Fri,Mon = 1+3+1+1+1 = 7 (the old model gave 9: 7 calendar +2).
+    n = count_nights(datetime(2026, 1, 5), datetime(2026, 1, 12), roll3=3)
+    assert n == 7
+
+
 def test_swap_r_points_mode() -> None:
     e = {"long": -90.0, "short": 10.0, "mode": 1, "point": 0.01, "tick_size": 0.01, "tick_value": 1.0, "roll3": 3}
     # Mon->Tue = 1 night, no Wed: swap_r = -90 * 1 * 0.01 / 200 = -0.0045
