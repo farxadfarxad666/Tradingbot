@@ -296,10 +296,18 @@ class MT5Executor:
             if last is not None and last.retcode in done:
                 filled = float(last.volume) if getattr(last, "volume", 0) else float(lot)
                 ticket = self._position_ticket(last, ms, expected_volume=filled)
+                fill_px = float(last.price)
+                if not fill_px and ticket:  # some brokers return price=0 on the result for
+                    try:                    # index CFDs — use the broker's ACTUAL fill price
+                        p = self._position_by_ticket(ms, ticket)  # so the ledger entry isn't 0
+                        if p is not None:
+                            fill_px = float(p.price_open)
+                    except Exception:  # pragma: no cover - MT5 dependent
+                        pass
                 tag = " PARTIAL" if last.retcode != mt5.TRADE_RETCODE_DONE else ""
-                self.log.append(f"OPEN{tag} {symbol}/{ms} {direction} {filled}lot @ {last.price:.2f} "
+                self.log.append(f"OPEN{tag} {symbol}/{ms} {direction} {filled}lot @ {fill_px:.2f} "
                                 f"sl {stop_price:.2f} #{ticket}")
-                return {"dry_run": False, "ticket": ticket, "price": float(last.price), "lot": filled}
+                return {"dry_run": False, "ticket": ticket, "price": fill_px, "lot": filled}
             if last is None or last.retcode not in self._retry_codes(mt5):
                 break  # non-retryable failure
         self.log.append(f"open {symbol} FAILED retcode={getattr(last,'retcode',None)} {mt5.last_error()}")
