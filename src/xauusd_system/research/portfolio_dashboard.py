@@ -361,6 +361,7 @@ def _settings_html(cfg, saved: bool = False) -> str:
     chk = "checked" if cfg.prop_mode else ""
     conv_chk = "checked" if cfg.conviction_sizing else ""
     swap_chk = "checked" if cfg.model_swap else ""
+    derisk_chk = "checked" if cfg.derisk_enabled else ""
     tr_sel = "selected" if cfg.prop_dd_type == "trailing" else ""
     st_sel = "selected" if cfg.prop_dd_type == "static" else ""
     syms = ", ".join(cfg.symbols)
@@ -421,6 +422,14 @@ button{{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 22
 <label style="display:flex;align-items:center;gap:8px;margin-top:12px;color:#cbd5e1;font-size:14px">
 <input type="checkbox" name="model_swap" {swap_chk}> Учитывать overnight swap в бэктесте</label>
 <div style="color:#64748b;font-size:11px;margin-top:4px">Выключи на своп-фри счёте — цифры дашборда станут твоими реальными (swap съедает ~28% эджа на многодневных трендах). На живую торговлю не влияет.</div></div>
+<div class="panel"><h2>De-risk у пола (prop-защита)</h2>
+<label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;color:#cbd5e1;font-size:14px">
+<input type="checkbox" name="derisk_enabled" {derisk_chk}> Резать размер при просадке от старта</label>
+<div class="grid">
+{row("Порог просадки от старта", "derisk_floor_pct", round(cfg.derisk_floor_pct*100,1), "%", "0.5", hint="2–9%; при этой просадке размер режется")}
+{row("Множитель размера", "derisk_mult", round(cfg.derisk_mult,2), "x", "0.05", hint="0.1–1.0; напр. 0.4 = 40% размера")}
+</div>
+<div style="color:#64748b;font-size:11px;margin-top:4px">Когда счёт близко к 10%-полу, режет размер → меньше шанс слить челлендж. Валидировано: 0.8%+de-risk = 55% pass / 11% fail (лучше фикс 0.6%).</div></div>
 <div class="panel"><h2>Prop-фирма</h2>
 <label style="display:flex;align-items:center;gap:8px;margin-bottom:12px;color:#cbd5e1;font-size:14px">
 <input type="checkbox" name="prop_mode" {chk}> Режим prop-фирмы (kill-switch использует лимиты фирмы)</label>
@@ -506,6 +515,9 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
                     "conviction_sizing": g("conviction_sizing") is not None,  # checkbox absent = off
                     "conviction_cap": int(float(g("conviction_cap", 3))),
                     "model_swap": g("model_swap") is not None,  # checkbox absent = swap-free
+                    "derisk_enabled": g("derisk_enabled") is not None,  # checkbox absent = off
+                    "derisk_floor_pct": float(g("derisk_floor_pct", 6)) / 100.0,
+                    "derisk_mult": float(g("derisk_mult", 0.4)),
                     "prop_mode": g("prop_mode") is not None,  # checkbox absent = off
                     "prop_account_size": float(g("prop_account_size", 100000)),
                     "prop_dd_type": g("prop_dd_type", "trailing"),
