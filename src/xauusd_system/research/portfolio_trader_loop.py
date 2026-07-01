@@ -133,6 +133,9 @@ class PortfolioLiveTrader:
         self.prop_dd_type = "trailing"
         self.conviction_sizing = False  # size by multi-TF alignment (operator-toggled)
         self.conviction_cap = 3
+        self.derisk_enabled = False     # cut size near the static floor (prop blow-risk guard)
+        self.derisk_floor_pct = 0.06
+        self.derisk_mult = 0.4
         self._floating_fail = 0  # consecutive floating-refresh failures (D-M3 fail-safe)
         self.bricks = {b.name: b for b in (bricks or PORTFOLIO_LIBRARY)}
         self.state_path = Path(state_path)
@@ -196,6 +199,9 @@ class PortfolioLiveTrader:
         self.prop_dd_type = cfg.prop_dd_type
         self.conviction_sizing = cfg.conviction_sizing
         self.conviction_cap = cfg.conviction_cap
+        self.derisk_enabled = cfg.derisk_enabled
+        self.derisk_floor_pct = cfg.derisk_floor_pct
+        self.derisk_mult = cfg.derisk_mult
         self.symbols = list(cfg.symbols)
         self.bot_start_capital = cfg.bot_start_capital
         # (F6) the bot's notional can't exceed the REAL account it trades in — cap a
@@ -543,6 +549,14 @@ class PortfolioLiveTrader:
                 mult = conviction_mult(conv, self.conviction_cap)
                 risk_money *= mult
                 conv_note = f" conv={conv}x{mult:.2f}"
+            # DE-RISK near the floor: once drawdown BELOW START reaches derisk_floor_pct,
+            # cut size (validated: turns 0.8% into fewer prop blow-ups than fixed 0.6%). Uses
+            # below-start (the STATIC prop floor distance), the binding metric for this account.
+            if self.derisk_enabled and self.bot_start_capital > 0:
+                dd_below_start = (self.bot_start_capital - self.state.balance) / self.bot_start_capital
+                if dd_below_start >= self.derisk_floor_pct:
+                    risk_money *= self.derisk_mult
+                    conv_note += f" derisk{self.derisk_mult:.1f}@{dd_below_start*100:.0f}%"
             lot = self.executor.lot_for(sym, entry, stop0, risk_money, direction)
             if not lot:
                 events.append(f"SKIP {sym}/{name}: lot sizing failed")

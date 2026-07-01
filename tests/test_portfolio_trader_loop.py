@@ -555,6 +555,29 @@ def test_conviction_sizing_scales_risk_by_alignment(tmp_path) -> None:
     assert ex.risk_moneys[1] > ex.risk_moneys[0]                                 # alignment => bigger
 
 
+def test_derisk_cuts_size_near_floor(tmp_path) -> None:
+    class _CaptureExec(_FakeExec):
+        def __init__(self, fixed_risk):
+            super().__init__(fixed_risk); self.risk_moneys = []
+        def lot_for(self, sym, entry, stop, risk_money, direction):
+            self.risk_moneys.append(risk_money); return 0.10
+    ex = _CaptureExec(fixed_risk=50.0)
+    tr = PortfolioLiveTrader(symbols=["GOLD"], balance=100_000.0, state_path=tmp_path / "s.json",
+                             executor=ex, total_risk_budget=0.5, max_concurrent=10)
+    tr.risk_pct = 0.008; tr.conviction_sizing = False
+    tr.derisk_enabled = True; tr.derisk_floor_pct = 0.06; tr.derisk_mult = 0.4
+    tr.bot_start_capital = 100_000.0
+    sig = {"direction": "BUY", "entry_price": 2000.0, "stop_loss": 1980.0, "atr": 10.0,
+           "bar_time": "2026-01-01T00:00:00+00:00"}
+    tr.state.balance = 98_000.0; tr.state.positions["GOLD"] = {}     # 2% below start -> full size
+    tr._open("GOLD", "daily_swing", tr.bricks["daily_swing"], sig, [])
+    tr.state.balance = 93_000.0; tr.state.positions["GOLD"] = {}     # 7% below start (>=6%) -> cut
+    tr._open("GOLD", "h4_swing", tr.bricks["h4_swing"], dict(sig), [])
+    assert abs(ex.risk_moneys[0] - 98_000.0 * 0.008) < 1e-6              # full
+    assert abs(ex.risk_moneys[1] - 93_000.0 * 0.008 * 0.4) < 1e-6       # de-risked 0.4x
+    assert ex.risk_moneys[1] < ex.risk_moneys[0]
+
+
 def test_floating_persistent_failure_blocks_new_entries(tmp_path) -> None:
     # audit D-M3: after several consecutive floating-refresh failures the bot is blind to
     # a fresh floating loss — it must stop adding risk until floating refreshes.

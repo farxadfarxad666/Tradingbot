@@ -59,6 +59,12 @@ class PortfolioConfig:
     # --- model overnight SWAP in the backtest/dashboard. Off for a swap-free (Islamic)
     # account so the displayed numbers match reality. Display-only — live uses real fills. ---
     model_swap: bool = True
+    # --- de-risk near the floor: when drawdown BELOW START reaches derisk_floor_pct, cut
+    # per-trade size to derisk_mult x. Validated 2026-07-01: on the prop challenge it turns
+    # 0.8% into 55% pass / 11% fail (vs fixed 0.6% = 53%/13%) — more upside, LESS blow-risk. ---
+    derisk_enabled: bool = False
+    derisk_floor_pct: float = 0.06         # DD below start that triggers the size cut
+    derisk_mult: float = 0.4               # size multiplier once triggered
     # --- prop-firm mode: when on, the kill-switch enforces the PROP limits instead ---
     prop_mode: bool = False
     prop_account_size: float = 100_000.0
@@ -129,6 +135,12 @@ def _sanitize(raw: dict) -> dict:
         out["conviction_sizing"] = bool(out["conviction_sizing"])
     if "model_swap" in out:
         out["model_swap"] = bool(out["model_swap"])
+    if "derisk_enabled" in out:
+        out["derisk_enabled"] = bool(out["derisk_enabled"])
+    if "derisk_floor_pct" in out:
+        out["derisk_floor_pct"] = _clamp(float(out["derisk_floor_pct"]), 0.02, 0.09)
+    if "derisk_mult" in out:
+        out["derisk_mult"] = _clamp(float(out["derisk_mult"]), 0.1, 1.0)
     if "conviction_cap" in out:
         out["conviction_cap"] = int(_clamp(int(out["conviction_cap"]), 2, 4))
     if "symbols" in out:

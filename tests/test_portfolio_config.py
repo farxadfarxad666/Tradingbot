@@ -81,6 +81,13 @@ def test_conviction_config_clamps_and_toggles(tmp_path) -> None:
     assert c2.conviction_cap == 2
 
 
+def test_derisk_config_clamps(tmp_path) -> None:
+    p = tmp_path / "cfg.json"
+    assert PortfolioConfig().derisk_enabled is False
+    c = apply_updates({"derisk_enabled": True, "derisk_floor_pct": 0.5, "derisk_mult": 5.0}, path=p)
+    assert c.derisk_enabled is True and c.derisk_floor_pct == 0.09 and c.derisk_mult == 1.0  # clamped
+
+
 def test_model_swap_toggle(tmp_path) -> None:
     p = tmp_path / "cfg.json"
     assert PortfolioConfig().model_swap is True              # default: model swap
