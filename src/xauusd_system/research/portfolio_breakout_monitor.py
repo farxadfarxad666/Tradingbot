@@ -23,16 +23,24 @@ from xauusd_system.research.portfolio import DEFAULT_SYMBOLS, PORTFOLIO_LIBRARY
 from xauusd_system.research.portfolio_trader_loop import _regime
 
 
-def proximity_report(symbols=None, bricks=None) -> list[dict]:
+def proximity_report(symbols=None, bricks=None, *, candles_provider=db.load_ohlc,
+                     max_age_hours: float = 72.0) -> list[dict]:
     symbols = symbols or DEFAULT_SYMBOLS
     bricks = bricks or PORTFOLIO_LIBRARY
+    now = datetime.now(timezone.utc)
     rows: list[dict] = []
     for sym in symbols:
         try:
-            m15 = db.load_ohlc(sym, "M15")
+            m15 = candles_provider(sym, "M15")
         except Exception:
             continue
         if len(m15) < 5000:
+            continue
+        # HIDE dead feeds: a symbol whose newest DB bar is older than max_age_hours is
+        # not tradable here (broker dropped it / sync dead) — its levels would be a
+        # frozen snapshot masquerading as live (e.g. NATGAS after the broker switch).
+        # 72h passes a normal weekend gap; a weekday-dead feed ages out and disappears.
+        if (now - m15[-1].time).total_seconds() > max_age_hours * 3600:
             continue
         regime = _regime(m15)
         for b in bricks:
