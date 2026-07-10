@@ -164,6 +164,20 @@ PORTFOLIO_LIBRARY = list(SENSITIVE_LIBRARY) + [
 
 _SENIOR = {"daily_swing": "D1", "h4_swing": "H4", "h2_swing": "H2"}
 
+# SwingTrade.entry_time is the resample-bucket START, but the signal only EXISTS at the
+# bucket's END (bar close) — a D1 breakout confirming at 23:59 is stamped 00:00. Any
+# cross-timeframe comparison must therefore shift each trade to its availability time
+# (entry_time + bar length), or a same-day D1 signal would "confirm" an H1 entry fired
+# hours BEFORE the D1 bar closed — up to 24h of look-ahead (audit 2026-07-02). The live
+# trader is naturally causal (it only sees open positions), so this fix aligns the
+# backtest's hierarchy/conviction with what live can actually know.
+_TF_HOURS = {"D1": 24, "H4": 4, "H2": 2, "H1": 1}
+
+
+def _avail(t: "PortfolioTrade") -> datetime:
+    """Moment the trade's entry signal became knowable (its entry bar's close)."""
+    return t.entry_time + timedelta(hours=_TF_HOURS.get(t.timeframe, 1))
+
 
 @dataclass
 class PortfolioTrade:
@@ -243,25 +257,31 @@ def instrument_trades(symbol: str, *, spread_pct: float | None = None, candles_p
     if not hierarchy:
         return senior + [pt for _, pt in h1]
 
-    # H1 confirms a senior trend: keep an H1 entry only if a senior trade is
-    # active (entry <= H1 entry <= exit) in the same direction at that moment.
-    intervals = sorted((s.entry_time, s.exit_time, s.direction) for s in senior if s.entry_time)
+    # H1 confirms a senior trend: keep an H1 entry only if a senior trade is active in
+    # the same direction WHEN THE H1 SIGNAL EXISTS. Causal on both sides (audit
+    # 2026-07-02): the senior counts from its bar CLOSE (_avail), not its bucket start,
+    # and only while its exit bar has not begun (exit_time > query is "definitely still
+    # open"; the exit bar itself is ambiguous intrabar — treated as closed, conservative).
+    intervals = sorted((_avail(s), s.exit_time, s.direction) for s in senior if s.entry_time)
     starts = [iv[0] for iv in intervals]
 
-    def senior_active(ts: datetime, direction: str) -> bool:
-        idx = bisect_right(starts, ts)
+    def senior_active(query: datetime, direction: str) -> bool:
+        idx = bisect_right(starts, query)
         for s, e, dr in reversed(intervals[:idx]):
-            if e >= ts and dr == direction:
+            if e > query and dr == direction:
                 return True
         return False
 
-    kept_h1 = [pt for ts, pt in h1 if senior_active(ts, pt.direction)]
+    kept_h1 = [pt for _, pt in h1 if senior_active(_avail(pt), pt.direction)]
     return senior + kept_h1
 
 
 def _conviction_weights(trades: list[PortfolioTrade], cap: int) -> dict:
     """Per-trade conviction weight (multi-TF alignment) — same causal rule the live
-    trader uses: count same-symbol same-direction positions OPEN at this trade's entry."""
+    trader uses: count same-symbol same-direction positions OPEN at this trade's entry.
+    Compared on availability times (_avail = bar close), not bucket starts — a senior
+    whose bar has not closed yet is NOT an open position live and must not count
+    (audit 2026-07-02). A trade always counts itself (u is t), so conv >= 1."""
     by_sym: dict = defaultdict(list)
     for t in trades:
         if t.entry_time and t.exit_time:
@@ -269,8 +289,9 @@ def _conviction_weights(trades: list[PortfolioTrade], cap: int) -> dict:
     w: dict = {}
     for ts in by_sym.values():
         for t in ts:
+            ta = _avail(t)
             conv = sum(1 for u in ts if u.direction == t.direction
-                       and u.entry_time <= t.entry_time < u.exit_time)
+                       and _avail(u) <= ta and u.exit_time > ta)
             w[id(t)] = conviction_mult(conv, cap)
     return w
 
