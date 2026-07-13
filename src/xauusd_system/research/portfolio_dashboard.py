@@ -332,18 +332,18 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <tr><th>Месяц</th><th style="text-align:right">P&L (реализованный)</th></tr>
 {pnl_rows}
 <tr style="border-top:2px solid #475569"><td style="font-weight:700">ИТОГО</td><td style="text-align:right;font-weight:700;color:{pnl_total_col}">${pnl_total:+,.2f}</td></tr></table>
-<div style="color:#64748b;font-size:11px;margin-top:6px">Только сделки этого бота (magic 770001), из истории MT5: profit + swap + комиссия. Легаси gold (magic 260427) не входит. С запуска 2026-06-14.</div></div>
+<div style="color:#64748b;font-size:11px;margin-top:6px">Только сделки этого бота (magic 770001), из истории ТЕКУЩЕГО MT5-счёта: profit + swap + комиссия. Легаси gold (magic 260427) не входит.</div></div>
 
 <div class="panel" style="border-left:3px solid #16a34a"><h2>📅 Реальные результаты бота по годам</h2><table>
 <tr><th>Год</th><th style="text-align:right">P&L (реализ.)</th><th style="text-align:right">макс просадка</th></tr>
 {year_rows}</table>
-<div style="color:#64748b;font-size:11px;margin-top:6px">Реальные сделки бота (magic 770001). Просадка = макс падение кумулятивной прибыли внутри года (% от $50k). Реальные данные — бот живёт с 2026-06-14, поэтому пока только текущий год.</div></div>
+<div style="color:#64748b;font-size:11px;margin-top:6px">Реальные сделки бота (magic 770001) на текущем счёте. Просадка = макс падение кумулятивной прибыли внутри года (% от notional бота).</div></div>
 
 <div class="panel"><h2>⚙️ Конфигурация</h2>
 <div>{''.join(f'<span class="chip">{x}</span>' for x in DEFAULT_SYMBOLS)}</div>
-<div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% по equity/плавающему / всего −{TOTAL_LIMIT_PCT:.0f}% (годовой сброс) · стопы на брокере · трейлинг 5×ATR</div>
-<div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку, выбран {RISK_SIZING_PROVENANCE['chosen_date']}. Источник: <code>portfolio.PER_TRADE_RISK_PCT</code>.</div>
-<div style="margin-top:6px;color:#fdba74;font-size:11px;line-height:1.5">🎯 <b>Честное ожидание (не цифры бэктеста):</b> ~{RISK_SIZING_PROVENANCE.get('honest_forward_cagr_pct','5-12')}%/год, реальная просадка ~11-15% (peak-to-trough), шанс &gt;10% DD за год ~15-25%. Бэктест ~25% — удачное окно 2022-26. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
+<div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% по equity/плавающему / всего −{TOTAL_LIMIT_PCT:.0f}% (в prop-режиме static — без годового сброса) · стопы на брокере · трейлинг 5×ATR</div>
+<div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку — из <code>portfolio_config.json</code> (правится в /settings); обоснование выбора ({RISK_SIZING_PROVENANCE['chosen_date']}) — на /backtest.</div>
+<div style="margin-top:6px;color:#fdba74;font-size:11px;line-height:1.5">🎯 <b>Честное ожидание (не цифры бэктеста):</b> ~{RISK_SIZING_PROVENANCE.get('honest_forward_cagr_pct','?')}%/год · худшая историческая просадка ~{RISK_SIZING_PROVENANCE.get('expected_real_dd_pct','?')}% (static-флор, derisk не учтён — запас больше). Бэктест ~{RISK_SIZING_PROVENANCE.get('return_cagr_pct','?')}% — удачное окно 2022-26. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
 </div>
 </body></html>"""
 

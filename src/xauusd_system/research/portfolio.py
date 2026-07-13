@@ -41,50 +41,41 @@ from xauusd_system.research.unified_swing_trader import SENSITIVE_LIBRARY
 DEFAULT_SYMBOLS = ["GOLD", "BTCUSD", "NATGAS", "JP225"]
 
 # ---------------------------------------------------------------------------
-# RISK SIZING — per-trade risk = 0.60%. PROVENANCE (so any audit knows the WHY):
-# Re-chosen 2026-06-22 after the realistic-cost analysis. The 0.80% picked 2026-06-17
-# was sized on an OPTIMISTIC cost model (a single one-way spread). Under realistic
-# round-trip cost (spread + slippage + commission) 0.80% breaches the −10% annual
-# kill-switch in 2022/2024/2025 — forfeiting those years down to ~12%/yr. Sizing DOWN
-# to 0.60% trips the kill only in 2022, recovering to ~25%/yr at ~the same drawdown —
-# MORE money at LOWER risk. Realistic-cost DD by per-trade size (below-baseline metric,
-# annual+daily kill):
-#     0.40% -> 9.7% DD  (~18%/yr, no kill)      0.60% -> 10.5% DD (~25%/yr, 2022 kill) <-- CHOSEN
-#     0.80% -> 10.8% DD (~12%/yr, 3 kill-years)
-# 0.60% is the realistic-optimal: most return for the drawdown. The forward edge is
-# still UNPROVEN (~1 week live) — this is a forward-test size, not a scaled bet.
-# Machine-readable copy in RISK_SIZING_PROVENANCE. Owner confirmed 2026-06-22.
+# RISK SIZING — the LIVE per-trade size lives in portfolio_config.json (operator-
+# editable on the dashboard /settings, hot-reloaded by the trader every cycle); the
+# constant below is only the paper/backtest DEFAULT seed. The operator's CURRENT
+# choice and its audit trail are in RISK_SIZING_PROVENANCE.
 PER_TRADE_RISK_PCT = 0.006
-DEFAULT_RISK_PCT = PER_TRADE_RISK_PCT  # paper/backtest default == live per-trade size
+DEFAULT_RISK_PCT = PER_TRADE_RISK_PCT  # paper/backtest default seed — NOT the live size
 
 RISK_SIZING_PROVENANCE = {
-    "per_trade_risk_pct": PER_TRADE_RISK_PCT,
-    "chosen_date": "2026-06-22",
-    "basis": "realistic-cost risk-size sweep: 0.80% trips the annual kill 3 years; 0.60% is the optimum",
+    "per_trade_risk_pct": 0.0012,
+    "chosen_date": "2026-07-11",
+    "basis": ("survive-all-history sweep under the prop STATIC −10% floor (causal backtest "
+              "after the 2026-07-11 look-ahead fix, ×3.5 realistic cost, conviction cap 4): "
+              "0.12% is the largest size whose worst 2022-2026 trough stays clear of the floor"),
     "data_window": "2022-2026 (DB span — a FAVORABLE gold/BTC trend regime, not full cycle)",
-    "expected_real_dd_pct": 10.5,  # 0.60% realistic-cost BELOW-BASELINE metric (see dd_metric)
-    "annual_dd_limit_pct": 10.0,
-    "dd_by_size_pct": {0.40: 9.7, 0.60: 10.5, 0.80: 10.8},  # realistic-cost below-baseline DD
-    "dd_metric": "below year-start baseline w/ annual reset — NOT trailing peak-to-trough",
+    "expected_real_dd_pct": 8.6,   # worst full-history trough at 0.12% (raw; ~7% with de-risk)
+    "annual_dd_limit_pct": 10.0,   # prop STATIC floor from start — no annual reset in prop mode
+    "dd_by_size_pct": {0.08: 5.8, 0.10: 7.2, 0.12: 8.6, 0.15: 10.6},  # static-floor troughs, full 4.3y run
+    "dd_metric": ("worst trough BELOW START over the full 2022-2026 one-account run "
+                  "(STATIC prop floor, month-end granularity) — NOT annual-reset"),
     "honest_caveat": (
-        "10.5% is the below-baseline metric, NOT peak-to-trough — the real max swing at "
-        "0.60% is plausibly 11-15%. The DB window (2022-2026) is the single most favorable "
-        "4-yr slice in 12 years: on the full 11.6yr daily history GOLD makes only ~+1.5R/yr "
-        "and this strategy BLEEDS in a multi-year chop (every year negative). ~25%/yr is a "
-        "trend-regime artifact, NOT a forward guarantee — honest forward expectation ~5-12%/yr "
-        "and ~0/negative in a chop year. 0.60% beats 0.80% because under realistic costs 0.80% "
-        "trips the −10% kill in 3 years (->12%/yr) while 0.60% trips only 2022 (->25%/yr) at the "
-        "same drawdown. The forward edge is still UNPROVEN (~1 week live). Owner confirmed 0.60% "
-        "as a forward-test size understanding all this (2026-06-22)."),
-    "honest_forward_cagr_pct": "5-12 (trend) / ~0 or negative (chop)",
-    "return_cagr_pct": 24.9,   # realistic-cost backtest @0.60% on the favorable window — see honest_caveat
-    "owner_confirmed": "2026-06-22",
-    # audit 2026-06-30: the backtest trailing exit was corrected to remove intrabar
-    # look-ahead (the stop is now tested against PRIOR bars before being ratcheted by the
-    # current bar's extreme — see daily_swing.run_daily_swing). On the deployed 5xATR-trail
-    # config this changed the result by $0 (verified: identical net/DD/trades), so these
-    # numbers stand — but exits are now honest (no high-then-test-low optimism).
-    "exit_model": "no intrabar look-ahead (audit H8, 2026-06-30); numbers unchanged on 5xATR trail",
+        "8.6% is the worst trough of the whole 2022-2026 run at 0.12% (static-floor framing); "
+        "the live de-risk cut (×0.4 below −5%) is NOT modelled and only adds margin. The DB "
+        "window is the single most favorable 4-yr slice in 12 years: on the full 11.6yr daily "
+        "history GOLD makes only ~+1.5R/yr and this strategy BLEEDS in a multi-year chop. "
+        "~14%/yr backtest at 0.12% is a trend-regime artifact, NOT a forward guarantee — honest "
+        "forward expectation ~6-8%/yr and ~0/negative in a chop year. Size + conviction cap 4 "
+        "were selected 2026-07-11 on the causal (look-ahead-fixed) pipeline; 0.15% breaches the "
+        "static floor in 2022, which is why 0.12% is the ceiling. The forward edge is still "
+        "UNPROVEN — zero closed trades on the current account (tracked since 2026-07-09)."),
+    "honest_forward_cagr_pct": "6-8 (conservative) / ~0 or negative (chop)",
+    "return_cagr_pct": 14.0,   # causal backtest @0.12% cap4 on the favorable window — see honest_caveat
+    "owner_confirmed": "2026-07-11",
+    # exits: intrabar look-ahead removed 2026-06-30 (audit H8); hierarchy + conviction made
+    # causal 2026-07-11 (bar-close availability — see _avail). Both fixes are in these numbers.
+    "exit_model": "no intrabar look-ahead (H8) + causal hierarchy/conviction (2026-07-11)",
 }
 
 # Live exposure caps (operational) — the single source the supervisor and dashboard
