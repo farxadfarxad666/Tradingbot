@@ -1,426 +1,175 @@
-# XAUUSD Trading System
+# Portfolio Swing Trading System
 
-Multi-agent architecture for XAUUSD/GOLD on XM MT5.
+Trend-following swing portfolio on MT5, trading real money on a prop account.
+One validated edge — breakout-in-trend with a wide ATR trailing stop — run across
+multiple uncorrelated instruments and timeframes from a single supervised process stack.
 
-Current scope:
+Instruments (operator-configurable): **GOLD, BTCUSD, NATGAS, JP225**.
+All bot orders carry magic `770001`; anything else on the account is ignored.
 
-- Technical agent.
-- Fundamental agent.
-- Political/geopolitical risk agent.
-- AI technical agent.
-- AI fundamental agent.
-- AI macro-political/news agent.
-- Persistent trading knowledge base from local study notes.
-- Signal aggregator.
-- Risk engine.
-- Execution engine with guarded MT5 live-order path through `trader_loop`.
-- FastAPI agent server.
-- MT5 connector wrapper for account snapshots, positions, order send, and history reconciliation.
+## Architecture
 
-Default direct API analysis is non-ordering. Real orders are sent only by the supervised trader loops when live execution is explicitly enabled and every risk gate passes.
+```
+XAUUSD Trading Supervisor (Windows scheduled task, at logon)
+└── python -m xauusd_system.research.portfolio_supervisor
+    ├── portfolio_data_sync      # MT5 -> Postgres M15/D1 upsert, every 300s + freshness heartbeat
+    ├── portfolio_trader_loop    # THE live trader (--execution mt5), 600s full cycle + 30s equity guard
+    ├── portfolio_breakout_monitor  # breakout proximity report, every 300s
+    └── portfolio_dashboard      # HTTP dashboard on :8800, rebuilt every 120s
 
-## CLI Run
+XAUUSD Watchdog (scheduled task, every 3 min)
+└── relaunches a GONE supervisor; alerts (sentinel file) on a stale trader heartbeat — never auto-kills
+```
+
+Data flow: MT5 terminal → `portfolio_data_sync` → Postgres `market.ohlc` →
+`portfolio_trader_loop` (signals, sizing, kill-switches) → `portfolio_mt5_executor`
+(the ONLY module that touches real money) → MT5. State/heartbeat land in
+`data/runtime/*.json`; the dashboard reads those plus its own MT5 snapshot.
+
+Key modules (`src/xauusd_system/research/`):
+
+| Module | Role |
+|---|---|
+| `daily_swing.py` | The edge: breakout + ADX + EMA trend gate, ATR trail; backtest (`run_daily_swing`) and live signal (`latest_entry_signal`) share the same logic |
+| `swing_ensemble.py` | Brick library — the same trend-follower on D1/H4/H2 timeframes |
+| `portfolio.py` | Portfolio layer: `PORTFOLIO_LIBRARY` (+H1 confirm brick), regime filter, H1 hierarchy, conviction sizing, cost model, `instrument_trades` / `simulate_portfolio` |
+| `portfolio_trader_loop.py` | Live trader: entries/trailing, bot-scoped equity, kill-switches, reconcile + orphan adoption, singleton lock |
+| `portfolio_mt5_executor.py` | Real-money order path: open/close/modify with requote retry, partial-fill verification, magic-scoped P&L, `MT5Down` fault type |
+| `portfolio_config.py` | Runtime config single source of truth (see Configuration) |
+| `portfolio_dashboard.py` | Live page, `/backtest` report, `/settings` operator form |
+| `db.py` | Postgres access (`market` schema), `DATABASE_URL` from env/.env |
+
+## Strategy
+
+- Resample M15 → bricks: D1 / H4 / H2 (breakout lookbacks 10/12/20, trail 5×ATR,
+  ADX gates 18/18/25) + an H1 brick (lookback 24, ADX 25).
+- Enter when the bar close breaks the N-bar extreme in the direction of the
+  EMA20/EMA50 trend and ADX confirms; protect with a 2×ATR stop; trail 5×ATR from the peak.
+- Daily EMA50/200 regime filter: longs only in a bull regime, shorts only in a bear regime.
+- Hierarchy: H1 entries are taken ONLY while a senior brick (D1/H4/H2) is already open
+  in the same direction — H1 reinforces an aligned trend instead of trading noise.
+- Conviction sizing (operator toggle): size by multi-timeframe alignment, risk-neutral on average.
+- Exits are trailing-stop only; profit lives in the rare large swings — the system is
+  deliberately low-frequency and stays flat in chop.
+
+## Risk & safety
+
+- Per-trade risk % of the bot's notional; hard cap on TOTAL open risk (`total_risk_budget`),
+  concurrency caps (total and per-symbol).
+- Kill-switches: daily loss (measured on EQUITY vs day-start equity, 30s guard between
+  cycles) and total drawdown; in `prop_mode` the prop firm's daily/max-DD limits override,
+  with `static` (from start) or `trailing` (from peak) measurement. De-risk near the floor
+  (operator toggle) cuts size as drawdown approaches the prop limit.
+- Bot-scoped accounting: balance/equity = configured notional + the bot's OWN magic-770001
+  realized + floating P&L — manual trading on the same account never moves the bot's risk.
+- Every position has a broker-side stop; a bot crash leaves protected positions.
+- Broker reconcile every cycle: broker-closed legs are booked at real fill prices; orphan
+  magic-770001 legs are re-adopted. An MT5 disconnect raises `MT5Down` and is NEVER
+  treated as a flat book.
+- Data freshness gates: a stale global feed or a single dead symbol feed blocks new
+  entries/trailing for the affected scope (broker stop + reconcile keep protecting).
+- Singleton locks prevent a second live trader/supervisor; the supervisor restarts crashed
+  children with backoff and never gives up on the trader; the external watchdog restarts a
+  gone supervisor.
+
+## Configuration
+
+Single source of truth: `data/runtime/portfolio_config.json`
+(managed by `portfolio_config.py` — atomic writes, every field clamped to a sane range on
+load AND save). Edit from the dashboard `/settings` form; the live trader hot-reloads it
+every cycle and every 30s guard tick — no restart needed.
+
+Operator-controlled: per-trade risk %, concurrency caps, kill-switch limits, bot notional
+(`bot_start_capital`), instrument set, conviction sizing + cap, swap modelling toggle,
+de-risk toggle/floor/multiplier, prop mode (account size, DD type, daily/max DD %).
+
+Secrets via environment or `.env` (git-ignored): `DATABASE_URL` (Postgres),
+optional `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` for supervisor alerts.
+
+## Running
+
+Everything (recommended — this is what the scheduled task runs):
 
 ```powershell
-cd "C:\Users\farhad.sultanov\Desktop\Tradind agent\xauusd-trading-system"
-$env:PYTHONPATH="src"
-python -m xauusd_system.main
+cd C:\Dev\Tradingbot
+$env:PYTHONPATH = "src"
+.venv\Scripts\python.exe -m xauusd_system.research.portfolio_supervisor
 ```
 
-## API Run
+Dashboard: `http://127.0.0.1:8800` (live book, backtest report at `/backtest`,
+operator settings at `/settings`).
+
+Individual pieces:
 
 ```powershell
-cd "C:\Users\farhad.sultanov\Desktop\Tradind agent\xauusd-trading-system"
-$env:PYTHONPATH="src"
-python -m uvicorn xauusd_system.api.server:app --reload
+# data sync only
+.venv\Scripts\python.exe -m xauusd_system.research.portfolio_data_sync --loop 300
+
+# live trader (real orders!) — normally started by the supervisor with args seeded from config
+.venv\Scripts\python.exe -m xauusd_system.research.portfolio_trader_loop --execution mt5 --interval-seconds 600
+
+# paper trader (no broker, sim balance)
+.venv\Scripts\python.exe -m xauusd_system.research.portfolio_trader_loop --interval-seconds 600
 ```
 
-Open:
+## Deployment (Windows Server)
 
-```text
-http://127.0.0.1:8000/docs
-```
+`deploy/windows/`:
 
-Useful endpoints:
+| Script | Purpose |
+|---|---|
+| `install.ps1` | venv + deps + `.env` template |
+| `register_tasks.ps1` | registers both scheduled tasks: **XAUUSD Trading Supervisor** (at logon, auto-restart) and **XAUUSD Watchdog** (every 3 min), hidden via `run_hidden.vbs` |
+| `start_supervisor.ps1` | what the supervisor task runs |
+| `watchdog.ps1` | relaunch a gone supervisor / alert on a hung trader |
+| `update_from_git.ps1` | stop task → `git pull --ff-only` → pip install → **pytest gate** → restart (refuses to restart on red tests) |
 
-```text
-GET  /health
-GET  /status
-GET  /journal/latest
-GET  /dashboard
-GET  /entry-conditions
-GET  /deals/analytics
-GET  /risk-modes
-GET  /risk-balance-policies
-GET  /supervisor/status
-GET  /calendar/upcoming
-POST /calendar/import
-POST /data/refresh
-POST /analyze
-POST /risk-check
-POST /trader/decide
-POST /political-override
-POST /risk-config
-POST /risk-mode
-POST /risk-balance-policy
-POST /mt5/deals/sync
-POST /supervisor/restart
-```
+See `docs/WINDOWS_SERVER_DEPLOY.md` for the full procedure.
 
-Example:
+## Research / backtest CLIs
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/analyze" -ContentType "application/json" -Body '{"symbol":"GOLD"}'
+$env:PYTHONPATH = "src"
+
+# portfolio walk-forward (honest: rolling train/validate/test grid over trail & ADX)
+.venv\Scripts\python.exe -m xauusd_system.research.portfolio_walkforward
+
+# per-brick walk-forwards / reports live in daily_swing.py and swing_ensemble.py
+# the dashboard /backtest page is built by portfolio_backtest_report.py
 ```
 
-AI agent example:
+Validation protocol (learned the hard way): any strategy change must be validated through
+the production pipeline — `portfolio.instrument_trades` + `simulate_portfolio` — never
+through a standalone harness, and with realistic transaction costs. See
+`portfolio.py` `RISK_SIZING_PROVENANCE` for the honest-numbers caveats: the 2022-2026 DB
+window is a favorable trend regime; forward expectation is far below the displayed backtest.
+
+## Storage
+
+| Where | What |
+|---|---|
+| Postgres `market` schema | `ohlc` (M15/D1 price history — the trader's only price source), `instruments`, `trades` (bot's closed trades), `backtests` |
+| `data/runtime/portfolio_config.json` | operator config (see Configuration) |
+| `data/runtime/portfolio_trader_state_live.json` | live positions/tickets/stops, balance/peak, day baselines, kill latches (`.***-bak` archives from previous accounts) |
+| `data/runtime/portfolio_trader_status_live.json` | heartbeat the watchdog checks |
+| `data/runtime/portfolio_sync_status.json` | data-sync freshness + per-symbol fingerprints |
+| `data/runtime/supervisor_alert.json` | alert sentinel → red dashboard banner |
+| `artifacts/` | walk-forward and research reports |
+
+## Tests
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/analyze" -ContentType "application/json" -Body '{"symbol":"GOLD","enable_ai":true,"ai_context":"Middle East escalation and sanctions increase safe-haven demand."}'
+cd C:\Dev\Tradingbot
+.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-Enable one AI category:
-
-```powershell
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/analyze" -ContentType "application/json" -Body '{"symbol":"GOLD","enable_ai_fundamental":true,"ai_fundamental_context":"Dovish Fed repricing and lower real yields support gold."}'
-```
-
-Trader brain decision:
-
-```powershell
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/trader/decide" -ContentType "application/json" -Body '{"symbol":"GOLD","enable_ai":true,"ai_context":"Middle East escalation increases demand for safe-haven assets."}'
-```
-
-To use OpenAI instead of the local mock provider:
-
-```powershell
-$env:OPENAI_API_KEY="your_api_key"
-$env:OPENAI_MODEL="gpt-5.4"
-python -m uvicorn xauusd_system.api.server:app --reload
-```
-
-The AI agents still cannot execute trades directly.
-
-## Trading Knowledge Memory
-
-Book-derived implementation notes are saved here:
-
-```text
-learning_resources/AGENT_TRAINING_NOTES.md
-learning_resources/LEGAL_BOOK_LINKS.md
-learning_resources/TRADING_STUDY_PLAN.md
-```
-
-The code-level knowledge base is:
-
-```text
-src/xauusd_system/knowledge.py
-```
-
-`TraderBrain` returns `knowledge.notes` and `knowledge.warnings` on every API decision.
-
-## 5-Year Training Pipeline
-
-Historical learning pipeline:
-
-```text
-src/xauusd_system/research/
-```
-
-Input instructions:
-
-```text
-data/README.md
-data/FREE_DATA_SOURCES.md
-```
-
-Collect MT5 candles:
-
-```powershell
-cd "C:\Users\farhad.sultanov\Desktop\Tradind agent\xauusd-trading-system"
-$env:PYTHONPATH="src"
-$env:MT5_PATH="C:\Users\farhad.sultanov\AppData\Roaming\XM Global MT5\terminal64.exe"
-python -m xauusd_system.data.collect mt5-prices --timeframe M15 --from-date 2021-04-27 --to-date 2026-04-27 --output data/raw/xauusd_prices.csv
-```
-
-Collect free fundamentals and political data:
-
-```powershell
-$env:FRED_API_KEY="your_fred_key"
-python -m xauusd_system.data.collect fred-check
-python -m xauusd_system.data.collect fundamentals --from-date 2021-04-27 --to-date 2026-04-27 --output data/raw/fundamentals.csv
-python -m xauusd_system.data.collect political --from-date 2021-04-27 --to-date 2026-04-27 --output data/raw/political.csv
-```
-
-Check labor/company risk sources:
-
-```powershell
-python -m xauusd_system.data.collect bls-labor
-python -m xauusd_system.data.collect company-risk --lookback-days 7
-```
-
-Collect live political/news headlines:
-
-```powershell
-python -m xauusd_system.data.collect political-news --output data/raw/political_news.csv
-python -m xauusd_system.data.collect political --from-date 2021-04-27 --to-date 2026-04-27 --output data/raw/political.csv
-python -m xauusd_system.data.collect db-import
-```
-
-Political/news sources currently include GDELT plus official feeds/pages from the Federal Reserve, U.S. State Department, U.S. Defense Department, U.S. Justice Department, and U.S. Treasury. These are scored into geopolitical conflict, sanctions/trade, U.S. political risk, systemic risk, commodity supply risk, and market policy risk.
-
-Refresh live fundamentals/political before analysis:
-
-```powershell
-python -m xauusd_system.data.collect refresh-live --from-date 2021-04-27 --to-date 2026-04-27
-python -m xauusd_system.data.collect live-snapshot --symbol GOLD
-```
-
-Run continuous data monitor:
-
-```powershell
-python -m xauusd_system.monitor --symbol GOLD --from-date 2021-04-27
-```
-
-Default scheduler intervals are: MT5 economic calendar every `300s`, political/news headlines every `900s`, aggregated political risk every `1800s`, fundamentals every `3600s`, and SQLite import every `300s` after raw data changes. It writes its latest job status to `data/runtime/data_monitor_status.json`, also available from the API:
-
-```powershell
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/data-monitor/status"
-```
-
-For one shared market-data source across the VPS and local machines, run PostgreSQL on the VPS and set `DATABASE_URL` in both environments. `prices`, `fundamentals`, `political`, and `economic_calendar` then use the server database instead of local SQLite/CSV as the runtime source. See `docs/SERVER_DATABASE.md`.
-
-Run the process supervisor instead of starting API, monitor, and trader loops manually:
-
-```powershell
-python -m xauusd_system.supervisor --symbol GOLD --from-date 2021-04-27 --trader-interval-seconds 60
-```
-
-The supervisor keeps `api`, `data_monitor`, `trader_long`, and `trader_short` running, restarts failed child processes, writes logs to `data/runtime/logs/`, and writes status to `data/runtime/supervisor_status.json`.
-
-Quick supervisor command check:
-
-```powershell
-python -m xauusd_system.supervisor --dry-run --once
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/supervisor/status"
-```
-
-Run autonomous trader loop in dry-run mode:
-
-```powershell
-python -m xauusd_system.trader_loop --once --symbol GOLD --horizon LONG
-python -m xauusd_system.trader_loop --symbol GOLD --horizon LONG --interval-seconds 300
-python -m xauusd_system.trader_loop --symbol GOLD --horizon SHORT --interval-seconds 300
-```
-
-The autonomous loop is real-account oriented and risk-gated. Approved autonomous horizons are `LONG` and `SHORT`; `DAY` stays research-only until it has separate approval. Trade-count caps default to `0` meaning off, and can be configured at runtime. It blocks trading when signal quality is low, high-impact news is active/soon, political risk is high, configured trade-count caps are reached, daily/floating loss is too large, total lot/risk caps are reached, a max single-loss dollar cap rejects the position, or any open position has no SL/TP. Default one-shot CLI mode records decisions only; supervised live order sending requires the live execution switch.
-
-Live execution switch:
-
-```text
-LIVE_TRADING=true
-```
-
-This switch is still guarded: only approved `LONG`/`SHORT`, configured lot/risk caps, and all risk vetoes stay active. Keep it `false` while collecting dry-run forward evidence.
-
-Supervisor live execution:
-
-```powershell
-python -m xauusd_system.supervisor --symbol GOLD --from-date 2021-04-27 --trader-interval-seconds 60 --live-execution --enable-ai
-```
-
-The server deployment scripts expose the same behavior through `-LiveExecution`.
-
-Evaluate decision outcomes:
-
-```powershell
-python -m xauusd_system.outcome_tracker --symbol GOLD --horizons 15,60,240,1440
-```
-
-Run combined backtest and walk-forward:
-
-```powershell
-python -m xauusd_system.research.run_backtest --combined --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv --calendar data/raw/economic_calendar.csv --report-output artifacts/backtest_report_combined.json --trades-output artifacts/backtest_trades_combined.csv
-python -m xauusd_system.research.run_backtest --walk-forward --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv --calendar data/raw/economic_calendar.csv --walk-forward-output artifacts/walk_forward_report.json
-python -m xauusd_system.research.run_backtest --combined --enabled-horizons LONG --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv --calendar data/raw/economic_calendar.csv --report-output artifacts/backtest_report_approved_long.json --trades-output artifacts/backtest_trades_approved_long.csv
-python -m xauusd_system.research.run_backtest --walk-forward --enabled-horizons LONG --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv --calendar data/raw/economic_calendar.csv --walk-forward-output artifacts/walk_forward_approved_long.json
-python -m xauusd_system.research.run_backtest --combined --enabled-horizons LONG,SHORT --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv --calendar data/raw/economic_calendar.csv --report-output artifacts/backtest_report_approved_long_short.json --trades-output artifacts/backtest_trades_approved_long_short.csv
-python -m xauusd_system.research.run_backtest --walk-forward --enabled-horizons LONG,SHORT --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv --calendar data/raw/economic_calendar.csv --walk-forward-output artifacts/walk_forward_approved_long_short.json
-```
-
-Optimize a horizon:
-
-```powershell
-python -m xauusd_system.research.optimize_strategy --horizon LONG --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv --calendar data/raw/economic_calendar.csv
-```
-
-Print live dashboard:
-
-```powershell
-python -m xauusd_system.dashboard --symbol GOLD
-```
-
-Browser dashboard:
-
-```text
-http://127.0.0.1:8000/ui
-```
-
-Manage open MT5 positions:
-
-```powershell
-python -m xauusd_system.position_manager positions --symbol GOLD
-python -m xauusd_system.position_manager protect --symbol GOLD --sl-distance 5 --tp-distance 5
-python -m xauusd_system.position_manager breakeven --symbol GOLD --min-profit-distance 2 --buffer-distance 0.2
-python -m xauusd_system.position_manager trail --symbol GOLD --min-profit-distance 3 --trail-distance 2
-python -m xauusd_system.position_manager close-all --symbol GOLD
-```
-
-These commands are dry-run by default. Add `--execute` only when you intentionally want to modify or close MT5 positions. Account type is not a gate; risk and bot ownership checks are the safeguards.
-
-One-shot monitor check:
-
-```powershell
-python -m xauusd_system.monitor --once --symbol GOLD --from-date 2021-04-27 --to-date 2026-12-31
-```
-
-Use live data in API:
-
-```json
-{
-  "symbol": "GOLD",
-  "use_live_data": true,
-  "trading_horizon": "LONG"
-}
-```
-
-Investing.com calendar manual source:
-
-```text
-data/raw/investing_calendar.csv
-data/raw/investing_calendar_template.csv
-```
-
-Show upcoming high-impact USD events:
-
-```powershell
-python -m xauusd_system.data.collect calendar-upcoming --hours 48 --currency USD --impact HIGH
-```
-
-External calendar source:
-
-```powershell
-$env:TRADING_ECONOMICS_KEY="your_real_key"
-python -m xauusd_system.data.collect external-calendar --from-date 2026-04-27 --to-date 2026-12-31 --output data/raw/economic_calendar.csv
-```
-
-`guest:guest` is only a placeholder and can be rejected by Trading Economics. Prefer the MT5 built-in calendar exporter for live operation, or use a real Trading Economics key.
-
-MT5 built-in calendar source:
-
-```powershell
-python -m xauusd_system.data.collect mt5-calendar-path
-python -m xauusd_system.data.collect mt5-calendar --currency USD --impact MEDIUM --output data/raw/economic_calendar.csv
-```
-
-To feed this source, copy `mql5/Experts/XAUUSD_CalendarExporterEA.mq5` into the MT5 `MQL5/Experts` folder, compile it in MetaEditor, and attach it to any chart. It writes `xauusd_mt5_calendar.csv` into the MetaTrader common files folder, and the Python command above imports it into CSV plus SQLite.
-
-Automated MT5 startup with calendar exporter:
-
-```powershell
-& "C:\Users\farhad.sultanov\AppData\Roaming\XM Global MT5\terminal64.exe" /config:"C:\Users\farhad.sultanov\Desktop\Tradind agent\xauusd-trading-system\config\mt5_calendar_startup.ini"
-```
-
-This startup config opens `GOLD` `M1` and loads `XAUUSD_CalendarExporterEA` automatically.
-
-If external calendar returns no rows, use FRED fallback:
-
-```powershell
-python -m xauusd_system.data.collect fred-calendar --from-date 2026-04-27 --to-date 2026-12-31 --output data/raw/economic_calendar.csv
-```
-
-Frontend calendar import endpoint:
-
-```text
-POST /calendar/import
-```
-
-Example payload:
-
-```text
-data/investing_frontend_import_example.json
-```
-
-PowerShell:
-
-```powershell
-$body = Get-Content -Raw data/investing_frontend_import_example.json
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/calendar/import" -ContentType "application/json" -Body $body
-```
-
-Train profile:
-
-```powershell
-cd "C:\Users\farhad.sultanov\Desktop\Tradind agent\xauusd-trading-system"
-$env:PYTHONPATH="src"
-python -m xauusd_system.research.export_mt5_history --timeframe M15 --from-date 2021-04-27 --to-date 2026-04-27 --output data/raw/xauusd_prices.csv
-python -m xauusd_system.research.run_training --prices data/raw/xauusd_prices.csv --fundamentals data/raw/fundamentals.csv --politics data/raw/political.csv
-```
-
-If MT5 is not found automatically:
-
-```powershell
-$env:MT5_PATH="C:\Path\To\XM MT5\terminal64.exe"
-python -m xauusd_system.check_mt5_connection
-```
-
-Output:
-
-```text
-artifacts/training_profile.json
-```
-
-`TraderBrain` reads this artifact through `TradingKnowledgeBase`.
-
-## Trade Journal
-
-API decisions are recorded to SQLite by default:
-
-```text
-data/journal/trades.sqlite3
-```
-
-View latest records:
-
-```text
-GET /journal/latest
-```
-
-MT5 broker history reconciliation:
-
-```powershell
-python -m xauusd_system.mt5_deals --symbol GOLD --days 365
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/mt5/deals/sync?symbol=GOLD&days=365&bot_only=true"
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/deals/analytics?current_only=true"
-```
-
-`/deals/analytics` defaults to `current_only=true`. The latest MT5 sync marks every broker-returned deal with `last_seen_sync_at`; old SQLite rows remain for audit but are excluded from current broker metrics. Use `current_only=false` only when intentionally auditing historical/stale journal rows.
-
-Disable recording for a request:
-
-```json
-{
-  "record_journal": false
-}
-```
-
-## Test
-
-```powershell
-cd "C:\Users\farhad.sultanov\Desktop\Tradind agent\xauusd-trading-system"
-python -m pytest -q
-```
-
-## Design Rule
-
-Agents produce opinions. The risk engine decides whether a trade is allowed. The execution engine only executes a risk-approved trade request.
+The deploy script (`update_from_git.ps1`) will not restart the live bot on a red suite.
+
+## Design rules
+
+- Signals, sizing and kill-switches share ONE implementation between backtest and live
+  wherever possible; where they can't, the copies cross-reference each other in comments.
+- The executor (`portfolio_mt5_executor.py`) is the only module allowed to touch real money.
+- Fail-safe direction: on ambiguity (disconnect, stale data, missing baseline) the system
+  stops entering — it never assumes flat, never zeroes a loss, never loosens a limit.
+- The broker's book is the truth; local state is a cache that reconciles to it.
