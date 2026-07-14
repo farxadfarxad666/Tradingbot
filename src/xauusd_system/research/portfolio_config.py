@@ -204,3 +204,29 @@ def apply_updates(updates: dict, path: Path = CONFIG_PATH) -> PortfolioConfig:
     new = PortfolioConfig(**_sanitize(merged))
     save_config(new, path)
     return new
+
+
+# Named risk presets for the prop-account pipeline (owner-confirmed 2026-07-14).
+# "challenge": pass a prop evaluation — reach the target before the -10% floor; the
+#   owner chose 0.5%/trade (softer than the validated-but-brutal 0.8%: fewer blown
+#   attempts, ~1 month longer to target). De-risk + conviction stay on.
+# "income": the survive-everything mode for FUNDED accounts — the 2026-07-11 decision
+#   (worst 2022-2026 trough -8.6% at 0.12%, floor never hit).
+# Both leave symbols/notional/prop sizes untouched — set those per account.
+PRESETS: dict[str, dict] = {
+    "challenge": {"per_trade_risk_pct": 0.005, "max_concurrent": 16, "conviction_sizing": True,
+                  "conviction_cap": 4, "derisk_enabled": True, "derisk_floor_pct": 0.05,
+                  "derisk_mult": 0.4, "prop_mode": True, "prop_dd_type": "static",
+                  "prop_max_dd_pct": 10.0, "prop_daily_dd_pct": 5.0},
+    "income": {"per_trade_risk_pct": 0.0012, "max_concurrent": 16, "conviction_sizing": True,
+               "conviction_cap": 4, "derisk_enabled": True, "derisk_floor_pct": 0.05,
+               "derisk_mult": 0.4, "prop_mode": True, "prop_dd_type": "static",
+               "prop_max_dd_pct": 10.0, "prop_daily_dd_pct": 5.0},
+}
+
+
+def apply_preset(name: str, path: Path = CONFIG_PATH) -> PortfolioConfig:
+    """Apply a named risk preset onto the current config (validated, atomic)."""
+    if name not in PRESETS:
+        raise ValueError(f"unknown preset {name!r} — have {sorted(PRESETS)}")
+    return apply_updates(dict(PRESETS[name]), path)
