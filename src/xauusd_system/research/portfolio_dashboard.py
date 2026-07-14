@@ -395,6 +395,12 @@ button{{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 22
 <h1>⚙️ Управление рисками и капиталом</h1>
 <div class="sub" style="color:#94a3b8;font-size:12px;margin-bottom:14px">Единый конфиг — применяется и к боту, и к дашборду, и к бэктесту. Значения зажаты в безопасные пределы.</div>
 {banner}
+<div class="panel" style="border:1px solid #0f766e"><h2>Режим (пресеты)</h2>
+<form method="POST" action="/settings" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+<button type="submit" name="preset" value="challenge" style="background:{'#0f766e' if abs(cfg.per_trade_risk_pct-0.005)<1e-9 else '#334155'}">🎯 Challenge — 0.5%/сделку</button>
+<button type="submit" name="preset" value="income" style="background:{'#0f766e' if abs(cfg.per_trade_risk_pct-0.0012)<1e-9 else '#334155'}">🛡 Income — 0.12%/сделку</button>
+<span style="color:#64748b;font-size:11px">одна кнопка ставит весь риск-блок (риск, cap 4, derisk, static-стопы); символы и капитал не трогает</span>
+</form></div>
 <form method="POST" action="/settings">
 <div class="panel"><h2>Риск / размер</h2><div class="grid">
 {row("Риск на сделку", "per_trade_pct", round(cfg.per_trade_risk_pct*100,3), "%", "0.05", hint="0.05–2.0%")}
@@ -473,7 +479,7 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
     threading.Thread(target=_regen_loop, daemon=True).start()
 
     import urllib.parse
-    from xauusd_system.research.portfolio_config import apply_updates, load_config
+    from xauusd_system.research.portfolio_config import PRESETS, apply_preset, apply_updates, load_config
 
     def _send(handler, body: bytes, code: int = 200) -> None:
         handler.send_response(code)
@@ -502,6 +508,16 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
                 n = int(self.headers.get("Content-Length", 0))
                 form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8"))
                 g = lambda k, d=None: (form.get(k) or [d])[0]  # noqa: E731
+                if g("preset") in PRESETS:  # one-click mode switch — risk block only
+                    apply_preset(g("preset"))
+                    try:
+                        generate(html_path)
+                    except Exception:
+                        pass
+                    self.send_response(303)
+                    self.send_header("Location", "/settings?saved=1")
+                    self.end_headers()
+                    return
                 apply_updates({
                     "per_trade_risk_pct": float(g("per_trade_pct", 0.6)) / 100.0,
                     "max_concurrent": int(float(g("max_concurrent", 18))),
