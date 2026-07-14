@@ -307,20 +307,14 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
 <nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a><a href="/settings">⚙️ Настройки</a></nav>
 <h1>📊 Бэктест по месяцам + просадка</h1>
-<div style="background:#7c2d12;border:1px solid #ea580c;border-radius:10px;padding:11px 14px;margin:6px 0 14px;color:#fed7aa;font-size:13px">⚠ <b>Это БЭКТЕСТ</b> — симуляция нашей стратегии (те же брики/regime/swap, что и в live) на истории <b>2022-2026</b>. Это <b>НЕ реальные деньги</b> — реальный P&L бота на текущем счёте смотри на <a href="/" style="color:#fdba74;font-weight:600">живой странице</a>.</div>
+<div style="background:#7c2d12;border:1px solid #ea580c;border-radius:10px;padding:11px 14px;margin:6px 0 14px;color:#fed7aa;font-size:13px">⚠ <b>БЭКТЕСТ</b> — симуляция на истории 2022-2026, не реальные деньги. Реальный P&L — на <a href="/" style="color:#fdba74;font-weight:600">живой странице</a>.</div>
 <div class="sub">логика: {d['n_symbols']} инструмента · {d['per_trade_pct']}%/сделку · {'со swap' if d.get('swap_on') else 'без swap (swap-free)'} · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>
-<div class="panel" style="background:#1c2e1c;border:1px solid #16a34a"><h2 style="color:#86efac">🎯 ЧЕСТНОЕ форвард-ожидание (НЕ цифры бэктеста выше)</h2>
+<div class="panel" style="background:#1c2e1c;border:1px solid #16a34a"><h2 style="color:#86efac">🎯 Честное форвард-ожидание</h2>
 <div class="grid">
-  <div class="card" style="background:#14271a"><div class="label">Доход/год реально</div><div class="val" style="color:#86efac">{d['provenance'].get('honest_forward_cagr_pct','?')}</div><div style="color:#94a3b8;font-size:12px">консервативно / чоп · бэктест ~{d['provenance'].get('return_cagr_pct','?')}% = удачное окно 2022-26</div></div>
-  <div class="card" style="background:#14271a"><div class="label">Худшая историческая просадка</div><div class="val" style="color:#f59e0b">~{d['provenance'].get('expected_real_dd_pct','?')}%</div><div style="color:#94a3b8;font-size:12px">worst trough за 2022-26 · static-флор · derisk не смоделирован (запас больше)</div></div>
-  <div class="card" style="background:#14271a"><div class="label">Пробой флора −10% за 2022-26</div><div class="val" style="color:#86efac">0 раз</div><div style="color:#94a3b8;font-size:12px">на текущем размере · в чоп-год доход ~0 или минус</div></div>
-</div>
-<div style="color:#cbd5e1;font-size:12px;line-height:1.5">{d['provenance'].get('honest_caveat','')}</div></div>
-<div class="panel" style="border-left:3px solid #0f766e"><h2>Откуда {d['per_trade_pct']}%/сделку (провенанс для аудита)</h2>
-<div style="color:#cbd5e1;font-size:13px;line-height:1.6">Выбрано <b>{d['provenance']['chosen_date']}</b> на основе <b>{d['provenance']['basis']}</b> (окно {d['provenance']['data_window']}). Целевая реальная просадка ~<b>{d['provenance']['expected_real_dd_pct']}%</b> при годовом лимите {d['provenance']['annual_dd_limit_pct']}%. Зависимость DD от размера риска (за последний год):<br>
-{' · '.join(f"{k}%→{v}%" for k,v in d['provenance']['dd_by_size_pct'].items())}</div>
-<div style="background:#7c2d12;border:1px solid #ea580c;border-radius:8px;padding:10px 13px;margin:10px 0;color:#fed7aa;font-size:12px;line-height:1.55">⚠ <b>ЧЕСТНАЯ ОГОВОРКА (читать перед тем как верить цифрам выше):</b><br>{d['provenance'].get('honest_caveat','')}<br><b>Честное форвард-ожидание: {d['provenance'].get('honest_forward_cagr_pct','?')}%/год.</b> DD-метрика: {d['provenance'].get('dd_metric','')}.</div>
-<span style="color:#94a3b8;font-size:12px">Источник истины: <code>portfolio_config.json</code> (операторские настройки, /settings) — live-трейдер, этот отчёт и дашборд читают её.</span></div></div>
+  <div class="card" style="background:#14271a"><div class="label">Доход/год реально</div><div class="val" style="color:#86efac">{d['provenance'].get('honest_forward_cagr_pct','?')}</div></div>
+  <div class="card" style="background:#14271a"><div class="label">Худшая историческая просадка</div><div class="val" style="color:#f59e0b">~{d['provenance'].get('expected_real_dd_pct','?')}%</div></div>
+  <div class="card" style="background:#14271a"><div class="label">Пробой флора −10% за 2022-26</div><div class="val" style="color:#86efac">0 раз</div></div>
+</div></div>
 <div class="grid">
   <div class="card" style="outline:2px solid #0f766e"><div class="label">Бэктест с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']}</div><div class="val" style="color:{'#16a34a' if d['capped_net']>=0 else '#dc2626'}">${d['capped_net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['capped_return_pct']}% / ~{d['capped_cagr']}%/год · DD −{d['capped_max_dd']}% (ниже-старта, НЕ peak-to-trough) · удачное окно 2022-26, НЕ форвард</div></div>
   <div class="card"><div class="label">Прибыль (с kill, без кэпа)</div><div class="val" style="color:#64748b">${d['net']:+,}</div><div style="color:#94a3b8;font-size:12px">+{d['return_pct']}% / ~{d['cagr']}%/год · если бы брали КАЖДЫЙ сигнал · DD −{d['max_dd']}%</div></div>
@@ -332,14 +326,13 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 <div class="panel"><h2>🧪 БЭКТЕСТ · По годам: P&L + макс просадка НИЖЕ старта года (когда теряется счёт, база ${d['base']:,.0f})</h2>
 <table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">просадка ниже старта</th><th style="text-align:right">счёт</th></tr>
 {yrows}</table>
-<div style="color:#94a3b8;font-size:12px;margin-top:8px">Просадка = реальное падение <b>ниже старта года</b> (откаты от пика при прибыли НЕ считаются — счёт же выше старта). «Потерян» = упал на 10% ниже старта (пол = −10% от базы). При {d['per_trade_pct']}%/сделку счёт теряют: <b style="color:#dc2626">{', '.join(str(r['year']) for r in d['per_year'] if r['breach']) or 'ни один год'}</b>. Старт в тренде (не в чопе) копит подушку → пол отодвигается. <b style="color:#f59e0b">Таблица БЕЗ кэпа</b>; с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} kill-switch срабатывает в годы: <b style="color:#dc2626">{', '.join(str(y) for y in d['capped_halt_years']) or 'ни один'}</b> (под лимитом подушка копится медленнее → стоп чаще).</div></div>
+</div>
 <div class="panel" style="border-left:3px solid #16a34a"><h2>🧪 БЭКТЕСТ · 💸 Снятие прибыли С ПОДУШКОЙ (держим ${wd['keep']:,}, снимаешь только выше)</h2>
 <div class="grid">
   <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${_wd_permo:,}/мес среднее</div></div>
   <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{_wd_pct}% · остальные оставляют подушку</div></div>
   <div class="card"><div class="label">Счёт потерян</div><div class="val" style="color:{'#16a34a' if not wd['loss_dates'] else '#dc2626'}">{len(wd['loss_dates'])} раз</div><div style="color:#94a3b8;font-size:12px">{'буфера хватает — пол не достаётся' if not wd['loss_dates'] else 'буфер мал, увеличь'}</div></div>
 </div>
-<div style="color:#94a3b8;font-size:12px;margin-bottom:10px">💡 Держа буфер <b>${d['withdraw_cushion']:,}</b> над капиталом (баланс ${wd['keep']:,}, снимаешь только прибыль выше) при {d['per_trade_pct']}%/сделку: ~<b style="color:#16a34a">${_wd_permo:,}/мес</b> и счёт теряется <b>{len(wd['loss_dates'])} раз</b>.<br>⚠️ Если снимать ВСЮ прибыль ПОДЧИСТУЮ (без подушки, до базы) — счёт теряется <b style="color:#dc2626">{d['withdraw_nocushion_losses']} раз</b> (свинги ×2 при {d['per_trade_pct']}%, пол всегда в 10%). Подчистую снимать НЕЛЬЗЯ.</div>
 <table><tr><th>Месяц</th><th style="text-align:right">снял бы ($)</th></tr>{wrows}</table></div>
 <div class="panel"><h2>По месяцам: прибыль (зелёный/красный) + просадка НИЖЕ старта года (жёлтый; 0% = месяц был в плюсе)</h2>
 <table><tr><th>Месяц</th><th style="text-align:right">P&L</th><th>прибыль</th><th style="text-align:right">DD</th><th>просадка</th></tr>
