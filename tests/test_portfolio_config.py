@@ -108,3 +108,17 @@ def test_symbols_dedupe_upper_and_never_empty(tmp_path) -> None:
     assert c.symbols == ("GOLD", "BTCUSD")      # uppercased + deduped
     c2 = apply_updates({"symbols": []}, path=p)
     assert len(c2.symbols) >= 1                  # never empty -> defaults
+
+
+def test_presets_apply_and_clamp(tmp_path) -> None:
+    from xauusd_system.research.portfolio_config import PRESETS, apply_preset
+    p = tmp_path / "cfg.json"
+    c = apply_preset("challenge", path=p)
+    assert c.per_trade_risk_pct == 0.005 and c.conviction_cap == 4 and c.prop_dd_type == "static"
+    c2 = apply_preset("income", path=p)
+    assert c2.per_trade_risk_pct == 0.0012 and c2.derisk_enabled is True
+    # presets must not touch the instrument set
+    assert c2.symbols == c.symbols
+    import pytest
+    with pytest.raises(ValueError):
+        apply_preset("nope", path=p)
