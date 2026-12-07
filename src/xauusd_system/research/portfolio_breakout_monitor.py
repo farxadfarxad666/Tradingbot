@@ -1,15 +1,4 @@
-"""Breakout-proximity monitor: which instrument/timeframe is closest to firing.
-
-For every portfolio instrument x brick it reconstructs the level the swing entry
-watches — the N-bar prior high in an uptrend (BUY) or prior low in a downtrend
-(SELL) — and reports how far current price is from breaking it (in % and in ATR),
-whether ADX and the daily regime filter would allow the entry, and ranks the
-closest. A negative distance means price has already crossed the level (waiting
-on a fresh bar close / ADX). Run once or with --loop N seconds.
-
-    python -m xauusd_system.research.portfolio_breakout_monitor
-    python -m xauusd_system.research.portfolio_breakout_monitor --loop 300
-"""
+"""Breakout-proximity monitor: which instrument/timeframe is closest to firing."""
 from __future__ import annotations
 
 import argparse
@@ -36,10 +25,6 @@ def proximity_report(symbols=None, bricks=None, *, candles_provider=db.load_ohlc
             continue
         if len(m15) < 5000:
             continue
-        # HIDE dead feeds: a symbol whose newest DB bar is older than max_age_hours is
-        # not tradable here (broker dropped it / sync dead) — its levels would be a
-        # frozen snapshot masquerading as live (e.g. NATGAS after the broker switch).
-        # 72h passes a normal weekend gap; a weekday-dead feed ages out and disappears.
         if (now - m15[-1].time).total_seconds() > max_age_hours * 3600:
             continue
         regime = _regime(m15)
@@ -66,7 +51,7 @@ def proximity_report(symbols=None, bricks=None, *, candles_provider=db.load_ohlc
             elif cfg.both_directions:
                 direction, level, dist = "SELL", prior_low, close - prior_low
             else:
-                continue  # downtrend but brick is long-only
+                continue
             reg_ok = regime == 0 or (regime == 1) == (direction == "BUY")
             rows.append({
                 "symbol": sym, "brick": b.name, "direction": direction,
@@ -74,7 +59,6 @@ def proximity_report(symbols=None, bricks=None, *, candles_provider=db.load_ohlc
                 "dist_atr": dist / atr_v, "adx": adx_v, "adx_min": cfg.adx_min,
                 "adx_ok": adx_v >= cfg.adx_min, "regime_ok": reg_ok,
             })
-    # closest-to-firing first, among regime-allowed rows
     rows.sort(key=lambda r: (not r["regime_ok"], r["dist_atr"]))
     return rows
 

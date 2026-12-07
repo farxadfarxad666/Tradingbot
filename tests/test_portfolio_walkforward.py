@@ -16,6 +16,5 @@ def test_build_library_applies_params() -> None:
 def test_windows_schedule_non_overlapping_test() -> None:
     ws = windows(datetime(2022, 1, 1, tzinfo=timezone.utc), datetime(2026, 6, 1, tzinfo=timezone.utc))
     assert len(ws) >= 3
-    # train < validation < test < end, and test windows step by 6mo
     for w in ws:
         assert w.train_start < w.val_start < w.test_start < w.test_end

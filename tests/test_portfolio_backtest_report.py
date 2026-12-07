@@ -1,7 +1,4 @@
-"""Backtest report — runs the full build_report()+render_html() path against the
-config with the DB/MT5 mocked out. This exercises every line of the report return
-dict (which is where a stale DEFAULT_SYMBOLS reference once slipped through and froze
-the page), so a NameError-class regression in the report is caught by CI."""
+"""Backtest report — runs the full build_report()+render_html() path against the"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -24,15 +21,14 @@ def _fake_trades(*_a, **_k):
 
 
 def test_build_report_and_render_run_end_to_end(monkeypatch):
-    # no DB / no MT5: feed fake trades + empty swap table, and a custom config
     monkeypatch.setattr(P, "instrument_trades", _fake_trades)
     monkeypatch.setattr("xauusd_system.research.portfolio_costs.load_swap_table", lambda: {})
     monkeypatch.setattr("xauusd_system.research.portfolio_config.load_config",
                         lambda *a, **k: PortfolioConfig(per_trade_risk_pct=0.012, base_capital=100_000.0))
-    d = R.build_report()                 # would raise NameError on a stale global ref
+    d = R.build_report()
     assert isinstance(d, dict)
-    assert d["per_trade_pct"] == 1.2     # config flowed through
+    assert d["per_trade_pct"] == 1.2
     assert d["base"] == 100_000.0
-    assert d["n_symbols"] >= 1           # the field that once held the NameError
-    html = R.render_html(d)              # template path too
+    assert d["n_symbols"] >= 1
+    html = R.render_html(d)
     assert "<table" in html and "1.2%" in html

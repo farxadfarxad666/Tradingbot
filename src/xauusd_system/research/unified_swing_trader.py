@@ -1,12 +1,4 @@
-"""Validated swing brick library (the portfolio's edge source).
-
-The more-sensitive, walk-forward-validated brick set: looser daily & H4 params
-plus the H2 brick. trail_atr_mult=5.0 (max-profit) — a looser trailing stop lets
-winners run the full trend instead of being cut early (trail5 beat trail3 in all
-6 OOS windows at the same drawdown). The regime filter (longs in bull / shorts
-in bear) keeps it out of counter-trend. `portfolio.py` builds PORTFOLIO_LIBRARY
-on top of this.
-"""
+"""Validated swing brick library (the portfolio's edge source)."""
 from __future__ import annotations
 
 from xauusd_system.research.daily_swing import DailySwingConfig

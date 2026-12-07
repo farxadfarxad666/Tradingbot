@@ -1,13 +1,4 @@
-"""Swing paper trader — forward-validation engine for the swing ensemble.
-
-The ensemble earned a 'controlled_live_micro_pilot' walk-forward verdict
-(5/6 windows). Best practice before real money is a paper/shadow forward run,
-so this engine drives the validated bricks on live M15 data WITHOUT touching
-MT5: it opens a virtual position per brick on a fresh entry, trails the stop
-exactly as the backtest does, exits when the stop is hit, and journals the
-realised virtual P&L. Flip to MT5 execution only after the forward record
-confirms the backtest.
-"""
+"""Swing paper trader — forward-validation engine for the swing ensemble."""
 from __future__ import annotations
 
 import json
@@ -29,15 +20,15 @@ from xauusd_system.research.swing_ensemble import LIBRARY, Brick
 @dataclass
 class OpenPosition:
     brick: str
-    direction: str  # BUY | SELL
+    direction: str
     entry_time: str
     entry_price: float
     atr: float
     stop_loss: float
     trail_atr_mult: float
-    peak: float  # best price reached in our favour
-    last_bar_time: str  # last TF bar we have managed against
-    lot_size: float = 0.01  # sized at open (risk-based or fixed)
+    peak: float
+    last_bar_time: str
+    lot_size: float = 0.01
 
 
 @dataclass
@@ -55,20 +46,14 @@ class ClosedPosition:
 
 @dataclass
 class SwingTraderState:
-    open_positions: dict[str, dict] = field(default_factory=dict)  # brick -> OpenPosition dict
+    open_positions: dict[str, dict] = field(default_factory=dict)
     closed: list[dict] = field(default_factory=list)
     realised_pnl: float = 0.0
     balance: float = 50_000.0
 
 
 class SwingPaperTrader:
-    """Stateful paper trader over the validated brick library. State persists
-    to ``state_path`` so a scheduled process resumes cleanly.
-
-    Sizing: when ``risk_pct`` > 0, each position is risked at that fraction of
-    the running balance over its stop distance (e.g. 0.01 = 1% risk/trade);
-    otherwise a fixed ``lot_size`` is used. The validated FTMO-safe profile is
-    Daily+H4 at 1% risk (combined drawdown ~9.8%)."""
+    """Stateful paper trader over the validated brick library. State persists"""
 
     def __init__(
         self,
@@ -83,18 +68,8 @@ class SwingPaperTrader:
         regime_fn=None,
         council_fn=None,
     ) -> None:
-        # entry_filter(brick_name, signal, state) -> (allow: bool, reason: str,
-        # lot_override: float | None). Lets a risk layer veto/size an entry
-        # before it opens (unites the swing edge with the agent risk gates).
         self.entry_filter = entry_filter
-        # regime_fn(m15_candles) -> int (+1 bull / -1 bear / 0 unknown). When
-        # set, each entry signal is tagged with the current daily regime so the
-        # entry_filter can block counter-trend trades (EMA50/200 gold gate).
         self.regime_fn = regime_fn
-        # council_fn(m15_candles, bar_time, direction) -> (confirmed: bool,
-        # lean: float). Lets ALL agents vote on a fresh entry; tagged onto the
-        # signal so the entry_filter can veto when the council doesn't agree.
-        # Invoked only when a fresh signal exists (the ensemble call is costly).
         self.council_fn = council_fn
         self.bricks = {b.name: b for b in (bricks if bricks is not None else LIBRARY)}
         self.lot_size = lot_size
@@ -131,11 +106,8 @@ class SwingPaperTrader:
         self.state_path.write_text(json.dumps(asdict(self.state), indent=2), encoding="utf-8")
 
     def evaluate(self, m15_candles: list[Candle]) -> dict:
-        """Process the latest data: manage open positions, open new ones on
-        fresh entries. Returns a status snapshot."""
+        """Process the latest data: manage open positions, open new ones on"""
         events: list[str] = []
-        # Current daily regime (EMA50/200) computed once per cycle and tagged
-        # onto every fresh signal so the entry_filter can block counter-trend.
         regime = self.regime_fn(m15_candles) if self.regime_fn is not None else None
         for name, brick in self.bricks.items():
             tf = resample_timeframe(m15_candles, brick.timeframe_hours)
@@ -143,7 +115,7 @@ class SwingPaperTrader:
                 continue
             if name in self.state.open_positions:
                 self._manage(name, brick, tf, events)
-            if name not in self.state.open_positions:  # may have just closed
+            if name not in self.state.open_positions:
                 sig = latest_entry_signal(tf, brick.config)
                 if sig is not None:
                     if regime is not None:
@@ -179,7 +151,6 @@ class SwingPaperTrader:
         pos = self.state.open_positions[name]
         d = 1 if pos["direction"] == "BUY" else -1
         last_seen = datetime.fromisoformat(pos["last_bar_time"])
-        # Process every TF bar closed since we last managed this position.
         for bar in tf:
             if bar.time <= last_seen:
                 continue

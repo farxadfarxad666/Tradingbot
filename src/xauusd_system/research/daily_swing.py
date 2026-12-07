@@ -1,17 +1,4 @@
-"""Daily swing trend-follower — the first walk-forward-validated edge.
-
-Discovered after every M15 rule-based family (mean-reversion, consensus,
-intraday trend) lost money to the ~48-point spread. On the DAILY timeframe
-gold's moves are hundreds-to-thousands of points, so the spread is
-negligible, and a trend-follower with a wide ATR trailing stop captures the
-big swings: 5/6 positive walk-forward windows after realistic costs.
-
-Strategy: resample M15 -> daily; when the daily close breaks the N-day
-extreme in the direction of the EMA-fast/EMA-slow trend (and ADX confirms a
-trend), enter; protect with an ATR stop that trails the peak. Low frequency
-(~0.5-0.7 trades/month) — the profit lives in rare large swings, so do NOT
-force it to trade more.
-"""
+"""Daily swing trend-follower — the first walk-forward-validated edge."""
 from __future__ import annotations
 
 import json
@@ -26,17 +13,8 @@ from xauusd_system.research.cost_model import CostModelConfig, compute_trade_cos
 from xauusd_system.research.dataset import load_price_csv
 
 
-CONTRACT_SIZE = 100.0  # XAUUSD: 1 lot = 100 oz
+CONTRACT_SIZE = 100.0
 
-# ADX warmup = how many `adx_period` multiples of bars are fed to adx(). At the current
-# value 2 (2*period+1 bars) the DX series has exactly `period` points, so adx()'s outer
-# Wilder-smoothing loop is EMPTY — ADX collapses to a plain mean of `period` DX values,
-# biased ~1pt vs a fully-warmed ADX, which sits right on the `adx_min` entry gate
-# (audit H6 2026-06-22). Raising this to ~5 converges ADX, BUT it changes which signals
-# clear adx_min and therefore the VALIDATED edge — do NOT raise it without re-running the
-# walk-forward and re-tuning adx_min. Pinned at 2 so backtest and live stay byte-identical
-# to the validated configuration. Backtest (run_daily_swing) and live (latest_entry_signal)
-# both read this, so they can never diverge.
 ADX_WARMUP_MULT = 2
 
 
@@ -50,11 +28,7 @@ class DailySwingConfig:
     atr_period: int = 14
     stop_atr_mult: float = 2.0
     trail_atr_mult: float = 3.0
-    both_directions: bool = True  # also short downtrend breakdowns
-    # Entry archetype: "breakout" = close breaks the N-bar extreme in the
-    # trend direction (few, strong entries); "pullback" = in an established
-    # trend, enter when price retraces to EMA-fast and resumes (more entries,
-    # same trend-following edge).
+    both_directions: bool = True
     entry_mode: str = "breakout"
     lot_size: float = 0.01
     initial_balance: float = 10_000.0
@@ -64,7 +38,7 @@ class DailySwingConfig:
 class SwingTrade:
     entry_time: datetime
     exit_time: datetime
-    direction: str  # "BUY" | "SELL"
+    direction: str
     entry_price: float
     exit_price: float
     stop_loss: float
@@ -79,8 +53,7 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def resample_timeframe(m15_candles: list[Candle], hours: int) -> list[Candle]:
-    """Aggregate an M15 series into ``hours``-hour OHLCV candles, floored to a
-    UTC-midnight grid (24 -> daily, 4 -> H4, 1 -> H1)."""
+    """Aggregate an M15 series into ``hours``-hour OHLCV candles, floored to a"""
     step = hours * 3600
     by_bucket: dict = {}
     order: list = []
@@ -155,7 +128,7 @@ def run_daily_swing(
                 direction = 1
             elif cfg.both_directions and (not uptrend) and prev.high >= ef and bar.close < ef and bar.close < prev.close:
                 direction = -1
-        else:  # breakout
+        else:
             if uptrend and bar.close > prior_high:
                 direction = 1
             elif cfg.both_directions and (not uptrend) and bar.close < prior_low:
@@ -172,11 +145,6 @@ def run_daily_swing(
         exit_reason = "trailing_stop"
         for j in range(i + 1, n):
             cj = daily[j]
-            # NO intrabar look-ahead (audit H8): test the bar against the stop established
-            # by PRIOR bars FIRST, then ratchet the stop with THIS bar's extreme for future
-            # bars. The old order raised the stop using this bar's high and then tested this
-            # bar's low against the just-raised level — booking an exit that only existed
-            # because of a high we can't prove came before the low → optimistic R.
             if direction == 1:
                 if cj.low <= stop:
                     exit_price, exit_i = stop, j
@@ -218,12 +186,7 @@ def run_daily_swing(
 
 
 def latest_entry_signal(candles: list[Candle], config: DailySwingConfig | None = None) -> dict | None:
-    """Evaluate the entry rule on the most recent CLOSED bar (live use).
-
-    Returns {direction, entry_price, stop_loss, adx, atr} if the latest bar is
-    a fresh breakout-in-trend entry, else None. Position state is the caller's
-    concern — this only answers 'is now an entry trigger for this brick'.
-    """
+    """Evaluate the entry rule on the most recent CLOSED bar (live use)."""
     cfg = config or DailySwingConfig()
     warmup = max(cfg.ema_slow, cfg.breakout_lookback, cfg.adx_period + 1)
     if len(candles) <= warmup:
@@ -249,7 +212,7 @@ def latest_entry_signal(candles: list[Candle], config: DailySwingConfig | None =
             direction = 1
         elif cfg.both_directions and (not uptrend) and prev.high >= ema_fast and bar.close < ema_fast and bar.close < prev.close:
             direction = -1
-    else:  # breakout
+    else:
         if uptrend and bar.close > prior_high:
             direction = 1
         elif cfg.both_directions and (not uptrend) and bar.close < prior_low:
@@ -273,7 +236,6 @@ def daily_swing_report(trades: list[SwingTrade], initial_balance: float = 10_000
     gross_loss = -sum(t.pnl for t in trades if t.pnl < 0)
     net = sum(t.pnl for t in trades)
     pf = (gross_win / gross_loss) if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0)
-    # Max drawdown over the equity curve.
     equity = initial_balance
     peak = initial_balance
     max_dd = 0.0
@@ -310,12 +272,7 @@ def walk_forward_daily_swing(
     windows: list[tuple[str, str, str]] | None = None,
     seed: int = 42,
 ) -> dict:
-    """Rolling out-of-sample walk-forward of the daily swing strategy.
-
-    Daily resampling is parameter-free and the strategy fits nothing on a
-    train slice, so every window is pure OOS — the schedule just slices the
-    realised trades by entry date. Applies the spec green-light verdict.
-    """
+    """Rolling out-of-sample walk-forward of the daily swing strategy."""
     cfg = config or DailySwingConfig()
     win = windows or DEFAULT_WF_WINDOWS
     daily = resample_daily(load_price_csv(price_path))

@@ -35,12 +35,6 @@ class RiskConfig:
     position_risk_budget_pcts: tuple[float, ...] = (2.0, 2.0, 1.5, 1.0, 1.0)
     max_total_open_risk_pct: float = 10.0
     max_total_open_lot_size: float = 0.05
-    # H5 audit: block pyramiding when combined open_risk_amount exceeds this
-    # fraction (0..1) of `max_total_open_risk_pct`. Default 0.6 leaves the last
-    # 40% of the portfolio budget as headroom for live volatility on existing
-    # positions, instead of spending the whole budget on add-ons that then
-    # have no room to breathe. Set to 1.0 to disable (allow add-ons up to the
-    # full hard cap).
     pyramid_open_risk_threshold_pct: float = 0.6
     max_daily_loss_pct: float = 8.0
     max_floating_loss_pct: float = 8.0
@@ -57,173 +51,47 @@ class RiskConfig:
     block_high_impact_news: bool = True
     block_high_political_risk: bool = True
     require_protected_positions: bool = True
-    # Deprecated compatibility field. Account type is no longer a trade gate;
-    # live safeguards are risk-based and apply to every account.
     require_demo_account: bool = False
     live_trading_enabled: bool = False
     session_gate_enabled: bool = True
-    session_blocked_hours_utc: tuple[int, ...] = ()         # blocks BOTH directions at these UTC hours
-    session_blocked_sell_hours_utc: tuple[int, ...] = (18, 21)  # blocks SELL only: bear overnight risk
-    session_blocked_buy_hours_utc: tuple[int, ...] = ()     # blocks BUY only: future use for bull risk
-    # Live execution safety gate: minimum |signal score| required at the
-    # broker-send step. Defended separately from `min_signal_score` (which
-    # the risk engine uses) so the dashboard can keep a stricter live floor.
-    # Edited via the dashboard at runtime; trader_loop reads the live value
-    # on every iteration through load_runtime_app_config.
+    session_blocked_hours_utc: tuple[int, ...] = ()
+    session_blocked_sell_hours_utc: tuple[int, ...] = (18, 21)
+    session_blocked_buy_hours_utc: tuple[int, ...] = ()
     live_min_signal_score: float = 70.0
-    # Hard $ cap on theoretical single-position loss (lot * stop_distance *
-    # contract_size). 0 = disabled. Percentage-based caps scale with equity
-    # but do not bound absolute dollars; on a $200k account 3% slot risk
-    # admits up to $6k single-trade loss. 2026-05-18 produced a -$2952
-    # single position because of this. Setting e.g. 1500 caps the worst
-    # case per position; if the calculated lot would breach the cap, the
-    # engine shrinks lot to fit. If even 0.01 lot exceeds the cap (very
-    # wide stop), the trade is rejected.
     max_single_loss_usd: float = 0.0
-    # Daily losing-positions circuit breaker. 0 = disabled. Once the count
-    # of today's closed positions with negative net PnL reaches this value,
-    # all new live entries are rejected for the rest of the UTC day. Forces
-    # a cool-down after bad days instead of letting losses compound.
     max_losing_positions_per_day: int = 0
-    # Hard veto: require Profit Lab to have at least one promoted candidate
-    # before live execution is allowed. Default False (legacy behavior).
-    # When True, trader_loop reads `artifacts/profit_lab.json` and blocks
-    # live entries if `promote_count <= 0`. Use this gate before scaling
-    # — it makes the live system honor the same "ready_to_scale" verdict
-    # the validation report shows on the dashboard.
     require_profit_lab_promotion: bool = False
-    # Profit Lab artifact age cap. 0 = ignore freshness. Otherwise the
-    # artifact's `generated_at` must be within N hours or the gate fails
-    # closed (treated as "no promotion proof").
     profit_lab_max_age_hours: int = 168
-    # Direction ensemble override. 0 = disabled. When > 0, the final signal
-    # action must be echoed by at least N direction-emitting agents
-    # (technical, gold_regime, structure_fibonacci, ai_technical when
-    # openai-provided). Removes the single-point-of-failure where
-    # `technical` alone drives the score above min_signal_score while
-    # other direction agents disagree. audit P0: SELL bias dominates
-    # — this is the architectural fix.
     min_direction_agreement: int = 0
-    # Asymmetric TechnicalAgent thresholds. Gold has a structural overnight
-    # gap-up bias (documented in pattern_detector.py); identical thresholds
-    # for BUY (>=45) and SELL (<=-45) over-emit SELL signals that get caught
-    # by gap traps. Stricter SELL threshold compensates for the asymmetric
-    # probability. Set both to the same magnitude to restore legacy behavior.
     technical_buy_threshold: float = 45.0
     technical_sell_threshold: float = -55.0
-    # Regime-adaptive TP scaling. In mixed/chop regimes the 1.8R fallback
-    # hit-rate drops to ~35%; scaling the target down (e.g. 0.8 → 1.44R)
-    # trades reward for hit probability. Detected from the gold_regime
-    # agent's bias/confidence in the live signal. 1.0 = disabled.
     tp_multiplier_mixed_regime_factor: float = 0.8
-    # AI A/B switch. When True, ai_technical / ai_fundamental /
-    # ai_macro_political receive zero weight in the aggregator even when
-    # their provider tag says "openai". Lets the operator A/B-compare live
-    # journal behavior with and without LLM input without changing keys or
-    # restarting. Default False = legacy behavior (provider-tag gated).
     disable_ai_agents: bool = False
-    # Per-agent AI kill list. These named AI agents are
-    # never invoked — the engine sets agent.enabled=False so no OpenAI call is
-    # made (cost saved) and they return NEUTRAL/provider="disabled" (zero
-    # weight). Default disables ai_technical and ai_macro_political: over 30
-    # days / 11k+ and 3k+ matured outcomes both scored ~44% directional hit
-    # rate with NEGATIVE net move — anti-signal we were paying gpt-5.4 for.
-    # ai_fundamental (~52.9%) is kept. Set to () to re-enable all.
     disabled_ai_agents: tuple[str, ...] = ("ai_technical", "ai_macro_political")
-    # Hard news blackout window in minutes around high-impact USD releases
-    # (CPI / NFP / FOMC / PCE / PPI / GDP). 0 = disabled. When > 0,
-    # trader_loop rejects entries within ±N minutes of any matching event
-    # in the loaded economic calendar regardless of the boolean
-    # `high_impact_event_now/_soon` flags, which can lag the actual release
-    # time by several minutes. FundingPips-style 10 min minimum is the
-    # baseline; 30 min mirrors the spread/slippage spike empirically
-    # observed for XAUUSD in published prop-firm case studies.
     news_blackout_minutes: int = 30
-    # Preferred session windows (UTC hours, inclusive). XAUUSD published
-    # research (MQL5 #770149, QuantVPS, FTMO case studies) shows ~70% of
-    # daily range and the highest empirical winrate occur in London open
-    # (08-10 UTC) and London/NY overlap (14-17 UTC). Outside these hours,
-    # entries face wider spread and choppier price action.
-    # When non-empty, signals OUTSIDE these hours must clear
-    # min_signal_score + `outside_preferred_score_penalty` to pass.
-    # Default empty tuple = disabled (legacy back-compat); operator
-    # enables via dashboard. Suggested live values: hours (8,9,10,14,15,16)
-    # + penalty 10.0 per audit.
     preferred_session_hours_utc: tuple[int, ...] = ()
     outside_preferred_score_penalty: float = 10.0
-    # Consecutive-loss circuit breaker (Kaminski-Lo SSRN 968338, arXiv
-    # 2604.27150). After N consecutive losing positions today, all entries
-    # are blocked until UTC midnight. At N-1 the next trade's lot is
-    # multiplied by `consecutive_loss_lot_reduction` (variance cut). 0
-    # disables. Default 0 (off, back-compat); recommend 3 + 0.25 reducer.
     max_consecutive_losses_per_day: int = 0
     consecutive_loss_lot_reduction: float = 0.25
-    # Tick-volume breakout filter. When > 0, TechnicalAgent demotes a
-    # breakout observation to NEUTRAL unless the M15 entry bar's tick
-    # volume is at least `tick_volume_breakout_multiplier × SMA(volume, N)`.
-    # Filters 30-50% of false breakouts on quiet bars (Quantum 2025).
-    # 0 disables. Round-3 audit #6.
     tick_volume_breakout_multiplier: float = 0.0
     tick_volume_lookback_bars: int = 20
-    # MT5 execution circuit breaker (round-3 audit #7).
-    # When current tick spread > `spread_shock_multiplier × median(recent
-    # spreads, last N decisions)`, a shock event is recorded and the risk
-    # engine rejects new entries for `spread_shock_cooldown_seconds`
-    # following the event. 0 multiplier disables the gate entirely.
     spread_shock_multiplier: float = 0.0
     spread_shock_lookback: int = 100
     spread_shock_cooldown_seconds: int = 900
-    # REQUOTE/RESEND retry behaviour for `mt5_connector.send_order`.
-    # 0 retries = legacy fail-fast. Each retry bumps the requested
-    # deviation by `mt5_retry_deviation_step_points` to absorb the move.
     mt5_send_max_retries: int = 0
     mt5_retry_deviation_step_points: int = 5
-    # MTF D1 trend filter (round-3 #4 + research MQL5 ICT Golden Confluence
-    # 2025: COMEX gold WR 54→67% with D1 alignment). When True, BUY entries
-    # are rejected when D1 close is below D1 EMA200; SELL entries rejected
-    # when D1 close is above D1 EMA200. Requires `candles_d1` in snapshot
-    # (LiveDataSource provides). Disabled by default to preserve back-compat.
     enable_mtf_d1_trend_filter: bool = False
     mtf_d1_ema_period: int = 200
-    # When MTF D1 filter is enabled but the snapshot has no/insufficient D1
-    # candles, the legacy behaviour silently skipped the gate. That made a
-    # data-source outage invisibly disable a configured safety filter. With
-    # this flag True (default), the engine instead rejects the trade and
-    # surfaces the data gap. Operators can set False to opt into the legacy
-    # silent-skip if they explicitly want best-effort filtering.
     require_d1_candles_for_mtf_filter: bool = True
-    # Dynamic agent weighting. When True, the aggregator
-    # multiplies each agent's static weight by a factor derived from that
-    # agent's historical hit rate at the trade horizon
-    # (artifacts/agent_performance_{h}.json): hit-rate <50% scales toward 0,
-    # >~53% toward a 1.5x cap. Agents with fewer than
-    # `dynamic_weight_min_samples` matured outcomes are left at their static
-    # weight (neutral 1.0x) — insufficient evidence to adjust. Set False to
-    # restore the legacy static-weight behaviour without a code change.
     dynamic_agent_weighting_enabled: bool = True
     dynamic_weight_min_samples: int = 500
-    # Use isotonic-calibrated confidence for the threshold/action decision
-    # (audit 3.3). Requires artifacts/calibration_mapping.json (generated from
-    # the journal by research.score_calibration.write_calibration_mapping).
-    # Default False — calibration stays observability-only until a walk-forward
-    # confirms the mapping generalises out-of-sample.
     use_calibrated_confidence: bool = False
-    # Consensus aggregation mode (post-audit, operator request). Instead of the
-    # technical-led forecast, every non-neutral agent votes in its OWN
-    # direction weighted by its confidence; a trade fires only when the
-    # majority side clears both gates: at least `consensus_min_agents` agents
-    # agree AND the net agreement fraction >= `consensus_min_fraction`. No
-    # hit-rate gating, no inversion — all agents play forward, selectivity (not
-    # agent removal) is what makes it effective. Default off.
     consensus_mode_enabled: bool = False
     consensus_min_agents: int = 5
     consensus_min_fraction: float = 0.6
 
     def for_horizon(self, horizon: str, symbol: SymbolConfig) -> tuple["RiskConfig", SymbolConfig]:
         profile = HORIZON_PROFILES[horizon]
-        # Runtime/dashboard risk is the source of truth. Horizon profiles keep
-        # execution context such as descriptive metadata and observed spread
-        # bands, but they must not silently override live risk controls.
         risk = RiskConfig(
             risk_per_trade_pct=self.risk_per_trade_pct,
             position_risk_budget_pcts=self.position_risk_budget_pcts,
@@ -297,29 +165,11 @@ class RiskConfig:
 @dataclass(frozen=True)
 class AgentWeights:
     technical: float = 50.0
-    # Higher-timeframe (D1+H4) trend authority — analyses the SAME timeframe
-    # the swing edge trades, so the council confirms big trend trades the
-    # H1-based agents miss. High weight: it is the trend voice on the edge's
-    # own horizon. Observation→live gated by walk-forward like any agent.
     trend_context: float = 40.0
-    # Candlestick price-action patterns (engulfing/pin/doji) on D1+H4 — an
-    # independent read of raw candle anatomy, no indicators. Supplementary
-    # weight; observation→live gated by walk-forward like any agent.
     candlestick: float = 20.0
     gold_regime: float = 25.0
-    # Demoted to observation-only after meta-filter walk-forward 2026: 41 BUY
-    # breakout votes, WR=0%, avg=-100 pts. Historical 5-year discovery showed
-    # 52.54% WR but live execution loses 100% — likely persistent re-vote on
-    # every tick once price > previous_24_bar_high, or label-leak in research.
-    # Operator can re-enable in dashboard after a better implementation passes
-    # walk-forward. Agent still emits decisions for journal/research.
     model_ranked_indicator: float = 0.0
     structure_fibonacci: float = 8.0
-    # Demoted to observation-only after meta-filter walk-forward 2026: 5 votes,
-    # WR=0%, all losses. Sample tiny but consistent with model_ranked failure
-    # mode (persistent breakout signal). Critical-time bonus in aggregator
-    # still fires only with same-direction primary agreement at news events
-    # (safer subset).
     rectangle_breakout: float = 0.0
     fundamental: float = 35.0
     political: float = 15.0
@@ -327,12 +177,7 @@ class AgentWeights:
     ai_fundamental: float = 15.0
     ai_macro_political: float = 20.0
     correlation_veto: float = 10.0
-    # Agent always emits Bias.NEUTRAL (advisory only) — weight had no effect
-    # on score, only metadata. Set to 0 to make intent explicit; aggregator
-    # math is unchanged.
     volatility_regime: float = 0.0
-    # Observation-only until walk-forward proves edge (per engine.py comment).
-    # Operator bumps weight in dashboard to bring it live.
     mean_reversion: float = 0.0
 
 
@@ -789,18 +634,7 @@ def save_runtime_app_config(
     *,
     risk_mode: str | None = None,
 ) -> None:
-    """Atomically persist runtime risk config to ``path``.
-
-    trader_loop / position_guard / api each reload this file on every
-    iteration. A non-atomic ``write_text`` would let a reader observe
-    truncated/partial JSON during a dashboard config edit — at best
-    JSONDecodeError silently drops all runtime overrides for that tick,
-    at worst a parsed-but-mixed state is used to size a live trade.
-
-    The write goes to a sibling temp file in the same directory and
-    is renamed via ``os.replace`` which is atomic on Windows and POSIX
-    when source and destination share a filesystem.
-    """
+    """Atomically persist runtime risk config to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     risk_payload = {key: value for key, value in asdict(config.risk).items() if key in RUNTIME_RISK_FIELDS}
     payload: dict[str, Any] = {"risk": risk_payload}

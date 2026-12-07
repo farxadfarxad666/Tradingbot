@@ -1,22 +1,10 @@
-"""Realistic per-night swap costs for the portfolio backtest.
-
-The headline backtest charges only a one-shot spread. This adds the dominant
-unmodeled cost for a multi-day trend book: overnight SWAP, using the broker's
-REAL per-instrument rates pulled from MT5 (swap_long/short, swap_mode, the
-triple-swap weekday). Expressed as an R-multiple hit per trade so it slots into
-`instrument_trades` directly.
-
-For POINTS swap mode the value-per-point cancels against the stop distance, so
-swap_R = swap_points * nights * point / stop_distance — currency-independent.
-For CURRENCY mode we divide the money swap by the per-lot loss at the stop.
-"""
+"""Realistic per-night swap costs for the portfolio backtest."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
 
 from xauusd_system.research import db
 
-# snapshot of XM rates (2026-06, pulled from MT5) — used if MT5 isn't available.
 FALLBACK_SWAP = {
     "GOLD":   {"long": -93.39, "short": 10.74, "mode": 1, "point": 0.01, "tick_size": 0.01, "tick_value": 1.0, "roll3": 3},
     "BTCUSD": {"long": -2659.07, "short": -2659.07, "mode": 1, "point": 0.01, "tick_size": 0.01, "tick_value": 0.01, "roll3": 7},
@@ -57,16 +45,13 @@ def _triple_weekday(roll3: int) -> int:
 
 
 def count_nights(entry: datetime, exit_t: datetime, roll3: int) -> int:
-    """Swap nights held. Brokers charge swap only on WEEKDAY rollovers — there is no
-    Sat/Sun rollover; the triple-swap weekday (usually Wed/Fri) is charged x3 to cover
-    the weekend. So count weekday nights, the triple weekday x3, and SKIP Sat/Sun —
-    counting every calendar day PLUS a triple double-charged the weekend (audit M6)."""
+    """Swap nights held. Brokers charge swap only on WEEKDAY rollovers — there is no"""
     triple_wd = _triple_weekday(roll3)
     nights = 0
     d = entry.date() + timedelta(days=1)
     while d <= exit_t.date():
         wd = d.weekday()
-        if wd not in (5, 6):  # no Sat/Sun rollover
+        if wd not in (5, 6):
             nights += 3 if wd == triple_wd else 1
         d += timedelta(days=1)
     return nights
@@ -82,7 +67,7 @@ def swap_r(entry: dict, direction: str, entry_time: datetime, exit_time: datetim
     nights = count_nights(entry_time, exit_time, entry["roll3"])
     if nights == 0:
         return 0.0
-    if entry["mode"] == 1:  # POINTS — value-per-point cancels with stop distance
+    if entry["mode"] == 1:
         return swap * nights * entry["point"] / stop_dist
-    loss_per_lot = stop_dist / entry["tick_size"] * entry["tick_value"]  # CURRENCY per lot
+    loss_per_lot = stop_dist / entry["tick_size"] * entry["tick_value"]
     return swap * nights / loss_per_lot if loss_per_lot else 0.0

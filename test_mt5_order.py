@@ -16,7 +16,6 @@ print(f"Account: {mt5.account_info().login} server={mt5.account_info().server} b
 print(f"Trade allowed: {mt5.account_info().trade_allowed}")
 print()
 
-# Find gold symbol
 candidates = ("GOLD", "XAUUSD", "XAUUSD.", "GOLD#", "XAUUSDm", "XAU/USD")
 symbol = None
 for c in candidates:
@@ -41,13 +40,11 @@ print(f"  trade_mode={info.trade_mode} filling_mode={info.filling_mode}")
 print(f"  point={info.point} digits={info.digits}")
 print()
 
-# Check stop level
 stop_level = info.trade_stops_level
 print(f"  stops_level={stop_level} points (min distance)")
 min_dist = max(stop_level, 500) * info.point
 print(f"  using distance={min_dist}")
 
-# Try order_check first (dry run)
 price = tick.ask
 sl = round(price - min_dist, info.digits)
 tp = round(price + min_dist * 1.8, info.digits)
@@ -78,7 +75,6 @@ else:
         print(f"  margin={check.margin} free_margin={check.margin_free}")
         print(f"  ORDER CHECK PASSED - ready to send")
 
-        # Actually send the order
         print()
         print(f"=== order_send (REAL) ===")
         result = mt5.order_send(request)
@@ -93,7 +89,6 @@ else:
     else:
         print(f"  ORDER CHECK FAILED: {check}")
 
-# Try FOK filling if IOC failed
 if check and check.retcode != 0:
     print()
     print("=== Retry with ORDER_FILLING_FOK ===")
@@ -107,7 +102,6 @@ if check and check.retcode != 0:
             if result2.retcode == mt5.TRADE_RETCODE_DONE:
                 print(f"  SUCCESS with FOK! order={result2.order}")
 
-# Try RETURN filling
 if check and check.retcode != 0:
     print()
     print("=== Retry with ORDER_FILLING_RETURN ===")

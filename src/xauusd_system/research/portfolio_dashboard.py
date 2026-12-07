@@ -1,14 +1,4 @@
-"""Single live page for the running trend portfolio.
-
-One self-contained HTML page that answers, at a glance: how the real account is
-doing, what is open right now, what the system is WAITING on (breakout
-proximity, incl. gold), what it recently closed, and whether the plumbing is
-healthy. Reads the live trader's state/status JSON + the breakout monitor's
-proximity computation + a best-effort MT5 snapshot for floating P&L. Generate:
-
-    python -m xauusd_system.research.portfolio_dashboard
-    # -> data/runtime/portfolio_dashboard.html  (also served at /ui/portfolio)
-"""
+"""Single live page for the running trend portfolio."""
 from __future__ import annotations
 
 import json
@@ -25,10 +15,8 @@ from xauusd_system.research.portfolio import (
 )
 from xauusd_system.research.portfolio_breakout_monitor import proximity_report
 
-# live config — sourced from portfolio.py (single source of truth) so the dashboard
-# can never show a budget/size that differs from what the live trader actually runs.
-RISK_BUDGET_PCT = round(TOTAL_RISK_BUDGET * 100, 2)   # 10.8% (derived; see portfolio.py)
-PER_TRADE_PCT = round(PER_TRADE_RISK_PCT * 100, 2)    # 0.6% (derived; see portfolio.py)
+RISK_BUDGET_PCT = round(TOTAL_RISK_BUDGET * 100, 2)
+PER_TRADE_PCT = round(PER_TRADE_RISK_PCT * 100, 2)
 MAX_PER_SYMBOL = _MAX_PER_SYMBOL
 DAILY_LIMIT_PCT = 5.0
 TOTAL_LIMIT_PCT = 10.0
@@ -49,25 +37,18 @@ def _load(path: str) -> dict:
 
 
 def _read_alert() -> dict:
-    """Read the supervisor's crash-loop give-up sentinel (written when a child is
-    abandoned). Surfaced as a red banner so a downed trader is visible on the live
-    page, not just in a console nobody watches. {} when there's no active alert."""
+    """Read the supervisor's crash-loop give-up sentinel (written when a child is"""
     return _load(ALERT_PATH)
 
 
 def _mt5_snapshot() -> dict:
-    """Best-effort: real equity + floating P&L per ticket + the bot's realized
-    P&L per month. Empty on any failure."""
+    """Best-effort: real equity + floating P&L per ticket + the bot's realized"""
     try:
         import MetaTrader5 as mt5
         if not mt5.initialize():
             return {}
         ai = mt5.account_info()
         floats = {p.ticket: p.profit for p in (mt5.positions_get() or []) if p.magic == 770_001}
-        # realized P&L of THIS bot's trades only (magic 770001 — excludes the legacy
-        # gold orphan), from the broker's deal history: net = profit + swap +
-        # commission. Authoritative "what the bot actually made", per month AND per
-        # year (with the max intra-year drawdown of the cumulative realized curve).
         deals = mt5.history_deals_get(datetime(2026, 1, 1, tzinfo=timezone.utc),
                                       datetime.now(timezone.utc) + timedelta(days=1))
         magic_deals = sorted(
@@ -85,7 +66,7 @@ def _mt5_snapshot() -> dict:
             cum[y] += net
             peak[y] = max(peak[y], cum[y])
             yr = by_year.setdefault(y, {"pnl": 0.0, "dd": 0.0})
-            yr["dd"] = max(yr["dd"], peak[y] - cum[y])  # max drop from the intra-year peak ($)
+            yr["dd"] = max(yr["dd"], peak[y] - cum[y])
         for y in by_year:
             by_year[y]["pnl"] = cum[y]
         snap = {"equity": float(ai.equity) if ai else None,
@@ -98,8 +79,6 @@ def _mt5_snapshot() -> dict:
 
 
 def build_live_dashboard() -> dict:
-    # rebind the displayed risk values from the operator config (single source of
-    # truth; single-threaded regen so the global rebind is safe)
     global PER_TRADE_PCT, RISK_BUDGET_PCT, MAX_PER_SYMBOL
     from xauusd_system.research.portfolio_config import load_config
     _cfg = load_config()
@@ -109,8 +88,6 @@ def build_live_dashboard() -> dict:
     status = _load(STATUS_PATH)
     state = _load(STATE_PATH)
     mt5 = _mt5_snapshot()
-    # BOT's own balance (bot-scoped notional, magic 770001) — NOT the shared account
-    # balance, so analytics/drawdown reflect only the bot's operations, not manual trades.
     balance = status.get("balance") or state.get("balance") or 0.0
     peak = state.get("peak") or balance
     equity = mt5.get("equity")
@@ -128,9 +105,6 @@ def build_live_dashboard() -> dict:
             })
     positions.sort(key=lambda r: (r["symbol"], r["tf"]))
 
-    # don't list a (symbol, brick) as "waiting"/"ready" if it's ALREADY open — after
-    # entry, price often sits back near the breakout level, which would otherwise
-    # show the held position as still waiting to enter (confusing).
     open_pairs = {(sym, name) for sym, bricks in (state.get("positions") or {}).items() for name in bricks}
     prox = [r for r in proximity_report() if r["regime_ok"] and (r["symbol"], r["brick"]) not in open_pairs]
     waiting = [r for r in prox if r["dist_atr"] > 0][:10]
@@ -139,16 +113,12 @@ def build_live_dashboard() -> dict:
     closed = list(reversed(state.get("closed") or []))[:10]
     dd_pct = (peak - balance) / peak * 100.0 if peak else 0.0
     realized_day_pnl = float(status.get("day_pnl") or 0.0)
-    # The live daily-5% kill-switch is measured on EQUITY (incl floating), so the
-    # dashboard's daily figure must be the floating one too — otherwise it shows
-    # $0 while an open book bleeds toward the stop. Fall back to realized P&L when
-    # the floating figure is absent (paper mode / pre-guard status files).
     fday = status.get("day_equity_pnl")
     day_pnl = float(fday) if fday is not None else realized_day_pnl
 
     realized_by_month = mt5.get("realized_by_month") or {}
     realized_by_year = mt5.get("realized_by_year") or {}
-    if not realized_by_month:  # MT5 history unavailable -> fall back to the trader's own closed log
+    if not realized_by_month:
         agg: dict[str, float] = defaultdict(float)
         cl = sorted(((c.get("exit_time") or "", float(c.get("pnl") or 0.0)) for c in (state.get("closed") or [])),
                     key=lambda x: x[0])
@@ -191,7 +161,7 @@ def render_html(d: dict) -> str:
     dd_color = "#16a34a" if d["dd_pct"] <= TOTAL_LIMIT_PCT else "#dc2626"
     day_color = "#16a34a" if d["day_pnl_pct"] >= -DAILY_LIMIT_PCT else "#dc2626"
     risk_color = "#16a34a" if d["open_risk_pct"] <= RISK_BUDGET_PCT + 0.01 else "#f59e0b"
-    state_badge = ("#dc2626", "⛔ ОСТАНОВЛЕНА (kill-switch)") if halted else ("#16a34a", "● РАБОТАЕТ")
+    state_badge = ("#dc2626", "ОСТАНОВЛЕНА (kill-switch)") if halted else ("#16a34a", "● РАБОТАЕТ")
     eq = d["equity"]
     eq_html = f'<div style="color:#94a3b8;font-size:13px">эквити ${_fmt(eq,0)}</div>' if eq else ""
 
@@ -204,7 +174,6 @@ def render_html(d: dict) -> str:
             fl = p["floating"]
             flcol = "#16a34a" if (fl or 0) >= 0 else "#dc2626"
             fl_html = f'<span style="color:{flcol}">${fl:+,.2f}</span>' if fl is not None else "—"
-            # flag positions on a symbol that's no longer traded (winding down to its stop)
             ret = '' if p["symbol"] in DEFAULT_SYMBOLS else ' <span style="color:#f59e0b;font-size:9px">выводится</span>'
             out += (f'<tr><td><b>{p["symbol"]}</b>{ret}</td><td>{p["tf"]}</td>'
                     f'<td style="color:{dcol}">{p["direction"]}</td><td>{_fmt(p["lot"])}</td>'
@@ -221,7 +190,7 @@ def render_html(d: dict) -> str:
             dcol = "#16a34a" if r["direction"] == "BUY" else "#dc2626"
             near = "#f59e0b" if r["dist_atr"] <= 0.3 else "#cbd5e1"
             adxcol = "#16a34a" if r["adx_ok"] else "#dc2626"
-            flame = " 🔥" if r["dist_atr"] <= 0.25 and r["adx_ok"] else ""
+            flame = " " if r["dist_atr"] <= 0.25 and r["adx_ok"] else ""
             out += (f'<tr><td><b>{r["symbol"]}</b>{flame}</td><td>{r["brick"].replace("_swing","").upper()}</td>'
                     f'<td style="color:{dcol}">{r["direction"]}</td>'
                     f'<td style="text-align:right;color:{near}">{r["dist_pct"]:+.2f}%</td>'
@@ -243,7 +212,7 @@ def render_html(d: dict) -> str:
     ready_note = ""
     if d["ready"]:
         names = ", ".join(f'{r["symbol"]} {r["brick"].replace("_swing","").upper()}' for r in d["ready"][:5])
-        ready_note = f'<div class="panel" style="border-left:3px solid #16a34a"><b>🔥 Готовы войти прямо сейчас:</b> {names}</div>'
+        ready_note = f'<div class="panel" style="border-left:3px solid #16a34a"><b>Готовы войти прямо сейчас:</b> {names}</div>'
 
     rm = d.get("realized_by_month") or {}
     pnl_total = sum(rm.values())
@@ -273,7 +242,7 @@ def render_html(d: dict) -> str:
         bg = "#7f1d1d" if al.get("severity") == "critical" else "#7c2d12"
         alert_banner = (f'<div style="background:{bg};border:1px solid #ef4444;border-radius:10px;'
                         f'padding:12px 15px;margin-bottom:14px;color:#fecaca;font-size:13px;font-weight:700">'
-                        f'🚨 СУПЕРВИЗОР: {al["message"]} '
+                        f'СУПЕРВИЗОР: {al["message"]} '
                         f'<span style="font-weight:400;color:#fca5a5">({(al.get("at") or "")[:19]} UTC)</span></div>')
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -297,9 +266,9 @@ nav{{display:flex;gap:8px;margin-bottom:14px}}
 nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
 nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
-<nav><a class="active" href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест по месяцам</a><a href="/settings">⚙️ Настройки</a></nav>
+<nav><a class="active" href="/">Живая система</a><a href="/backtest">Бэктест по месяцам</a><a href="/settings">Настройки</a></nav>
 {alert_banner}
-<h1>📈 Trend Portfolio — живая система</h1>
+<h1>Trend Portfolio — живая система</h1>
 <div class="sub">обновлено {upd} UTC · автообновление 60с · {mt5_badge} · {len(DEFAULT_SYMBOLS)} инструмента · D1/H4/H2/H1</div>
 
 <div style="margin-bottom:14px"><span class="badge" style="background:{state_badge[0]}">{state_badge[1]}</span></div>
@@ -315,35 +284,35 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 
 {ready_note}
 
-<div class="panel"><h2>📌 Открытые позиции</h2><table>
+<div class="panel"><h2>Открытые позиции</h2><table>
 <tr><th>Инстр</th><th>ТФ</th><th>Напр</th><th>Лот</th><th>Вход</th><th>Стоп</th><th style="text-align:right">Риск</th><th style="text-align:right">Float</th></tr>
 {pos_rows()}</table></div>
 
 <div class="panel"><h2>⏳ Что ждёт — близость к пробою</h2><table>
 <tr><th>Инстр</th><th>ТФ</th><th>Напр</th><th style="text-align:right">До пробоя</th><th style="text-align:right">ATR</th><th style="text-align:right">ADX</th></tr>
 {wait_rows()}</table>
-<div style="color:#94a3b8;font-size:11px;margin-top:8px">🔥 = почти пробой + сильный ADX · красный ADX = тренд слаб, вход не сработает</div></div>
+<div style="color:#94a3b8;font-size:11px;margin-top:8px">= почти пробой + сильный ADX · красный ADX = тренд слаб, вход не сработает</div></div>
 
-<div class="panel"><h2>✅ Последние закрытия</h2><table>
+<div class="panel"><h2>Последние закрытия</h2><table>
 <tr><th>Инстр</th><th>ТФ</th><th>Напр</th><th style="text-align:right">R</th><th style="text-align:right">P&L</th></tr>
 {closed_rows()}</table></div>
 
-<div class="panel" style="border-left:3px solid #16a34a"><h2>💰 Реальный P&L бота по месяцам</h2><table>
+<div class="panel" style="border-left:3px solid #16a34a"><h2>Реальный P&L бота по месяцам</h2><table>
 <tr><th>Месяц</th><th style="text-align:right">P&L (реализованный)</th></tr>
 {pnl_rows}
 <tr style="border-top:2px solid #475569"><td style="font-weight:700">ИТОГО</td><td style="text-align:right;font-weight:700;color:{pnl_total_col}">${pnl_total:+,.2f}</td></tr></table>
 <div style="color:#64748b;font-size:11px;margin-top:6px">Только сделки этого бота (magic 770001), из истории ТЕКУЩЕГО MT5-счёта: profit + swap + комиссия. Легаси gold (magic 260427) не входит.</div></div>
 
-<div class="panel" style="border-left:3px solid #16a34a"><h2>📅 Реальные результаты бота по годам</h2><table>
+<div class="panel" style="border-left:3px solid #16a34a"><h2>Реальные результаты бота по годам</h2><table>
 <tr><th>Год</th><th style="text-align:right">P&L (реализ.)</th><th style="text-align:right">макс просадка</th></tr>
 {year_rows}</table>
 <div style="color:#64748b;font-size:11px;margin-top:6px">Реальные сделки бота (magic 770001) на текущем счёте. Просадка = макс падение кумулятивной прибыли внутри года (% от notional бота).</div></div>
 
-<div class="panel"><h2>⚙️ Конфигурация</h2>
+<div class="panel"><h2>Конфигурация</h2>
 <div>{''.join(f'<span class="chip">{x}</span>' for x in DEFAULT_SYMBOLS)}</div>
 <div style="margin-top:10px;color:#94a3b8;font-size:12px"><b>{PER_TRADE_PCT}%/сделку</b> · риск-бюджет {RISK_BUDGET_PCT:.1f}% total · макс {MAX_PER_SYMBOL} ТФ/инструмент · kill-switch день −{DAILY_LIMIT_PCT:.0f}% по equity/плавающему / всего −{TOTAL_LIMIT_PCT:.0f}% (в prop-режиме static — без годового сброса) · стопы на брокере · трейлинг 5×ATR</div>
 <div style="margin-top:8px;color:#64748b;font-size:11px">Размер {PER_TRADE_PCT}%/сделку — из <code>portfolio_config.json</code> (правится в /settings); обоснование выбора ({RISK_SIZING_PROVENANCE['chosen_date']}) — на /backtest.</div>
-<div style="margin-top:6px;color:#fdba74;font-size:11px;line-height:1.5">🎯 <b>Честное ожидание (не цифры бэктеста):</b> ~{RISK_SIZING_PROVENANCE.get('honest_forward_cagr_pct','?')}%/год · худшая историческая просадка ~{RISK_SIZING_PROVENANCE.get('expected_real_dd_pct','?')}% (static-флор, derisk не учтён — запас больше). Бэктест ~{RISK_SIZING_PROVENANCE.get('return_cagr_pct','?')}% — удачное окно 2022-26. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
+<div style="margin-top:6px;color:#fdba74;font-size:11px;line-height:1.5"><b>Честное ожидание (не цифры бэктеста):</b> ~{RISK_SIZING_PROVENANCE.get('honest_forward_cagr_pct','?')}%/год · худшая историческая просадка ~{RISK_SIZING_PROVENANCE.get('expected_real_dd_pct','?')}% (static-флор, derisk не учтён — запас больше). Бэктест ~{RISK_SIZING_PROVENANCE.get('return_cagr_pct','?')}% — удачное окно 2022-26. Детали — на <a href="/backtest" style="color:#38bdf8">/backtest</a>.</div>
 </div>
 </body></html>"""
 
@@ -356,8 +325,7 @@ def generate(path: str | Path = "data/runtime/portfolio_dashboard.html") -> Path
 
 
 def _settings_html(cfg, saved: bool = False) -> str:
-    """Operator control panel: edit risk / capital / kill-switch / prop and save.
-    Posts to /settings; the live trader reloads the config next cycle."""
+    """Operator control panel: edit risk / capital / kill-switch / prop and save."""
     chk = "checked" if cfg.prop_mode else ""
     conv_chk = "checked" if cfg.conviction_sizing else ""
     swap_chk = "checked" if cfg.model_swap else ""
@@ -366,7 +334,7 @@ def _settings_html(cfg, saved: bool = False) -> str:
     st_sel = "selected" if cfg.prop_dd_type == "static" else ""
     syms = ", ".join(cfg.symbols)
     banner = ('<div style="background:#14532d;border:1px solid #16a34a;border-radius:8px;'
-              'padding:10px 14px;margin-bottom:14px;color:#86efac">✓ Сохранено — применится к '
+              'padding:10px 14px;margin-bottom:14px;color:#86efac">Сохранено — применится к '
               'боту в течение цикла (≤30с по kill-switch, ≤10мин по новым входам)</div>') if saved else ""
     eff_d = cfg.effective_daily_stop_pct * 100
     eff_t = cfg.effective_total_stop_pct * 100
@@ -391,14 +359,14 @@ nav{{display:flex;gap:8px;margin-bottom:14px}} nav a{{padding:7px 14px;border-ra
 nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 button{{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 22px;font-size:14px;font-weight:600;cursor:pointer}}
 </style></head><body>
-<nav><a href="/">📈 Живая система</a><a href="/backtest">📊 Бэктест</a><a class="active" href="/settings">⚙️ Настройки</a></nav>
-<h1>⚙️ Управление рисками и капиталом</h1>
+<nav><a href="/">Живая система</a><a href="/backtest">Бэктест</a><a class="active" href="/settings">Настройки</a></nav>
+<h1>Управление рисками и капиталом</h1>
 <div class="sub" style="color:#94a3b8;font-size:12px;margin-bottom:14px">Единый конфиг — применяется и к боту, и к дашборду, и к бэктесту. Значения зажаты в безопасные пределы.</div>
 {banner}
 <div class="panel" style="border:1px solid #0f766e"><h2>Режим (пресеты)</h2>
 <form method="POST" action="/settings" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-<button type="submit" name="preset" value="challenge" style="background:{'#0f766e' if abs(cfg.per_trade_risk_pct-0.005)<1e-9 else '#334155'}">🎯 Challenge — 0.5%/сделку</button>
-<button type="submit" name="preset" value="income" style="background:{'#0f766e' if abs(cfg.per_trade_risk_pct-0.0012)<1e-9 else '#334155'}">🛡 Income — 0.12%/сделку</button>
+<button type="submit" name="preset" value="challenge" style="background:{'#0f766e' if abs(cfg.per_trade_risk_pct-0.005)<1e-9 else '#334155'}">Challenge — 0.5%/сделку</button>
+<button type="submit" name="preset" value="income" style="background:{'#0f766e' if abs(cfg.per_trade_risk_pct-0.0012)<1e-9 else '#334155'}">Income — 0.12%/сделку</button>
 <span style="color:#64748b;font-size:11px">одна кнопка ставит весь риск-блок (риск, cap 4, derisk, static-стопы); символы и капитал не трогает</span>
 </form></div>
 <form method="POST" action="/settings">
@@ -448,14 +416,12 @@ button{{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 22
 {row("Дневной лимит фирмы", "prop_daily_dd_pct", round(cfg.prop_daily_dd_pct,2), "%", "0.5")}
 </div>{prop_note}
 <div style="color:#64748b;font-size:11px;margin-top:6px">Движок enforce-ит общий стоп как trailing-от-пика (строже static — безопасно для любой фирмы).</div></div>
-<button type="submit">💾 Сохранить и применить</button>
+<button type="submit">Сохранить и применить</button>
 </form></body></html>"""
 
 
 def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_dashboard.html") -> None:  # pragma: no cover
-    """Self-contained dashboard server: a background thread regenerates the HTML
-    (the only place that touches MT5/DB) while the HTTP handler only ever reads
-    the cached file — so a page request can never fail on MT5 contention."""
+    """Self-contained dashboard server: a background thread regenerates the HTML"""
     import http.server
     import threading
     import time
@@ -469,7 +435,7 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
         while True:
             try:
                 generate(html_path)
-                if i % 15 == 0:  # backtest report is heavy — refresh ~every 30 min
+                if i % 15 == 0:
                     _bt.generate(bt_path)
             except Exception as exc:
                 print(f"dashboard regen error={type(exc).__name__}: {exc}", flush=True)
@@ -508,7 +474,7 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
                 n = int(self.headers.get("Content-Length", 0))
                 form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8"))
                 g = lambda k, d=None: (form.get(k) or [d])[0]  # noqa: E731
-                if g("preset") in PRESETS:  # one-click mode switch — risk block only
+                if g("preset") in PRESETS:
                     apply_preset(g("preset"))
                     try:
                         generate(html_path)
@@ -528,22 +494,20 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
                     "bot_start_capital": float(g("bot_start_capital", 50000)),
                     "withdraw_cushion": float(g("withdraw_cushion", 15000)),
                     "symbols": [s.strip() for s in (g("symbols", "") or "").split(",") if s.strip()],
-                    "conviction_sizing": g("conviction_sizing") is not None,  # checkbox absent = off
+                    "conviction_sizing": g("conviction_sizing") is not None,
                     "conviction_cap": int(float(g("conviction_cap", 3))),
-                    "model_swap": g("model_swap") is not None,  # checkbox absent = swap-free
-                    "derisk_enabled": g("derisk_enabled") is not None,  # checkbox absent = off
+                    "model_swap": g("model_swap") is not None,
+                    "derisk_enabled": g("derisk_enabled") is not None,
                     "derisk_floor_pct": float(g("derisk_floor_pct", 6)) / 100.0,
                     "derisk_mult": float(g("derisk_mult", 0.4)),
-                    "prop_mode": g("prop_mode") is not None,  # checkbox absent = off
+                    "prop_mode": g("prop_mode") is not None,
                     "prop_account_size": float(g("prop_account_size", 100000)),
                     "prop_dd_type": g("prop_dd_type", "trailing"),
                     "prop_max_dd_pct": float(g("prop_max_dd_pct", 10)),
                     "prop_daily_dd_pct": float(g("prop_daily_dd_pct", 5)),
                 })
                 try:
-                    generate(html_path)  # refresh the live page immediately with new values
-                    # the backtest report is heavy (~15s) — regenerate it off-thread so the
-                    # form returns at once but /backtest reflects the new config shortly
+                    generate(html_path)
                     def _bt_regen() -> None:
                         try:
                             from xauusd_system.research import portfolio_backtest_report as _bt
@@ -559,7 +523,7 @@ def serve(port: int, interval: int, path: str | Path = "data/runtime/portfolio_d
             except Exception as exc:
                 _send(self, f"<h1>ошибка сохранения</h1><pre>{exc}</pre><a href='/settings'>назад</a>".encode("utf-8"), 400)
 
-        def log_message(self, *args):  # silence per-request logging
+        def log_message(self, *args):
             return
 
     print(f"dashboard serving on http://localhost:{port}/  (regen every {interval}s)", flush=True)

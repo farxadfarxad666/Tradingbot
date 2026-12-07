@@ -1,17 +1,4 @@
-"""Swing ensemble — the 'monster brain' v1: a library of walk-forward-
-validated trend bricks run together across timeframes.
-
-Each brick is the same trend-follower (daily_swing) on a different timeframe.
-Both the daily and H4 bricks independently pass 5/6 walk-forward windows with
-realistic costs; running them together adds frequency and catches swings of
-different sizes while staying flat in chop (each brick has its own ADX gate).
-
-This is the foundation the monster grows on: add a new brick to LIBRARY only
-after it survives its own walk-forward. The regime gate is implicit today
-(trend bricks only fire when ADX confirms a trend); a richer regime selector
-slots in here once a non-trend brick (e.g. a validated range strategy) earns
-its place.
-"""
+"""Swing ensemble — the 'monster brain' v1: a library of walk-forward-"""
 from __future__ import annotations
 
 import json
@@ -38,10 +25,6 @@ class Brick:
     config: DailySwingConfig
 
 
-# Validated library — each brick passed its own walk-forward with costs.
-# daily/h4: 5/6 positive; h2: 4/6 (added for intensity — the lowest timeframe
-# that still survives; M15 and the pullback archetype were mined and FAILED,
-# so the library stays breakout-trend-follow only).
 LIBRARY: list[Brick] = [
     Brick("daily_swing", 24, DailySwingConfig(breakout_lookback=20, trail_atr_mult=3.0, adx_min=20, both_directions=True)),
     Brick("h4_swing", 4, DailySwingConfig(breakout_lookback=20, trail_atr_mult=3.0, adx_min=22, both_directions=True)),
@@ -57,8 +40,7 @@ def run_ensemble(
     to_date: str | None = None,
     seed: int = 42,
 ) -> list[tuple[str, SwingTrade]]:
-    """Run every brick on its own timeframe; return (brick_name, trade) pairs
-    sorted by entry time."""
+    """Run every brick on its own timeframe; return (brick_name, trade) pairs"""
     bricks = bricks if bricks is not None else LIBRARY
     out: list[tuple[str, SwingTrade]] = []
     for brick in bricks:
@@ -77,8 +59,7 @@ def walk_forward_ensemble(
     initial_balance: float = 10_000.0,
     seed: int = 42,
 ) -> dict:
-    """Combined walk-forward of the ensemble: per-window aggregate report plus
-    a per-brick net breakdown, with the spec green-light verdict."""
+    """Combined walk-forward of the ensemble: per-window aggregate report plus"""
     bricks = bricks if bricks is not None else LIBRARY
     win = windows or [
         ("2023-04", "2023-04-01", "2023-10-01"), ("2023-10", "2023-10-01", "2024-04-01"),
@@ -128,11 +109,7 @@ def walk_forward_ensemble(
 
 
 def current_signals(m15_candles: list[Candle], bricks: list[Brick] | None = None) -> list[dict]:
-    """Live use: which bricks have a fresh entry on their latest closed bar.
-
-    Returns one entry per triggering brick: {brick, timeframe_hours, ...signal}.
-    The live layer decides position/risk; this is the ensemble's current view.
-    """
+    """Live use: which bricks have a fresh entry on their latest closed bar."""
     bricks = bricks if bricks is not None else LIBRARY
     signals: list[dict] = []
     for brick in bricks:

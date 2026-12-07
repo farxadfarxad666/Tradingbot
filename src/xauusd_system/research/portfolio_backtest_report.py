@@ -1,20 +1,4 @@
-"""Monthly P&L + drawdown report for the live logic (served at /backtest).
-
-Runs the portfolio backtest with REAL swap at the live per-trade size (0.2% of a
-fixed $50k base, non-compounded) and renders a self-contained HTML page: monthly
-profit bars + the running drawdown. Swap is the only modeled financing cost;
-slippage/commission are not, so treat the numbers as an optimistic-ish estimate.
-
-Shows TWO curves so the headline is honest:
-  * "без лимитов" — raw sum of R (the theoretical edge, ignores risk limits);
-  * "с kill-switch" — the SAME trades run through the live risk guards: a daily
-    5% stop (resets next day) and a total 10% halt with an ANNUAL reset — risk is
-    measured per calendar year, so a 10% drawdown halts trading for the rest of
-    that year, then the baseline rebaselines on Jan 1 and the bot resumes. This is
-    the most profitable of the kill-switch handlings (a permanent latch would kill
-    the bot for good after the 2022 chop year; annual reset survives it). Live
-    `portfolio_trader_loop` mirrors this (total latch clears on the year boundary).
-"""
+"""Monthly P&L + drawdown report for the live logic (served at /backtest)."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -23,24 +7,17 @@ from pathlib import Path
 from xauusd_system.research.portfolio import (
     MAX_CONCURRENT, MAX_PER_SYMBOL, PER_TRADE_RISK_PCT, RISK_SIZING_PROVENANCE)
 
-PER_TRADE = PER_TRADE_RISK_PCT    # single source of truth (see portfolio.RISK_SIZING_PROVENANCE)
+PER_TRADE = PER_TRADE_RISK_PCT
 BASE = 50_000.0
-DAILY_STOP = 0.05    # daily loss guard (matches live --daily 5%)
-TOTAL_STOP = 0.10    # total drawdown halt; LATCHES permanently in live
-WITHDRAW_CUSHION = 15_000  # monthly-income buffer kept above $50k base (skim only above
-                           # $65k) — at 0.60%/trade this absorbs the DD so the floor is
-                           # ~never hit (0 losses vs 11 for full-skim no-cushion)
+DAILY_STOP = 0.05
+TOTAL_STOP = 0.10
+WITHDRAW_CUSHION = 15_000
 
 
 def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
-    """Walk the trade stream into a monthly equity track.
-
-    kill=False: raw sum of R. kill=True: apply the live daily-5% stop (resets each
-    day) and the total-10% halt with an ANNUAL reset — a 10% drawdown halts trading
-    for the rest of that year, then the baseline rebaselines on Jan 1 and trading
-    resumes (the most profitable handling; matches live)."""
+    """Walk the trade stream into a monthly equity track."""
     equity = BASE
-    year_start_eq = BASE  # DD floor rebaselines each Jan 1 (annual-risk rule)
+    year_start_eq = BASE
     max_dd = 0.0
     halted = False
     daily_hits = 0
@@ -55,14 +32,14 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
         y = t.exit_time.year
         m = f"{y}-{t.exit_time.month:02d}"
         day = t.exit_time.date()
-        if y != cur_year:  # new calendar year: rebaseline the DD floor + clear the halt
+        if y != cur_year:
             if kill:
                 halted = False
             year_start_eq = equity
             cur_year = y
         if day != cur_day:
             cur_day, day_start, day_blocked = day, equity, False
-        monthly_pnl.setdefault(m, 0.0)  # keep the month on the axis even if skipped
+        monthly_pnl.setdefault(m, 0.0)
         if not (kill and (halted or day_blocked)):
             pnl = t.r_multiple * r_per_dollar
             equity += pnl
@@ -71,13 +48,9 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
                 if equity - day_start <= -DAILY_STOP * day_start and not day_blocked:
                     day_blocked = True
                     daily_hits += 1
-                # account lost = equity drops 10% BELOW the year-start baseline
                 if (year_start_eq - equity) / BASE >= TOTAL_STOP and not halted:
                     halted = True
                     halt_years.add(y)
-        # DD = max drop BELOW the year-start baseline (NOT trailing from an intra-year
-        # peak): a profitable month that pulls back from a high but stays above the
-        # year-start shows 0% — it never risked the floor.
         below = max(0.0, year_start_eq - equity) / BASE * 100.0
         max_dd = max(max_dd, below)
         monthly_dd[m] = max(monthly_dd.get(m, 0.0), below)
@@ -97,12 +70,7 @@ def _walk(trades, r_per_dollar: float, *, kill: bool) -> dict:
 
 
 def _walk_withdraw(trades, r_per_dollar: float, *, keep: float = BASE) -> dict:
-    """Model monthly income: at each month-end skim profit ABOVE ``keep`` (so a
-    cushion of ``keep - BASE`` stays in the account); the $45k floor is fixed. With
-    keep=BASE there is NO cushion — every drawdown is 10% from flat $50k, so the
-    account blows up often (the danger illustration). With a buffer (keep>BASE) the
-    cushion absorbs the drawdown and losses fall to ~0. On a floor hit, re-deposit
-    $50k and continue (to count how OFTEN it blows up)."""
+    """Model monthly income: at each month-end skim profit ABOVE ``keep`` (so a"""
     bal = BASE
     cur_month = None
     income: dict[str, float] = defaultdict(float)
@@ -121,7 +89,7 @@ def _walk_withdraw(trades, r_per_dollar: float, *, keep: float = BASE) -> dict:
                 income.setdefault(cur_month, 0.0)
             cur_month = mk
         bal += t.r_multiple * r_per_dollar
-        if bal <= BASE - TOTAL_STOP * BASE:   # hit the $45k floor -> account lost
+        if bal <= BASE - TOTAL_STOP * BASE:
             losses.append(t.exit_time.strftime("%Y-%m-%d"))
             bal = BASE
     if bal > keep:
@@ -134,13 +102,8 @@ def _walk_withdraw(trades, r_per_dollar: float, *, keep: float = BASE) -> dict:
 
 
 def _apply_cap(trades: list) -> list:
-    """Filter the trade stream through the LIVE concurrency caps (max
-    MAX_CONCURRENT open positions, max MAX_PER_SYMBOL per instrument). Admit
-    greedily in entry-time order, skipping any entry that would exceed a cap —
-    this mirrors the live trader's `_allow` gate. The raw report ignores these
-    caps (it takes every signal); the capped curve is what the bot can ACTUALLY
-    hold, so it's the realistic figure."""
-    open_pos: list = []  # (exit_time, symbol)
+    """Filter the trade stream through the LIVE concurrency caps (max"""
+    open_pos: list = []
     out: list = []
     for t in sorted(trades, key=lambda x: x.entry_time):
         open_pos = [o for o in open_pos if o[0] > t.entry_time]
@@ -158,8 +121,6 @@ def build_report() -> dict:
     from xauusd_system.research.portfolio_config import load_config
     from xauusd_system.research.portfolio_costs import load_swap_table
 
-    # Rebind this module's tunables from the operator config so the report always
-    # reflects the live settings (single-threaded regen — no concurrent build_report).
     global PER_TRADE, BASE, DAILY_STOP, TOTAL_STOP, WITHDRAW_CUSHION, MAX_CONCURRENT, MAX_PER_SYMBOL
     _cfg = load_config()
     PER_TRADE = _cfg.per_trade_risk_pct
@@ -170,41 +131,27 @@ def build_report() -> dict:
     MAX_CONCURRENT = _cfg.max_concurrent
     MAX_PER_SYMBOL = _cfg.max_per_symbol
 
-    # swap modelled only if the account actually pays it (off for a swap-free account so
-    # the displayed numbers match reality) — display-only, live uses real fills.
     tbl = load_swap_table() if _cfg.model_swap else None
     trades = []
     for s in _cfg.symbols:
         trades += instrument_trades(s, swap_table=tbl)
     trades = [t for t in trades if t.exit_time]
     trades.sort(key=lambda t: t.exit_time)
-    # conviction sizing (operator-toggled): scale each trade's R by the multi-TF-alignment
-    # weight so every curve below reflects what the live bot actually sizes (single source:
-    # portfolio._conviction_weights, the same causal rule _open uses).
     if _cfg.conviction_sizing:
         from xauusd_system.research.portfolio import _conviction_weights
         cw = _conviction_weights(trades, _cfg.conviction_cap)
         for t in trades:
             t.r_multiple *= cw.get(id(t), 1.0)
 
-    r_per_dollar = PER_TRADE * BASE  # $ per 1R, fixed base (non-compounded)
+    r_per_dollar = PER_TRADE * BASE
     raw = _walk(trades, r_per_dollar, kill=False)
     kill = _walk(trades, r_per_dollar, kill=True)
-    # REALISTIC curve: the same trades the live bot can actually hold under its
-    # position caps (raw/kill take every signal — the bot can't).
     capped_trades = _apply_cap([t for t in trades if t.entry_time])
     capped = _walk(sorted(capped_trades, key=lambda t: t.exit_time), r_per_dollar, kill=True)
 
-    # per CALENDAR YEAR: P&L + max drawdown WITHIN that year (baseline resets each
-    # Jan 1) — the "risk is measured per year" view. Shows that only the 2022 chop
-    # year breaches the 10% limit; every other year stays well under it.
     by_year: dict[int, list] = defaultdict(list)
     for t in trades:
         by_year[t.exit_time.year].append(t)
-    # DD measure = max drop BELOW the year-start baseline ($50k), NOT trailing from
-    # the intra-year peak. A profitable year that pulls back from a high but stays
-    # above its start shows ~0% — it never risked the floor. "Account lost" = the
-    # below-baseline drop reaches 10% (the $45k floor at base $50k).
     per_year = []
     for y in sorted(by_year):
         eq = pnl = 0.0
@@ -214,12 +161,9 @@ def build_report() -> dict:
             eq += v
             pnl += v
             min_eq = min(min_eq, eq)
-        below = -min_eq / BASE * 100.0  # 0 if the year never went underwater vs its start
+        below = -min_eq / BASE * 100.0
         per_year.append({"year": y, "pnl": round(pnl), "max_dd": round(below, 1), "breach": below >= 10})
 
-    # Realistic monthly income keeps a cushion (skim only above BASE+cushion) so the
-    # buffer absorbs drawdowns and the account ~never hits the floor; the no-cushion
-    # full-skim is shown only as the danger number.
     withdraw = _walk_withdraw(trades, r_per_dollar, keep=BASE + WITHDRAW_CUSHION)
     withdraw_nocushion = _walk_withdraw(trades, r_per_dollar)
 
@@ -230,12 +174,10 @@ def build_report() -> dict:
         "per_year": per_year,
         "withdraw": withdraw, "withdraw_cushion": WITHDRAW_CUSHION,
         "withdraw_nocushion_losses": len(withdraw_nocushion["loss_dates"]),
-        # monthly table shows the RAW edge (all months populated, 31/52 green).
         "months": raw["months"],
         "monthly_pnl": raw["monthly_pnl"],
         "monthly_dd": raw["monthly_dd"],
         "win_months": raw["win_months"], "n_months": raw["n_months"],
-        # headline: net numbers side by side (kill = no cap; capped = realistic)
         "net": kill["net"], "return_pct": kill["return_pct"], "cagr": kill["cagr"], "max_dd": kill["max_dd"],
         "raw_net": raw["net"], "raw_return_pct": raw["return_pct"], "raw_cagr": raw["cagr"], "raw_max_dd": raw["max_dd"],
         "capped_net": capped["net"], "capped_return_pct": capped["return_pct"], "capped_cagr": capped["cagr"],
@@ -261,8 +203,7 @@ def render_html(d: dict) -> str:
         col = "#16a34a" if p >= 0 else "#dc2626"
         pw = int(min(100, abs(p) / pmax * 100))
         ddw = int(min(100, dd / ddmax * 100))
-        # flag months inside a year whose drawdown breached 10% (live halts the rest of it)
-        tag = ' <span style="color:#dc2626;font-weight:700">⚠ год пробил 10%</span>' if m.endswith("-01") and int(m[:4]) in halt_years else ''
+        tag = ' <span style="color:#dc2626;font-weight:700">год пробил 10%</span>' if m.endswith("-01") and int(m[:4]) in halt_years else ''
         rows += (f'<tr><td>{m}{tag}</td>'
                  f'<td style="text-align:right;color:{col};white-space:nowrap">${p:+,}</td>'
                  f'<td style="width:42%"><div style="background:{col};width:{pw}%;height:13px;border-radius:3px"></div></td>'
@@ -275,16 +216,14 @@ def render_html(d: dict) -> str:
         f'<td style="text-align:right;color:{"#16a34a" if r["pnl"]>=0 else "#dc2626"}">${r["pnl"]:+,}</td>'
         f'<td style="text-align:right;color:#f59e0b">−{r["max_dd"]}%</td>'
         f'<td style="text-align:right;color:{"#dc2626" if r["breach"] else "#16a34a"};font-weight:600">'
-        f'{"⚠ СЧЁТ ПОТЕРЯН" if r["breach"] else "жив"}</td></tr>'
+        f'{"СЧЁТ ПОТЕРЯН" if r["breach"] else "жив"}</td></tr>'
         for r in d["per_year"])
     wd = d["withdraw"]
-    # guard against an empty withdrawal track (no month ever exceeded the cushion —
-    # happens on a tiny/flat dataset); production has many months so these are >0
     _wd_permo = round(wd["total"] / wd["n_months"]) if wd["n_months"] else 0
     _wd_pct = round(100 * wd["income_months"] / wd["n_months"]) if wd["n_months"] else 0
     loss_months = {ld[:7] for ld in wd["loss_dates"]}
     wrows = "".join(
-        f'<tr><td>{m}{" <span style=color:#dc2626;font-weight:700>⚠ потеря счёта</span>" if m in loss_months else ""}</td>'
+        f'<tr><td>{m}{" <span style=color:#dc2626;font-weight:700>потеря счёта</span>" if m in loss_months else ""}</td>'
         f'<td style="text-align:right;color:{"#16a34a" if wd["income"][m] > 0 else "#64748b"}">'
         f'{("+$" + format(wd["income"][m], ",")) if wd["income"][m] > 0 else "0 (убыточный)"}</td></tr>'
         for m in sorted(wd["income"]))
@@ -305,11 +244,11 @@ nav{{display:flex;gap:8px;margin-bottom:14px}}
 nav a{{padding:7px 14px;border-radius:8px;font-size:13px;text-decoration:none;color:#cbd5e1;background:#1e293b}}
 nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
 </style></head><body>
-<nav><a href="/">📈 Живая система</a><a class="active" href="/backtest">📊 Бэктест по месяцам</a><a href="/settings">⚙️ Настройки</a></nav>
-<h1>📊 Бэктест по месяцам + просадка</h1>
-<div style="background:#7c2d12;border:1px solid #ea580c;border-radius:10px;padding:11px 14px;margin:6px 0 14px;color:#fed7aa;font-size:13px">⚠ <b>БЭКТЕСТ</b> — симуляция на истории 2022-2026, не реальные деньги. Реальный P&L — на <a href="/" style="color:#fdba74;font-weight:600">живой странице</a>.</div>
+<nav><a href="/">Живая система</a><a class="active" href="/backtest">Бэктест по месяцам</a><a href="/settings">Настройки</a></nav>
+<h1>Бэктест по месяцам + просадка</h1>
+<div style="background:#7c2d12;border:1px solid #ea580c;border-radius:10px;padding:11px 14px;margin:6px 0 14px;color:#fed7aa;font-size:13px"><b>БЭКТЕСТ</b> — симуляция на истории 2022-2026, не реальные деньги. Реальный P&L — на <a href="/" style="color:#fdba74;font-weight:600">живой странице</a>.</div>
 <div class="sub">логика: {d['n_symbols']} инструмента · {d['per_trade_pct']}%/сделку · {'со swap' if d.get('swap_on') else 'без swap (swap-free)'} · база ${d['base']:,.0f} (без компаунда) · три оценки: без kill / с kill (обе БЕЗ кэпа позиций) / с кэпом {d['cap_concurrent']}/{d['cap_per_symbol']} (реально) · автообновление 120с</div>
-<div class="panel" style="background:#1c2e1c;border:1px solid #16a34a"><h2 style="color:#86efac">🎯 Честное форвард-ожидание</h2>
+<div class="panel" style="background:#1c2e1c;border:1px solid #16a34a"><h2 style="color:#86efac">Честное форвард-ожидание</h2>
 <div class="grid">
   <div class="card" style="background:#14271a"><div class="label">Доход/год реально</div><div class="val" style="color:#86efac">{d['provenance'].get('honest_forward_cagr_pct','?')}</div></div>
   <div class="card" style="background:#14271a"><div class="label">Худшая историческая просадка</div><div class="val" style="color:#f59e0b">~{d['provenance'].get('expected_real_dd_pct','?')}%</div></div>
@@ -323,11 +262,11 @@ nav a.active{{background:#0f766e;color:#fff;font-weight:600}}
   <div class="card"><div class="label">Плюсовых месяцев</div><div class="val">{d['win_months']}/{d['n_months']}</div><div style="color:#94a3b8;font-size:12px">{round(100*d['win_months']/d['n_months']) if d['n_months'] else 0}%</div></div>
   <div class="card"><div class="label">Сделок</div><div class="val">{d['trades']:,}</div></div>
 </div>
-<div class="panel"><h2>🧪 БЭКТЕСТ · По годам: P&L + макс просадка НИЖЕ старта года (когда теряется счёт, база ${d['base']:,.0f})</h2>
+<div class="panel"><h2>БЭКТЕСТ · По годам: P&L + макс просадка НИЖЕ старта года (когда теряется счёт, база ${d['base']:,.0f})</h2>
 <table><tr><th>Год</th><th style="text-align:right">P&L</th><th style="text-align:right">просадка ниже старта</th><th style="text-align:right">счёт</th></tr>
 {yrows}</table>
 </div>
-<div class="panel" style="border-left:3px solid #16a34a"><h2>🧪 БЭКТЕСТ · 💸 Снятие прибыли С ПОДУШКОЙ (держим ${wd['keep']:,}, снимаешь только выше)</h2>
+<div class="panel" style="border-left:3px solid #16a34a"><h2>БЭКТЕСТ · Снятие прибыли С ПОДУШКОЙ (держим ${wd['keep']:,}, снимаешь только выше)</h2>
 <div class="grid">
   <div class="card"><div class="label">Снято всего</div><div class="val" style="color:#16a34a">${wd['total']:+,}</div><div style="color:#94a3b8;font-size:12px">~${_wd_permo:,}/мес среднее</div></div>
   <div class="card"><div class="label">Доходных месяцев</div><div class="val">{wd['income_months']}/{wd['n_months']}</div><div style="color:#94a3b8;font-size:12px">{_wd_pct}% · остальные оставляют подушку</div></div>

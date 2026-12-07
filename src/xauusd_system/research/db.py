@@ -1,9 +1,4 @@
-"""Postgres access for the `market` schema (instruments / ohlc / backtests / trades).
-
-Reads DATABASE_URL from the environment or .env. Used by the multi-instrument
-portfolio so price history and results live in one normalized place rather than
-scattered CSVs.
-"""
+"""Postgres access for the `market` schema (instruments / ohlc / backtests / trades)."""
 from __future__ import annotations
 
 import os
@@ -25,15 +20,11 @@ def database_url() -> str | None:
 
 
 def connect(*, statement_timeout_ms: int = 60_000, connect_timeout: int = 8):
-    import psycopg  # lazy: only needed when a DB is actually used
+    import psycopg
 
     url = database_url()
     if not url:
         raise RuntimeError("DATABASE_URL is not configured (env or .env)")
-    # statement_timeout bounds a wedged query (lock wait / stuck COPY) so a hung
-    # connection can't silently freeze the caller forever — it raises and the loop
-    # recovers. 60s is generous for sync upserts / full-history reads; a hot-path
-    # best-effort write (save_trade) passes a much shorter budget.
     return psycopg.connect(url, connect_timeout=connect_timeout,
                            options=f"-c statement_timeout={int(statement_timeout_ms)}")
 
@@ -61,13 +52,7 @@ def instruments() -> list[dict]:
 
 def save_trade(strategy: str, symbol: str, *, direction: str, entry_ts, entry_price: float,
                exit_ts, exit_price: float, lot: float, pnl: float, reason: str) -> None:
-    """Persist ONE of the bot's OWN closed trades to market.trades. Called only for
-    the strategy's magic-770001 positions (manual/other account activity is never
-    routed here), so the table is a clean record of the bot's operations for analytics.
-
-    Runs in the trader's hot path (inside _close), so it uses a SHORT timeout budget
-    (~3s connect + 3s statement) instead of the default 60s — a wedged DB must never
-    stall the trading / kill-switch thread for a best-effort analytics insert."""
+    """Persist ONE of the bot's OWN closed trades to market.trades. Called only for"""
     with connect(statement_timeout_ms=3000, connect_timeout=3) as conn:
         conn.execute(
             """INSERT INTO market.trades(strategy, instrument_id, direction, entry_ts, entry_price,

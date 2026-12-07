@@ -43,7 +43,7 @@ def test_resample_daily_aggregates_one_utc_day() -> None:
     t0 = datetime(2024, 3, 1, 0, 0, tzinfo=timezone.utc)
     m15 = [
         Candle(time=t0 + timedelta(minutes=15 * k), open=100 + k, high=110 + k, low=90 + k, close=105 + k, tick_volume=10)
-        for k in range(96)  # one full UTC day of M15 bars
+        for k in range(96)
     ]
     daily = resample_daily(m15)
     assert len(daily) == 1
@@ -68,15 +68,12 @@ def test_uptrend_produces_profitable_long() -> None:
 def test_chop_market_stays_mostly_flat() -> None:
     daily = _chop_daily(120)
     trades = run_daily_swing(daily, DailySwingConfig())
-    # Low ADX / no clean breakout in a range -> few or no trades, no blow-up.
     rep = daily_swing_report(trades)
     assert rep["trades"] <= 3
-    # Whatever leaks through must not be a catastrophe (trailing stop caps loss).
     assert rep["return_pct"] > -5.0
 
 
 def test_trailing_stop_locks_a_reversal() -> None:
-    # Rise for 70 bars (enter + ride), then sharply reverse -> trailing exit in profit.
     up = _uptrend_daily(70)
     t_last = up[-1].time
     price = up[-1].close
@@ -95,7 +92,7 @@ def test_resample_timeframe_h4() -> None:
     t0 = datetime(2024, 3, 1, 0, 0, tzinfo=timezone.utc)
     m15 = [
         Candle(time=t0 + timedelta(minutes=15 * k), open=100 + k, high=110 + k, low=90 + k, close=105 + k, tick_volume=10)
-        for k in range(16)  # 4 hours of M15 = one H4 bar
+        for k in range(16)
     ]
     h4 = resample_timeframe(m15, 4)
     assert len(h4) == 1

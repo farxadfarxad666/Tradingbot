@@ -20,7 +20,7 @@ SAMPLE = {
 def test_render_html_self_contained() -> None:
     html = pd.render_html(SAMPLE)
     assert "<table" in html and "JP225" in html and "GOLD" in html
-    assert "https://" not in html and "src=" not in html  # no external assets
+    assert "https://" not in html and "src=" not in html
 
 
 def test_render_html_shows_halted() -> None:
@@ -33,8 +33,8 @@ def test_settings_form_renders() -> None:
     h = pd._settings_html(PortfolioConfig(prop_mode=True), saved=True)
     assert "<form" in h and 'name="per_trade_pct"' in h and 'name="prop_mode"' in h
     assert 'name="base_capital"' in h and 'name="symbols"' in h
-    assert "Сохранено" in h          # saved banner shown
-    assert "https://" not in h        # self-contained, no external assets
+    assert "Сохранено" in h
+    assert "https://" not in h
 
 
 def test_build_live_dashboard_parses_state(tmp_path, monkeypatch) -> None:
@@ -50,9 +50,9 @@ def test_build_live_dashboard_parses_state(tmp_path, monkeypatch) -> None:
     st.write_text(json.dumps(status))
     monkeypatch.setattr(pd, "STATE_PATH", str(sp))
     monkeypatch.setattr(pd, "STATUS_PATH", str(st))
-    monkeypatch.setattr(pd, "proximity_report", lambda *a, **k: [])  # no DB
-    monkeypatch.setattr(pd, "_mt5_snapshot", lambda: {})  # no MT5
+    monkeypatch.setattr(pd, "proximity_report", lambda *a, **k: [])
+    monkeypatch.setattr(pd, "_mt5_snapshot", lambda: {})
     d = pd.build_live_dashboard()
     assert len(d["positions"]) == 2
     assert abs(d["open_risk"] - 195.0) < 1e-6
-    assert d["dd_pct"] > 0  # peak 50k vs balance 49.5k
+    assert d["dd_pct"] > 0

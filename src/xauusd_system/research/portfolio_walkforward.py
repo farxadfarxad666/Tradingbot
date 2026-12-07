@@ -1,22 +1,4 @@
-"""Honest rolling walk-forward for the portfolio swing system.
-
-The existing `walk_forward_*` helpers only SLICE a single, globally-fit config by
-date — every window's parameters were chosen knowing the whole history, so it is
-not out-of-sample. This module does the real thing per docs/rolling_walkforward_spec.md:
-
-    train 18mo | validation 6mo | test 6mo  (step 6mo)
-
-On each window it grid-searches the brick params on the train+validation slice,
-FREEZES the winner, and measures it on the held-out TEST slice. The test slices
-are never used for tuning, so their aggregate is the honest out-of-sample edge.
-We also report parameter stability (do the chosen params jump window-to-window?
-— a tell-tale of curve-fit).
-
-    python -m xauusd_system.research.portfolio_walkforward
-
-Cost note: scoring uses the same spread-only R as the rest of the backtest;
-swap/slippage are still unmodeled, so even these OOS numbers are optimistic.
-"""
+"""Honest rolling walk-forward for the portfolio swing system."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -26,16 +8,13 @@ from xauusd_system.research.daily_swing import DailySwingConfig
 from xauusd_system.research.portfolio import DEFAULT_SYMBOLS, instrument_trades
 from xauusd_system.research.swing_ensemble import Brick
 
-# Grid: the two most impactful (and most curve-fit-suspect) params. trail=5.0 is
-# the current live value — the WF will reveal whether 5.0 is robustly chosen OOS.
 GRID_TRAIL = [3.0, 4.0, 5.0, 6.0, 7.0]
 GRID_ADX = [15, 18, 22, 25]
-MIN_VAL_TRADES = 20  # don't pick a combo on a handful of lucky validation trades
+MIN_VAL_TRADES = 20
 
 
 def build_library(trail: float, adx: int) -> list[Brick]:
-    """The D1/H4/H2/H1 brick set with a shared trail multiplier + ADX floor
-    (per-brick breakout lookbacks kept as in the live library)."""
+    """The D1/H4/H2/H1 brick set with a shared trail multiplier + ADX floor"""
     return [
         Brick("daily_swing", 24, DailySwingConfig(breakout_lookback=10, trail_atr_mult=trail, adx_min=adx, both_directions=True)),
         Brick("h4_swing", 4, DailySwingConfig(breakout_lookback=12, trail_atr_mult=trail, adx_min=adx, both_directions=True)),
@@ -73,10 +52,7 @@ def windows(start: datetime, end: datetime, train_m: int = 18, val_m: int = 6,
 
 
 def _sum_r(trades, lo: datetime, hi: datetime, *, exit_before: datetime | None = None) -> tuple[float, int]:
-    """Sum R of trades entering in [lo, hi). When `exit_before` is set, also require
-    the trade to have EXITED before it — used for validation scoring so a trade that
-    enters in validation but exits inside the test window (its P&L partly realized on
-    test-period bars) cannot leak test information into combo selection (audit MED-1)."""
+    """Sum R of trades entering in [lo, hi). When `exit_before` is set, also require"""
     sel = [t for t in trades if t.entry_time and lo <= t.entry_time < hi
            and (exit_before is None or (t.exit_time and t.exit_time < exit_before))]
     return sum(t.r_multiple for t in sel), len(sel)
@@ -85,7 +61,6 @@ def _sum_r(trades, lo: datetime, hi: datetime, *, exit_before: datetime | None =
 def run_walkforward(symbols=None, candles_provider=None) -> dict:
     symbols = symbols or DEFAULT_SYMBOLS
     kw = {"candles_provider": candles_provider} if candles_provider else {}
-    # 1) compute every grid combo's trades ONCE over full history
     combos = [(tr, ax) for tr in GRID_TRAIL for ax in GRID_ADX]
     trades_by_combo: dict[tuple, list] = {}
     span_lo = span_hi = None
@@ -99,24 +74,19 @@ def run_walkforward(symbols=None, candles_provider=None) -> dict:
             if t.entry_time:
                 span_lo = t.entry_time if span_lo is None or t.entry_time < span_lo else span_lo
                 span_hi = t.entry_time if span_hi is None or t.entry_time > span_hi else span_hi
-    # the EXACT deployed config (PORTFOLIO_LIBRARY: heterogeneous adx 18/18/25/25 + the
-    # per-brick lookbacks) — NOT a uniform (5.0, 18) grid point (audit M1). Benchmarked on
-    # the same OOS test slices so the headline compares re-optimization vs what live runs.
     deployed_trades = []
     for s in symbols:
-        deployed_trades += instrument_trades(s, **kw)  # bricks=None -> PORTFOLIO_LIBRARY
+        deployed_trades += instrument_trades(s, **kw)
     if span_lo is None:
         return {"windows": [], "error": "no trades"}
 
-    # 2) per window: pick the best combo on VALIDATION, score it on TEST
     wins = windows(span_lo, span_hi)
     rows = []
     oos_total = 0.0
-    deployed_total = 0.0  # the EXACT live PORTFOLIO_LIBRARY on the same OOS test slices
+    deployed_total = 0.0
     for w in wins:
         best, best_val = None, None
         for combo in combos:
-            # validation must not see test-period P&L: require exit before test_start
             val_r, val_n = _sum_r(trades_by_combo[combo], w.val_start, w.test_start, exit_before=w.test_start)
             if val_n < MIN_VAL_TRADES:
                 continue
@@ -138,14 +108,11 @@ def run_walkforward(symbols=None, candles_provider=None) -> dict:
             "deployed_config_test_r": round(deployed_total, 1), "n_windows": len(rows)}
 
 
-MIN_VAL_TRADES_PI = 8  # per-instrument windows have fewer trades than the portfolio
+MIN_VAL_TRADES_PI = 8
 
 
 def run_per_instrument(symbols=None, candles_provider=None) -> dict:
-    """Honest per-instrument tuning: each instrument picks its OWN (trail, adx) on
-    its train+validation slice, FROZEN for its OOS test. Compared to the shared
-    config on the SAME test slices. If per-instrument doesn't beat shared OOS, the
-    extra degrees of freedom are just overfitting."""
+    """Honest per-instrument tuning: each instrument picks its OWN (trail, adx) on"""
     symbols = symbols or DEFAULT_SYMBOLS
     kw = {"candles_provider": candles_provider} if candles_provider else {}
     combos = [(tr, ax) for tr in GRID_TRAIL for ax in GRID_ADX]
@@ -169,7 +136,6 @@ def run_per_instrument(symbols=None, candles_provider=None) -> dict:
         for s in symbols:
             best, best_val = None, None
             for combo in combos:
-                # validation excludes trades exiting in the test window (no leak, MED-1)
                 vr, vn = _sum_r(by_sc[(s, combo)], w.val_start, w.test_start, exit_before=w.test_start)
                 if vn < MIN_VAL_TRADES_PI:
                     continue

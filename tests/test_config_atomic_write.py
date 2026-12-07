@@ -38,8 +38,7 @@ def test_save_runtime_app_config_leaves_no_temp_files(tmp_path: Path) -> None:
 
 
 def test_save_runtime_app_config_preserves_previous_on_failure(tmp_path: Path) -> None:
-    """If the replace step fails, the previously-saved config must be intact
-    so that trader_loop's next reload does not lose its overrides."""
+    """If the replace step fails, the previously-saved config must be intact"""
     target = tmp_path / "risk_config.json"
     save_runtime_app_config(_make_config(60.0), target, risk_mode="safe")
     original_text = target.read_text(encoding="utf-8")
@@ -48,9 +47,7 @@ def test_save_runtime_app_config_preserves_previous_on_failure(tmp_path: Path) -
         with pytest.raises(OSError, match="simulated fail"):
             save_runtime_app_config(_make_config(90.0), target, risk_mode="berserk")
 
-    # Original file must be unchanged byte-for-byte.
     assert target.read_text(encoding="utf-8") == original_text
-    # No temp file leaked despite the exception.
     leftovers = [p.name for p in tmp_path.iterdir() if p.name != target.name]
     assert leftovers == []
 

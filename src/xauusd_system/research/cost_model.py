@@ -1,10 +1,4 @@
-"""Cost model — variable spread, commission, swap, slippage for cost-realistic backtest.
-
-Module to be plugged into `backtest.py`.
-This file provides the layout / contract / data loaders review can use directly.
-
-Spec: `docs/cost_realistic_backtest_spec.md`.
-"""
+"""Cost model — variable spread, commission, swap, slippage for cost-realistic backtest."""
 from __future__ import annotations
 
 import csv
@@ -16,27 +10,20 @@ from pathlib import Path
 from typing import Iterable
 
 
-# Per-session spread bands (p25, p75) for XAUUSD on XM.
-# CALIBRATED from journal `decisions.spread_at_send` via `spread_calibration.py`
-# (2026-05-15 run on 115 real samples).
-# Finding: XM XAUUSD spread is REMARKABLY STABLE at ~48 points across all sessions,
-# unlike major-currency pairs which have wide session variance.
-# Original hand-estimated bands (20-30 NY, 35-55 asian, etc) were WRONG — under-estimated.
-# Re-run `spread_calibration.py` periodically to keep these in sync with broker behavior.
 DEFAULT_SESSION_SPREAD_POINTS = {
-    "asian":       (46.0, 50.0),    # 00:00-07:00 UTC (n=21)
-    "london_open": (46.0, 48.0),    # 07:00-09:00 UTC (n=23)
-    "london":      (46.0, 49.0),    # 09:00-12:00 UTC (n=43)
-    "ny_overlap":  (47.0, 49.0),    # 12:00-17:00 UTC (n=15)
-    "ny_late":     (48.0, 51.0),    # 17:00-22:00 UTC (n=11)
-    "rollover":    (49.0, 53.0),    # 22:00-00:00 UTC (n=2 — low sample; XM may charge higher in reality)
+    "asian":       (46.0, 50.0),
+    "london_open": (46.0, 48.0),
+    "london":      (46.0, 49.0),
+    "ny_overlap":  (47.0, 49.0),
+    "ny_late":     (48.0, 51.0),
+    "rollover":    (49.0, 53.0),
 }
 
 DEFAULT_NEWS_WINDOW_MINUTES_BEFORE = 5
 DEFAULT_NEWS_WINDOW_MINUTES_AFTER = 5
-DEFAULT_NEWS_SPREAD_MULTIPLIER = 3.0  # high-impact news → spread × 3
+DEFAULT_NEWS_SPREAD_MULTIPLIER = 3.0
 
-DEFAULT_COMMISSION_PER_LOT_PER_SIDE = 3.5  # XM Zero standard XAUUSD
+DEFAULT_COMMISSION_PER_LOT_PER_SIDE = 3.5
 
 
 @dataclass(frozen=True)
@@ -61,16 +48,14 @@ class CostModelConfig:
     news_spread_multiplier: float = DEFAULT_NEWS_SPREAD_MULTIPLIER
     news_window_minutes_before: int = DEFAULT_NEWS_WINDOW_MINUTES_BEFORE
     news_window_minutes_after: int = DEFAULT_NEWS_WINDOW_MINUTES_AFTER
-    slippage_sigma_fraction: float = 0.5   # slippage σ = spread × this
-    contract_size: float = 100.0           # XAUUSD: 1 lot = 100 oz
-    point_size: float = 0.01               # XAUUSD point value
-    # swap: per-lot per-night, broker-published values
-    swap_long_per_lot: float = -8.0        # negative = cost; XM-typical for XAUUSD long
-    swap_short_per_lot: float = -2.0       # XAUUSD short usually less negative
-    triple_swap_weekday: int = 2           # 0=Mon, 2=Wed (XM triple-swap day)
+    slippage_sigma_fraction: float = 0.5
+    contract_size: float = 100.0
+    point_size: float = 0.01
+    swap_long_per_lot: float = -8.0
+    swap_short_per_lot: float = -2.0
+    triple_swap_weekday: int = 2
 
 
-# ---------- session classification (UTC) ----------
 
 def classify_session_utc(ts: datetime) -> str:
     """Return session bucket for a UTC datetime. Source of truth = real UTC."""
@@ -90,7 +75,6 @@ def classify_session_utc(ts: datetime) -> str:
     return "rollover"
 
 
-# ---------- news window loader ----------
 
 @dataclass(frozen=True)
 class NewsEvent:
@@ -100,10 +84,7 @@ class NewsEvent:
 
 
 def load_news_events(csv_path: Path, *, min_impact: str = "HIGH") -> list[NewsEvent]:
-    """Load events from `data/raw/economic_calendar.csv` (output of mt5_calendar_bridge).
-
-    Filters to specified min_impact (HIGH only by default — most relevant for spread spike).
-    """
+    """Load events from `data/raw/economic_calendar.csv` (output of mt5_calendar_bridge)."""
     if not csv_path.exists():
         return []
     rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
@@ -138,7 +119,6 @@ def is_in_news_window(
     return False
 
 
-# ---------- spread sampling ----------
 
 def sample_spread_points(
     ts: datetime,
@@ -147,12 +127,7 @@ def sample_spread_points(
     news_events: list[NewsEvent] | None = None,
     rng: random.Random | None = None,
 ) -> tuple[float, bool, str]:
-    """Sample plausible spread in points for given UTC timestamp.
-
-    Returns (spread_points, is_in_news, session_name).
-    Uses uniform[lo, hi] over session band; news → multiply by news multiplier.
-    For walk-forward determinism, pass a seeded RNG.
-    """
+    """Sample plausible spread in points for given UTC timestamp."""
     session = classify_session_utc(ts)
     rng = rng or random
     lo, hi = config.session_spread_bands.get(session, (30.0, 50.0))
@@ -167,7 +142,6 @@ def sample_spread_points(
     return spread, in_news, session
 
 
-# ---------- slippage Monte Carlo ----------
 
 def sample_slippage_points(
     spread_points: float,
@@ -181,7 +155,6 @@ def sample_slippage_points(
     return abs(rng.gauss(0.0, sigma))
 
 
-# ---------- swap (overnight cost) ----------
 
 def count_swap_nights(
     entry_time: datetime,
@@ -190,10 +163,7 @@ def count_swap_nights(
     rollover_hour_utc: int = 22,
     triple_swap_weekday: int = 2,
 ) -> tuple[int, bool]:
-    """Count rollover crossings between entry and exit.
-
-    Returns (total_nights, has_triple_swap).
-    """
+    """Count rollover crossings between entry and exit."""
     if exit_time <= entry_time:
         return 0, False
     if entry_time.tzinfo is None:
@@ -216,7 +186,6 @@ def count_swap_nights(
         nights += 1
         if nxt_day.weekday() == triple_swap_weekday:
             has_triple = True
-            # XM convention: triple = 3 nights of swap charged on this day
             nights += 2
         cursor = nxt_day + timedelta(seconds=1)
     return nights, has_triple
@@ -231,10 +200,9 @@ def compute_swap_cost(
     if nights <= 0:
         return 0.0
     per_night = config.swap_long_per_lot if direction == "BUY" else config.swap_short_per_lot
-    return per_night * lot_size * nights  # negative = cost
+    return per_night * lot_size * nights
 
 
-# ---------- main breakdown helper ----------
 
 def compute_trade_cost(
     *,
@@ -256,14 +224,11 @@ def compute_trade_cost(
     entry_slip = sample_slippage_points(entry_spread, config, rng=rng)
     exit_slip = sample_slippage_points(exit_spread, config, rng=rng)
 
-    # Commission: round-trip
     commission = config.commission_per_lot_per_side * lot_size * 2
 
-    # Swap: full nights crossed
     nights, _triple = count_swap_nights(entry_time, exit_time)
     swap = compute_swap_cost(direction, lot_size, nights, config)
 
-    # Cost in USD: (spread + slippage) × point_size × contract_size × lot_size, both sides
     cost_per_side_usd = lambda s, sl: (s + sl) * config.point_size * config.contract_size * lot_size
     spread_cost = cost_per_side_usd(entry_spread, entry_slip) + cost_per_side_usd(exit_spread, exit_slip)
     total_cost = spread_cost + commission + abs(swap)
@@ -282,7 +247,6 @@ def compute_trade_cost(
     )
 
 
-# ---------- self-test ----------
 
 if __name__ == "__main__":
     cfg = CostModelConfig()

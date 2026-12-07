@@ -46,8 +46,6 @@ def test_run_ensemble_combines_and_sorts() -> None:
 def test_current_signals_returns_brick_views() -> None:
     m15 = _uptrend_m15(75, start_dt=datetime(2024, 1, 1, tzinfo=timezone.utc))
     sigs = current_signals(m15)
-    # In a clean uptrend at least one timeframe should read a fresh entry; each
-    # entry is well-formed.
     for s in sigs:
         assert s["brick"] in {"daily_swing", "h4_swing", "h2_swing"}
         assert s["direction"] in {"BUY", "SELL"}

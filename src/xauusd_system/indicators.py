@@ -4,20 +4,7 @@ from .models import Candle
 
 
 def ema(values: list[float], period: int) -> list[float]:
-    """Exponential moving average seeded from the SMA of the first `period`
-    values, then smoothed exponentially.
-
-    Industry standard (TradingView, MetaTrader, most quant libraries):
-    EMA is seeded from a simple-moving-average of the first `period`
-    samples; only after the seed do values flow through the exponential
-    smoothing. Seeding from `values[0]` (the previous implementation)
-    biases EMA200 toward a single sample for the first ~200 bars and
-    yields values that differ from external sources by 10-20% during
-    the cold-start window. Round-3 audit #8.
-
-    For len(values) < period we fall back to a cumulative SMA so callers
-    that only ever read `result[-1]` still get something meaningful.
-    """
+    """Exponential moving average seeded from the SMA of the first `period`"""
     if not values:
         return []
     if period <= 1:
@@ -25,8 +12,6 @@ def ema(values: list[float], period: int) -> list[float]:
     alpha = 2.0 / (period + 1.0)
     n = len(values)
     if n < period:
-        # Not enough history for a proper SMA seed; emit a running average
-        # of the available values so the sequence still has the right shape.
         running_total = 0.0
         result: list[float] = []
         for idx, value in enumerate(values):
@@ -34,10 +19,7 @@ def ema(values: list[float], period: int) -> list[float]:
             result.append(running_total / (idx + 1))
         return result
     seed = sum(values[:period]) / period
-    result = [values[0]]  # padding so output length matches input
-    # Replicate the seed for the first `period-1` slots so result[i] for
-    # i < period stays a reasonable approximation (a cumulative-SMA value)
-    # without making downstream `result[-1]` consumers see jumps.
+    result = [values[0]]
     for i in range(1, period):
         result.append(sum(values[: i + 1]) / (i + 1))
     result[period - 1] = seed
@@ -65,14 +47,7 @@ def atr(candles: list[Candle], period: int = 14) -> float:
 
 
 def rsi(values: list[float], period: int = 14) -> float:
-    """Wilder's RSI (RMA smoothing).
-
-    Industry-standard implementation matching MT5 / TradingView. Previously
-    used a simple period-window mean of gains/losses which produced values
-    diverging from MT5 by 5-15 points during trending/volatile periods.
-    Wilder's RMA seeds with the simple mean of the first `period` deltas
-    then applies recursive smoothing: `rma[t] = (rma[t-1] * (period-1) + value[t]) / period`.
-    """
+    """Wilder's RSI (RMA smoothing)."""
     if len(values) <= period:
         return 50.0
     diffs = [values[i] - values[i - 1] for i in range(1, len(values))]
@@ -90,24 +65,7 @@ def rsi(values: list[float], period: int = 14) -> float:
 
 
 def adx(candles: list[Candle], period: int = 14) -> float:
-    """Wilder's ADX with cumulative RMA smoothing on TR/+DM/-DM/DX.
-
-    Industry-standard implementation matching MT5 / TradingView. Previously
-    used a simple period-window sum of +DM/-DM/TR which produced ADX values
-    diverging from MT5 by 5-20 points and breaking regime classification.
-    Steps:
-      1) Per-bar +DM, -DM, TR.
-      2) Wilder-smooth each series with `period`.
-      3) +DI = 100 * smoothed_+DM / smoothed_TR; -DI similarly.
-      4) DX = 100 * |+DI − −DI| / (+DI + −DI).
-      5) ADX = Wilder-smoothed DX with `period`.
-
-    NOTE on convergence: ADX needs a long warmup to settle. If the input has only
-    ~2*period bars the DX series is exactly `period` long and step 5's smoothing loop
-    is empty — ADX returns the plain mean of `period` DX values (≈1pt off a fully
-    warmed ADX). Feed ~5*period+ bars for a converged value (see daily_swing
-    ADX_WARMUP_MULT, audit H6).
-    """
+    """Wilder's ADX with cumulative RMA smoothing on TR/+DM/-DM/DX."""
     if len(candles) <= period * 2:
         return 0.0
     plus_dm: list[float] = []
@@ -154,19 +112,13 @@ def adx(candles: list[Candle], period: int = 14) -> float:
 
 
 def recent_high(candles: list[Candle], lookback: int = 20) -> float:
-    """Highest high over the last `lookback` bars — INCLUDING the current/last bar.
-
-    ⚠ This is NOT the breakout level used by daily_swing: that one excludes the
-    current bar (``candles[i-lookback:i]``) so a close can break a PRIOR extreme.
-    Using this for breakout detection would compare a bar's high against itself
-    (off-by-one). Used only by the legacy agents, not the swing/portfolio path."""
+    """Highest high over the last `lookback` bars — INCLUDING the current/last bar."""
     window = candles[-lookback:]
     return max((c.high for c in window), default=0.0)
 
 
 def recent_low(candles: list[Candle], lookback: int = 20) -> float:
-    """Lowest low over the last `lookback` bars — INCLUDING the current/last bar.
-    See ``recent_high`` for the breakout off-by-one caveat."""
+    """Lowest low over the last `lookback` bars — INCLUDING the current/last bar."""
     window = candles[-lookback:]
     return min((c.low for c in window), default=0.0)
 

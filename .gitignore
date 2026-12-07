@@ -22,3 +22,4 @@ data/server_snapshots/
 build/
 /_*.py
 /_*.out
+.vscode/

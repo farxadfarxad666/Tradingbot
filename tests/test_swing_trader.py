@@ -35,10 +35,10 @@ def test_opens_on_fresh_entry(tmp_path: Path) -> None:
 def test_manages_and_closes_on_reversal(tmp_path: Path) -> None:
     up = _m15(75, start_dt=datetime(2024, 1, 1, tzinfo=timezone.utc))
     tr = SwingPaperTrader(bricks=[DAILY_BRICK], state_path=tmp_path / "s.json")
-    tr.evaluate(up)  # opens long
+    tr.evaluate(up)
     last = up[-1].time
     down = _m15(20, start_dt=last + timedelta(minutes=15), start=up[-1].close, step=4.0, sign=-1)
-    st = tr.evaluate(up + down)  # sharp reversal -> trailing stop hit
+    st = tr.evaluate(up + down)
     assert st["closed_count"] >= 1
     assert st["closed_count"] + st["open_count"] >= 1
     assert isinstance(st["realised_pnl"], float)
@@ -51,6 +51,5 @@ def test_state_persists_across_instances(tmp_path: Path) -> None:
     tr.evaluate(m15)
     open_count = len(tr.state.open_positions)
     assert path.exists()
-    # A fresh instance resumes from disk.
     tr2 = SwingPaperTrader(bricks=[DAILY_BRICK], state_path=path)
     assert len(tr2.state.open_positions) == open_count

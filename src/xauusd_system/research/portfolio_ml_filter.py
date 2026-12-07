@@ -1,15 +1,4 @@
-"""Honest ML meta-filter experiment: can a model predict which trend signals
-follow through, and does FILTERING them beat taking them all — out of sample?
-
-Meta-labeling (Lopez de Prado): the trend system generates the signal; a model
-trained on entry features (ADX, normalized volatility, EMA spread, momentum,
-timeframe, time-of-day, direction) predicts win probability. We FILTER out the
-low-probability signals and compare OOS test R vs taking every signal. Strict
-walk-forward (train -> validation picks the threshold -> frozen test). If the
-filter doesn't beat 'take all' on the test slices, it's overfitting — discard.
-
-    python -m xauusd_system.research.portfolio_ml_filter
-"""
+"""Honest ML meta-filter experiment: can a model predict which trend signals"""
 from __future__ import annotations
 
 from bisect import bisect_right
@@ -34,11 +23,11 @@ def _features(window, direction: str) -> list[float]:
     roc = (px - closes[-10]) / closes[-10] if len(closes) > 10 and closes[-10] else 0.0
     d = 1.0 if direction == "BUY" else -1.0
     return [
-        adx_v,                                  # trend strength
-        a / px if px else 0.0,                  # normalized volatility
-        (ef - es) / px * d if px else 0.0,      # trend alignment (signed by direction)
-        roc * d,                                # momentum in trade direction
-        d,                                      # direction
+        adx_v,
+        a / px if px else 0.0,
+        (ef - es) / px * d if px else 0.0,
+        roc * d,
+        d,
     ]
 
 
@@ -87,7 +76,6 @@ def run(symbols=None) -> dict:
             continue
         clf = GradientBoostingClassifier(max_depth=2, n_estimators=80, learning_rate=0.05)
         clf.fit(X[tr], y[tr])
-        # pick the probability threshold that maximizes VALIDATION R of kept trades
         pv = clf.predict_proba(X[va])[:, 1]
         best_th, best_vr = 0.0, -1e9
         for th in np.quantile(pv, np.linspace(0, 0.8, 17)):
@@ -95,7 +83,6 @@ def run(symbols=None) -> dict:
             vr = R[va][keep].sum()
             if vr > best_vr:
                 best_th, best_vr = th, vr
-        # apply frozen threshold to the held-out TEST slice
         pt = clf.predict_proba(X[te])[:, 1]
         keep = pt >= best_th
         filt_oos += R[te][keep].sum()
